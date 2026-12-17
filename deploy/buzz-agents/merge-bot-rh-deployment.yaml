@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: merge-bot
-        image: ghcr.io/pulp/merge-bot-rh@sha256:9432af0bae13c03be5c2634097b5ee7487ebbe1dce04f297990ca44b3f921b62  # v0.1.2 (2f46ffa3), registry digest
+        image: ghcr.io/pulp/merge-bot-rh@sha256:7133de49cf91fd11d8d872bbdbb75302c9a2296e12c8bb964375f1ac699ca98c  # v0.2.0 (2b44927), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
