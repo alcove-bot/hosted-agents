@@ -135,6 +135,33 @@ spec:
         - name: cloudwatch-logs
           mountPath: /run/secrets/cloudwatch-logs
           readOnly: true
+        # Durable read only RDS Performance Insights for both accounts
+        # (app-interface !223699, approved 73df3437). Shared pulp-agents
+        # credentials, not agent-specific; mounted optional so a sync lag
+        # cannot FailedMount the pod (reads report absent until present).
+        - name: pi-prod
+          mountPath: /run/secrets/performance-insights-prod
+          readOnly: true
+        - name: pi-stage
+          mountPath: /run/secrets/performance-insights-stage
+          readOnly: true
+        # Read only OpenShift tokens for the four Pulp namespaces
+        # (app-interface !224109): get/list/watch only, no secrets read.
+        # Secret names follow the integration default
+        # <cluster>-<namespace>-<serviceAccount>; each holds one key, token.
+        # Optional for the same sync-lag reason.
+        - name: ro-pulp-prod
+          mountPath: /run/secrets/readonly/pulp-prod
+          readOnly: true
+        - name: ro-pulp-prod-workers
+          mountPath: /run/secrets/readonly/pulp-prod-workers
+          readOnly: true
+        - name: ro-pulp-stage
+          mountPath: /run/secrets/readonly/pulp-stage
+          readOnly: true
+        - name: ro-pulp-stage-workers
+          mountPath: /run/secrets/readonly/pulp-stage-workers
+          readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
@@ -219,5 +246,40 @@ spec:
       - name: cloudwatch-logs
         secret:
           secretName: pulp-agents-cloudwatch-logs
+          optional: true
+          defaultMode: 0440
+      # Performance Insights read credentials (app-interface !223699):
+      # prod keys in the insights-prod account, stage in insights-stage.
+      - name: pi-prod
+        secret:
+          secretName: pulp-agents-prod-performance-insights
+          optional: true
+          defaultMode: 0440
+      - name: pi-stage
+        secret:
+          secretName: pulp-agents-stage-performance-insights
+          optional: true
+          defaultMode: 0440
+      # Read only OpenShift tokens (app-interface !224109), one per Pulp
+      # namespace: crcp01ue1/pulp-prod, pulpp01ue1/pulp-prod,
+      # crcs02ue1/pulp-stage, pulps01ue1/pulp-stage.
+      - name: ro-pulp-prod
+        secret:
+          secretName: crcp01ue1-pulp-prod-pulp-agents-readonly
+          optional: true
+          defaultMode: 0440
+      - name: ro-pulp-prod-workers
+        secret:
+          secretName: pulpp01ue1-pulp-prod-pulp-agents-readonly
+          optional: true
+          defaultMode: 0440
+      - name: ro-pulp-stage
+        secret:
+          secretName: crcs02ue1-pulp-stage-pulp-agents-readonly
+          optional: true
+          defaultMode: 0440
+      - name: ro-pulp-stage-workers
+        secret:
+          secretName: pulps01ue1-pulp-stage-pulp-agents-readonly
           optional: true
           defaultMode: 0440
