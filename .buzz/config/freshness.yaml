@@ -11,6 +11,10 @@ outputs: []
 # org chart, where cos-rh reports to Brian (Brian's decision, 2026-12-14, staff 541a7c50). max_age 3h
 # covers an hourly heartbeat with room for a busy turn and one missed beat. A staged agent is not watched: cos-rh's
 # launch check adds in_service: true once the pod first runs, so the watch starts with the pod, not at staging.
+# max_unread 20m (staff 93f3221b, 2026-12-17): a crash-looping agent's sidecar refuses connections, its tick never
+# ages, so the unread window, not max_age, is what reaches #staff. 20m plus the watcher's half hourly pass clears
+# a normal restart and still lands a stale post within an hour of a hard outage.
 liveness:
   owner: cos-rh
   max_age: 3h
+  max_unread: 20m

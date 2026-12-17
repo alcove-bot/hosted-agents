@@ -60,6 +60,20 @@ class Declarations(unittest.TestCase):
         self.assertEqual([o["id"] for o in out], ["liveness-grocery"])
         self.assertEqual(problems, [])
 
+    def test_liveness_max_unread(self):
+        out, problems = outputs({"liveness": {"owner": "cos-rh", "max_age": "3h", "max_unread": "20m"}},
+                                {"grocery": {"in_service": True}})
+        self.assertEqual(problems, [])
+        self.assertEqual(out[0]["max_age"], 3 * H)
+        self.assertEqual(out[0]["max_unread"], 20 * 60)  # the crash-loop window (staff 93f3221b, 2026-12-17)
+        out, problems = outputs({"liveness": {"owner": "cos-rh", "max_age": "20m"}},
+                                {"grocery": {"in_service": True}})
+        self.assertEqual(out[0]["max_unread"], out[0]["max_age"])  # absent: the max age, as before
+        out, problems = outputs({"liveness": {"owner": "cos-rh", "max_age": "20m", "max_unread": "soon"}},
+                                {"grocery": {"in_service": True}})
+        self.assertEqual(out[0]["max_unread"], out[0]["max_age"])  # bad: reported, and the max age still applies
+        self.assertEqual(problems, [f"{w.FRESHNESS_PATH} liveness: max_unread is <n>m or <n>h"])
+
     def test_bad_declarations_are_reported_not_read(self):
         bad = [dict(EXPORT, owner="brian"), dict(EXPORT, id="liveness-x"), dict(EXPORT, max_age="5m"),
                dict(EXPORT, github_branch={"repo": "a/b"}), dict(EXPORT, github_json={"repo": "../x", "path": "a", "field": "t"}),
@@ -89,6 +103,21 @@ class States(unittest.TestCase):
         self.assertTrue(st["gpd-runs-export-brian"][0])
         self.assertIn("unreadable for 30 min (HTTP 403)", st["gpd-runs-export-brian"][2])
         w.output_states(out, NOW + 1900, read=lambda src: (NOW + 1800, None))
+        self.assertEqual(w._UNREAD, {})
+
+    def test_unreadable_is_stale_at_max_unread_not_max_age(self):
+        """A crash-looping agent's sidecar refuses connections: its tick never ages, so the unread window is what
+        must reach #staff, within the hour (staff 93f3221b, 2026-12-17)."""
+        out, _ = outputs({"liveness": {"owner": "cos-rh", "max_age": "3h", "max_unread": "20m"}},
+                         {"grocery": {"in_service": True}})
+        o = out[0]
+        self.assertEqual(o["id"], "liveness-grocery")
+        st = w.output_states(out, NOW, read=lambda src: (None, "Connection refused"))
+        self.assertIsNone(st[o["id"]][0])
+        st = w.output_states(out, NOW + 20 * 60 + 1, read=lambda src: (None, "Connection refused"))
+        self.assertTrue(st[o["id"]][0])
+        self.assertIn("unreadable for 20 min (Connection refused)", st[o["id"]][2])
+        w.output_states(out, NOW + 25 * 60, read=lambda src: (NOW, None))
         self.assertEqual(w._UNREAD, {})
 
     def test_raw_errors_never_carry_what_promise_check_refuses(self):
@@ -174,6 +203,49 @@ class Plan(unittest.TestCase):
         posts, _ = self.plan(True, out=out)
         self.assertEqual(sorted((p[0], p[2]) for p in posts), [(w.STAFF_CHANNEL, PK["cos-rh"])] * 2)
         self.assertTrue(all(p[3].startswith("stale: liveness-") for p in posts))
+
+
+class PersonEscalation(unittest.TestCase):
+    """The real RH chart: cos-rh reports to Brian, so a liveness stale thread with a silent CoS escalates to
+    Brian himself (staff 93f3221b, 2026-12-17). People used to be skipped as targets, which left a crash-looped
+    fleet with one stale post and no escalation for 22 hours; the asks keep their never-a-person rule."""
+
+    def test_liveness_escalates_to_brian_when_the_cos_stays_silent(self):
+        org = w.load_org(f"""roles:
+  brian: {{pubkey: {PK['brian']}, github: [bmbouter]}}
+  cos-rh: {{pubkey: {PK['cos-rh']}, github: [cos], reports_to: brian}}
+""")
+        homes = {"cos-rh": w.STAFF_CHANNEL}
+        world = w.World(LINES, org, BOARD, homes=homes, now=lambda: NOW)
+        out, _ = w.load_outputs({"liveness": {"owner": "cos-rh", "max_age": "3h", "max_unread": "20m"}},
+                                 {"cos-rh": {"in_service": True}}, org, homes)
+        st = {o["id"]: (True, None, "unreadable for 5 h") for o in out}
+        root = ev("watcher", "stale: liveness-cos-rh unreadable for 3 h", w.STAFF_CHANNEL, at=NOW - 5 * H)
+        threads = w.stale_threads(world, lambda ch: [root] if ch == w.STAFF_CHANNEL else [],
+                                  lambda ch, r: [root], PK["watcher"], out)
+        posts, wakes = w.freshness_plan(world, out, st, threads, PK["watcher"])
+        self.assertEqual([(p[0], p[1], p[2]) for p in posts], [(w.STAFF_CHANNEL, root["id"], PK["brian"])])
+        self.assertTrue(posts[0][3].startswith("escalated: stale liveness-cos-rh to Brian Bouterse"))
+        self.assertIn("cos-rh", wakes)  # the owner still gets its stale wake
+
+    def test_an_escalation_is_not_repeated(self):
+        org = w.load_org(f"""roles:
+  brian: {{pubkey: {PK['brian']}, github: [bmbouter]}}
+  cos-rh: {{pubkey: {PK['cos-rh']}, github: [cos], reports_to: brian}}
+""")
+        homes = {"cos-rh": w.STAFF_CHANNEL}
+        world = w.World(LINES, org, BOARD, homes=homes, now=lambda: NOW)
+        out, _ = w.load_outputs({"liveness": {"owner": "cos-rh", "max_age": "3h"}},
+                                 {"cos-rh": {"in_service": True}}, org, homes)
+        st = {o["id"]: (True, None, "unreadable for 9 h") for o in out}
+        root = ev("watcher", "stale: liveness-cos-rh unreadable", w.STAFF_CHANNEL, at=NOW - 9 * H)
+        esc = ev("watcher", "escalated: stale liveness-cos-rh to Brian Bouterse", w.STAFF_CHANNEL,
+                 root["id"], at=NOW - 4 * H)
+        threads = w.stale_threads(world, lambda ch: [root] if ch == w.STAFF_CHANNEL else [],
+                                  lambda ch, r: [root, esc], PK["watcher"], out)
+        posts, wakes = w.freshness_plan(world, out, st, threads, PK["watcher"])
+        self.assertEqual(posts, [])
+        self.assertIn("brian", wakes)  # the step-up keeps getting the stale wake
 
 
 class CosHome(unittest.TestCase):
