@@ -165,11 +165,17 @@ class TestROWrappers(unittest.TestCase):
                 (("pulp-prod", "get", "pods", "--debug"), "debug flag"),
                 (("pulp-prod", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
                 (("pulp-prod", "get", "secrets", "-o=json"), "get secrets -o json"),
+                (("pulp-prod", "get", "secret", "x", "-ojsonpath={.data}"), "get secret -ojsonpath attached"),
                 (("pulp-prod", "get", "secret/x", "--output", "jsonpath={.data}"), "get secret jsonpath"),
                 (("pulp-prod", "get", "pods", "--server", "https://evil.example"), "server flag"),
                 (("pulp-prod", "get", "pods", "--server=https://evil.example"), "server= flag"),
                 (("pulp-prod", "get", "pods", "-s", "https://evil.example"), "-s flag"),
                 (("pulp-prod", "get", "pods", "-s=https://evil.example"), "-s= flag"),
+                (("pulp-prod", "get", "pods", "-shttps://evil.example"), "-s attached value"),
+                (("pulp-prod", "get", "pods", "-As", "https://evil.example"), "-As group, value in next arg"),
+                (("pulp-prod", "get", "pods", "-Ashttps://evil.example"), "-As group with attached value"),
+                (("pulp-prod", "get", "pods", "-wshttps://evil.example"), "-ws group with attached value"),
+                (("pulp-prod", "get", "pods", "-Asv=x"), "-As group with =value"),
                 (("pulp-prod", "get", "pods", "--kubeconfig", "/tmp/evil"), "kubeconfig flag"),
                 (("pulp-prod", "get", "pods", "--kubeconfig=/tmp/evil"), "kubeconfig= flag"),
                 (("pulp-prod", "get", "pods", "--context", "evil"), "context flag"),
@@ -196,6 +202,18 @@ class TestROWrappers(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("verb=get args=secret", proc.stdout)
         self.assertIn("NS=pulp-prod", proc.stdout)
+
+    def test_oc_ro_value_taking_shorthands_still_pass(self):
+        # pflag attached values that do not touch the server flag.
+        for args in (
+            ("pulp-prod", "get", "pods", "-ojsonpath={.status}"),
+            ("pulp-prod", "get", "pods", "-lapp=x"),
+            ("pulp-prod", "get", "pods", "-l", "app=x"),
+            ("pulp-prod", "get", "pods", "-npulp-prod", "-ojsonpath={.status}"),
+        ):
+            with self.subTest(args=args):
+                proc = self.oc(*args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_oc_ro_read_verbs_use_the_mounted_token(self):
         for name, ns in (("pulp-prod", "pulp-prod"), ("pulp-prod-workers", "pulp-prod"),
