@@ -15,7 +15,12 @@ What it does, by code and with no model:
   and check runs) get `woke:`. Asks (`Waiting on <name>: ...`) get a `reminder:` at 4 h (Dennis and Decko: 24 h) and
   an `escalated:` up the org chart at 24 h, never to a person. Nothing posts to or mentions Brian, and a promise
   line owned by a person (Brian, Dennis, Decko) is invalid: the watcher leaves it alone and never mentions them for it.
-- Outputs declared in freshness.yaml or an agent.yaml `outputs:` get `stale:` and `fresh:` posts.
+- Outputs declared in freshness.yaml or an agent.yaml `outputs:` get `stale:` and `fresh:` posts. Liveness outputs
+  add `max_unread` (20m): a crash-looping agent's sidecar refuses connections and its tick never ages, so the
+  unread window is what reaches #staff, within an hour of a hard outage (staff 93f3221b, 2026-12-17). Freshness
+  escalation may reach a person, unlike the asks: a liveness output is owned by the CoS, whose only step up is
+  Brian, and a silent stale liveness is exactly what he must hear about; STALE_ESCALATE_S (4 h) of owner silence
+  brings one `escalated: stale` mentioning him.
 - Serves each owner's wakes at `GET /wakes/<role>.json` on the Service `promise-watcher-rh:8080`, for the heartbeat
   gate's promise-check in agent-base. The namespace admits every pod in it, so there is no /hook (a POST gets 405).
 

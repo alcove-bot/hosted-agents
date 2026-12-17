@@ -1378,14 +1378,18 @@ def new_markers(since, me=""):
 # is not watched): `liveness-<role>`, its last heartbeat tick, read from its transcripts sidecar's tick port,
 # owned by the role the block names.
 #
-# Every FRESHNESS_S this reads each output's age. A stale one (older than its max age, or unreadable for that long)
-# gets one top level post `stale: <id> ...` in its owner's home channel (the CoS's: #staff), mentioning the owner,
-# and the owner a stale wake until it posts in that thread. Once fresh again, the watcher replies `fresh: <id> ...`
-# there and the thread is done (only once its age is at most half the max age, and a source unreadable for now keeps an
-# open thread stale, so a borderline output does not flap). When the owner has not posted in the thread for STALE_ESCALATE_S, the watcher replies
-# once `escalated: stale <id> ...` mentioning the role above it (never Brian), which gets a stale wake too. Its own
-# posts are the state, as for asks; a stale thread older than STALE_WINDOW_S is not read, so a still stale output
-# gets a new post then, as a reminder.
+# Every FRESHNESS_S this reads each output's age. A stale one (older than its max age, or unreadable for its
+# max_unread, which defaults to the max age) gets one top level post `stale: <id> ...` in its owner's home channel
+# (the CoS's: #staff), mentioning the owner, and the owner a stale wake until it posts in that thread. Liveness sets
+# a short max_unread so a crash-looping agent (its sidecar refusing connections, the tick never aging) reaches
+# #staff in under an hour, not one max_age later (staff 93f3221b, 2026-12-17). Once fresh again, the watcher replies
+# `fresh: <id> ...` there and the thread is done (only once its age is at most half the max age, and a source
+# unreadable for now keeps an open thread stale, so a borderline output does not flap). When the owner has not
+# posted in the thread for STALE_ESCALATE_S, the watcher replies once `escalated: stale <id> ...` mentioning the
+# role above it, a person included: a liveness output is owned by the CoS, whose only step up is Brian, and a
+# silent stale liveness is exactly what he must hear about (staff 93f3221b, 2026-12-17). It gets a stale wake too.
+# Its own posts are the state, as for asks; a stale thread older than STALE_WINDOW_S is not read, so a still stale
+# output gets a new post then, as a reminder.
 
 FRESHNESS_REPO = AGENTS_REPO  # RH: .buzz/config/freshness.yaml on pulp/hosted-agents
 FRESHNESS_PATH = ".buzz/config/freshness.yaml"
@@ -1465,6 +1469,9 @@ def load_outputs(doc, agent_docs, org, homes):
     live = doc.get("liveness")
     if isinstance(live, dict):
         owner, age = str(live.get("owner") or ""), max_age_s(live.get("max_age"))
+        unread = max_age_s(live.get("max_unread"))
+        if live.get("max_unread") is not None and unread is None:
+            problems.append(f"{FRESHNESS_PATH} liveness: max_unread is <n>m or <n>h")
         if owner not in org or owner in NO_GATE or age is None:
             problems.append(f"{FRESHNESS_PATH} liveness: an owner role and a max_age")
         else:
@@ -1476,6 +1483,7 @@ def load_outputs(doc, agent_docs, org, homes):
                 if not (agent_docs.get(role) or {}).get("in_service"):
                     continue
                 out.append({"id": f"liveness-{role}", "owner": owner, "max_age": age,
+                            "max_unread": unread if unread is not None else age,
                             "about": f"{role}'s heartbeat ticks (its sandbox's last tick, from its transcripts sidecar)",
                             "source": ("liveness", role)})
     seen, uniq = set(), []
@@ -1539,8 +1547,9 @@ def output_states(outputs, now, read=read_time):
             continue
         since = _UNREAD.setdefault(o["id"], (now, why))[0]
         _UNREAD[o["id"]] = (since, why)
-        if now - since > o["max_age"]:
-            out[o["id"]] = (True, None, f"unreadable for {fmt_age(now - since)} ({why}), max {fmt_age(o['max_age'])}")
+        unread = o.get("max_unread", o["max_age"])
+        if now - since > unread:
+            out[o["id"]] = (True, None, f"unreadable for {fmt_age(now - since)} ({why}), max {fmt_age(unread)}")
         else:
             log(f"freshness {o['id']}: not read: {why}")
             out[o["id"]] = (None, None, why)
@@ -1616,7 +1625,10 @@ def freshness_plan(world, outputs, states, threads, watcher_pk, valid=verify_eve
         steps = [e for e in evs if e.get("pubkey") == watcher_pk and STALE_STEP.match(first_line(e))
                  and STALE_STEP.match(first_line(e)).group("id") == oid and (valid is None or valid(e))]
         up = above(world.org, owner)
-        target = up[0] if up and up[0] not in PEOPLE else None
+        # A person is a valid escalation for freshness (staff 93f3221b, 2026-12-17): the liveness outputs are
+        # owned by the CoS, whose only step up is Brian, and skipping people left a crash-looped fleet with one
+        # stale post and no escalation for 22 hours. The asks keep their never-a-person rule (escalation_target).
+        target = up[0] if up else None
         if target is None:
             continue
         if steps:
