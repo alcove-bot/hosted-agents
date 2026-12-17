@@ -33,7 +33,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promise-watcher
-        image: ghcr.io/pulp/promise-watcher-rh@sha256:d75be25315dc2c83b412c7d45df0d26ee2fbd3029f507cc82149796b35d19345  # v0.1.3 (352d90f8), registry digest
+        image: ghcr.io/pulp/promise-watcher-rh@sha256:20b774950b390f84e4f97d12ddfad984f95cbe6ebc0a214f2267643c6c74955b  # v0.1.4 (escalation, 4606bc3), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
