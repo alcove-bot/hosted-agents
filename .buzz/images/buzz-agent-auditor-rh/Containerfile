@@ -19,7 +19,7 @@
 #
 # v0.2.0 is the GitHub move: the base is unchanged at v0.2.5. Bump the tag and
 # digest below deliberately.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.2@sha256:246d7dc8f919689b6a843f27c56a533f83f4f080275824831113d03530d30591
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.3@sha256:4c6f75dfef3d7fba5cf75c3e89078e4dab2a8079d58737437d96fb05e0179760
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 # Tools onto PATH; config into /opt/agent. Root owned so the running agent (an
