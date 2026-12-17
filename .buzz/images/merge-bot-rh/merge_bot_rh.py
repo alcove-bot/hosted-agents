@@ -6,6 +6,10 @@ files to change types (.buzz/config/merge-bot/change-types.yaml on main), checks
 Buzz posts in RH #staff, verified here) and merges with the record in the commit message. A pull request that touches
 anything outside the Buzz paths is not its business and is left alone.
 
+A type may also name `auto` roles (Brian's decision, 2026-12-17, staff a9878ceb): a pull request whose author's role
+is in it needs no review line for that type and merges as soon as the head sha's check runs pass. Trust and
+enforcement types keep their review line; the config decides which is which.
+
 It is automation plus an audit trail, not a hard fence: it merges with the hosted-pulp-bot token that cos-rh and
 PulpBot also hold (Brian's choice of one shared GitHub identity), so anything holding that token could merge without
 it. Every merge it makes carries a `Merged-by: merge-bot-rh` trailer with the review event ids, so the auditor can
@@ -168,7 +172,7 @@ def above(org, role):
 
 
 def load_types(text):
-    """[{"name", "paths", "review": {"roles": [...]} or None, "author_alone": [...]}], first match wins."""
+    """[{"name", "paths", "roles", "authors", "author_alone", "auto"}], first match wins."""
     doc = yaml.safe_load(text) or {}
     out = []
     for t in doc.get("types") or []:
@@ -176,7 +180,8 @@ def load_types(text):
         out.append({"name": str(t["name"]), "paths": [str(p) for p in t.get("paths") or []],
                     "roles": [str(r) for r in (review or {}).get("roles") or []],
                     "authors": [str(r) for r in t.get("authors") or []],
-                    "author_alone": [str(r) for r in t.get("author_alone") or []]})
+                    "author_alone": [str(r) for r in t.get("author_alone") or []],
+                    "auto": [str(r) for r in t.get("auto") or []]})
     return out
 
 
@@ -301,10 +306,14 @@ def decide(pr, files, types, org, reviews):
         return {"merge": False, "why": why, "types": sorted(used), "reviews": []}
     # A reviewer is a role the type names, never the author's own role, and never a role that reports to the author.
     below_author = {r for r in org["up"] if author_role and author_role in above(org, r)}
-    counted = []
+    counted, auto_used = [], set()
     for name, t in sorted(used.items()):
         if t["authors"] and author_role not in t["authors"]:
             why.append(f"{name}: only {' or '.join(t['authors'])} may author this type (author: {author_role or pr.get('author')})")
+            continue
+        if author_role and author_role in t["auto"]:
+            # Routine change (staff a9878ceb): no review line, merged once the head sha's check runs pass.
+            auto_used.add(name)
             continue
         if author_role and author_role in t["author_alone"]:
             continue
@@ -316,7 +325,8 @@ def decide(pr, files, types, org, reviews):
             why.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")
         else:
             counted.extend(r for r in ok if r not in counted)
-    return {"merge": not why, "why": why, "types": sorted(used), "reviews": counted}
+    return {"merge": not why, "why": why, "types": sorted(used), "reviews": counted,
+            "checks": "required" if auto_used else None}
 
 
 def merge_message(pr, d):
@@ -325,7 +335,7 @@ def merge_message(pr, d):
     if d["reviews"]:
         lines.append("Reviews: " + "; ".join(f"{r['role']} {r['pubkey'][:8]} event {r['id']}" for r in d["reviews"]))
     else:
-        lines.append("Reviews: none required")
+        lines.append("Reviews: none required" + (" (auto, checks passed)" if d.get("checks") == "pass" else ""))
     # The trailer the auditor's landing check looks for on every Buzz path merge.
     lines += ["", f"Merged-by: merge-bot-rh",
               f"Review-events: {' '.join(r['id'] for r in d['reviews']) or 'none'}"]
@@ -421,6 +431,20 @@ def merge(pr, d):
     return github("PUT", f"/repos/{REPO}/pulls/{pr['number']}/merge",
                   {"sha": pr["head"], "merge_method": "squash", "commit_title": f"{title} (#{pr['number']})",
                    "commit_message": rest})
+
+
+def checks_state(sha):
+    """("pass"|"pending"|"fail", names) for the head sha's check runs: an auto type merges only on a pass. A head
+    sha no workflow ran on has no check runs, which passes: the tests that exist are the gate that exists."""
+    runs = (github("GET", f"/repos/{REPO}/commits/{sha}/check-runs") or {}).get("check_runs") or []
+    names = ", ".join(str(r.get("name") or "?") for r in runs)
+    pending = [r for r in runs if r.get("status") != "completed" or r.get("conclusion") is None]
+    if pending:
+        return "pending", ", ".join(str(r.get("name") or "?") for r in pending)
+    failed = [r for r in runs if r.get("conclusion") not in ("success", "skipped", "neutral")]
+    if failed:
+        return "fail", names
+    return "pass", names
 
 
 # ---------- git (for modes and renames, which the files API does not give) ----------
@@ -556,7 +580,8 @@ def pass_summary(n_open, seconds, now=None):
     """Logs `pass: ...` when the counts differ from the last pass's, or HEARTBEAT_S after the last such line."""
     now = time.time() if now is None else now
     summary = f"{n_open} open, " + ", ".join(f"{k} {_tally.get(k, 0)}" for k in
-                                             ("mine", "waiting", "merged", "refused", "unread", "errors"))
+                                             ("mine", "waiting", "pending", "checks", "merged", "refused", "unread",
+                                              "errors"))
     if summary != _last["summary"] or now - _last["at"] >= HEARTBEAT_S:
         log(f"pass: {summary} ({seconds:.0f} s)")
         _last.update(summary=summary, at=now)
@@ -612,6 +637,23 @@ def decide_one(pr, org, channels, types, events, act, only):
         events = review_events(channels)
     reviews = counted_reviews(events, REPO, pr["number"], pr["head"], org, channels)
     d = decide(pr, files, types, org, reviews)
+    if d["merge"] and d.get("checks") == "required":
+        # An auto type merged without a line, so the tests are the gate: pending waits silently for the next
+        # pass, a failure says so once, and only a pass reaches the merge.
+        state, names = checks_state(pr["head"])
+        d = {**d, "checks": state}
+        if state == "pending":
+            count("pending")
+            if not act or only is not None:
+                print(json.dumps({"number": pr["number"], **d, "checks_names": names}, indent=1))
+            return events
+        if state == "fail":
+            count("checks")
+            if not act:
+                print(json.dumps({"number": pr["number"], **d, "checks_names": names}, indent=1))
+                return events
+            comment_once(pr["number"], pr["head"], f"not merged: failing checks on {pr['head'][:12]}: {names}")
+            return events
     if not act:
         print(json.dumps({"number": pr["number"], **d}, indent=1))
         return events

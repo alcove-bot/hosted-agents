@@ -130,12 +130,25 @@ class LoginRoles(unittest.TestCase):
 
 
 class Decide(unittest.TestCase):
-    def test_nothing_from_the_shared_login_merges_alone(self):
-        charter = files(".buzz/agents/pulpbot/charter.md")
+    def test_routine_types_auto_merge_from_the_shared_login_but_wait_for_checks(self):
+        # Routine changes (staff a9878ceb): a definition, docs, staff or image change from the shared login
+        # needs no review line; the head sha's check runs are the gate (checked in AutoMerge below).
+        for path in (".buzz/agents/pulpbot/charter.md", ".buzz/README.md", ".buzz/staff/promises.md",
+                     ".buzz/images/buzz-agent-pulpbot/Containerfile"):
+            d = decide(pr(), files(path), [])
+            self.assertTrue(d["merge"], path)
+            self.assertEqual(d["checks"], "required", path)
+            self.assertEqual(d["reviews"], [], path)
+
+    def test_trust_and_enforcement_still_need_a_person_even_from_the_shared_login(self):
+        charter = files(".buzz/agents/pulpbot/agent.yaml")
         self.assertFalse(merges(pr(), charter))
         self.assertFalse(merges(pr(), charter, "cos-rh"))  # cos-rh's own line cannot approve its shared login
         self.assertFalse(merges(pr(), charter, "brians-claude"))  # signer of record, in no approver list (541a7c50)
         self.assertTrue(merges(pr(), charter, "dkliban"))
+        for path in ("deploy/buzz-agents/pulpbot-deployment.yaml", ".buzz/config/freshness.yaml",
+                     ".github/workflows/build-buzz-agent-pulpbot.yml"):
+            self.assertFalse(merges(pr(), files(path)), path)  # deploy and enforcement have no auto roles
 
     def test_brians_claudes_edits_need_a_person_line_even_for_definitions(self):
         charter = files(".buzz/agents/pulpbot/charter.md")
@@ -195,6 +208,65 @@ class Decide(unittest.TestCase):
         self.assertIn(f"Review-events: {d['reviews'][0]['id']}", msg)
         alone = m.merge_message(pr(), {"types": ["definition"], "reviews": []})
         self.assertTrue(alone.endswith("Merged-by: merge-bot-rh\nReview-events: none"))
+
+
+class AutoMerge(unittest.TestCase):
+    """An auto merge waits for the head sha's check runs: pending waits silently for the next pass, a failure says
+    so once, and only a pass reaches the merge (staff a9878ceb: routine changes merge as soon as tests pass)."""
+
+    def setUp(self):
+        self.calls, self.comments = [], []
+        for x in [mock.patch.object(m, "api_paths", return_value=[".buzz/agents/pulpbot/charter.md"]),
+                  mock.patch.object(m, "changed_files",
+                                    return_value=files(".buzz/agents/pulpbot/charter.md")),
+                  mock.patch.object(m, "comment_once",
+                                    side_effect=lambda n, h, t: self.comments.append((n, h, t))),
+                  mock.patch.object(m, "merge", side_effect=lambda p, d: self.calls.append(("merge", p["number"])))]:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def run_with(self, runs):
+        def github(method, path, body=None):
+            self.calls.append((method, path))
+            if path == f"/repos/{m.REPO}/commits/{SHA}/check-runs":
+                return {"check_runs": runs}
+            raise AssertionError(f"unexpected call {method} {path}")
+        with mock.patch.object(m, "github", side_effect=github):
+            m.decide_one(pr(), ORG, [CH], TYPES, [], True, None)
+
+    def test_pending_waits_silently_for_the_next_pass(self):
+        self.run_with([{"name": "test-buzz-merge-bot-rh", "status": "in_progress", "conclusion": None}])
+        self.assertEqual(self.comments, [])
+        self.assertFalse(any(c[0] == "merge" for c in self.calls))
+
+    def test_a_failure_comments_once_and_does_not_merge(self):
+        self.run_with([{"name": "test-buzz-merge-bot-rh", "status": "completed", "conclusion": "failure"}])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("failing checks", self.comments[0][2])
+        self.assertFalse(any(c[0] == "merge" for c in self.calls))
+
+    def test_a_pass_merges(self):
+        self.run_with([{"name": "test-buzz-merge-bot-rh", "status": "completed", "conclusion": "success"}])
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.calls[-1][0], "merge")
+
+    def test_no_check_runs_at_all_is_a_pass(self):
+        self.run_with([])
+        self.assertEqual(self.calls[-1][0], "merge")
+
+    def test_skipped_and_neutral_count_as_passes(self):
+        self.run_with([{"name": "a", "status": "completed", "conclusion": "skipped"},
+                       {"name": "b", "status": "completed", "conclusion": "neutral"},
+                       {"name": "c", "status": "completed", "conclusion": "success"}])
+        self.assertEqual(self.calls[-1][0], "merge")
+
+    def test_a_completed_run_without_a_conclusion_is_pending_not_a_pass(self):
+        self.run_with([{"name": "a", "status": "completed", "conclusion": None}])
+        self.assertFalse(any(c[0] == "merge" for c in self.calls))
+
+    def test_no_auto_list_holds_brians_claude_or_a_stranger(self):
+        for t in TYPES:
+            self.assertNotIn("brians-claude", t["auto"], t["name"])  # its pull requests keep needing a line (541a7c50)
 
 
 class Deployment(unittest.TestCase):
@@ -391,7 +463,7 @@ class PassSummary(unittest.TestCase):
         m.pass_summary(40, 3.2, now=1000)
         m.pass_summary(40, 3.1, now=1070)
         self.assertEqual(len(self.logged), 1)
-        self.assertIn("pass: 40 open, mine 6, waiting 6, merged 0, refused 0, unread 0, errors 0", self.logged[0])
+        self.assertIn("pass: 40 open, mine 6, waiting 6, pending 0, checks 0, merged 0, refused 0, unread 0, errors 0", self.logged[0])
         m.count("merged")
         m.pass_summary(40, 3.0, now=1140)
         self.assertEqual(len(self.logged), 2)
@@ -408,7 +480,7 @@ class PassSummary(unittest.TestCase):
              mock.patch.object(m, "decide_one", side_effect=one):
             m.one_pass()
         self.assertEqual(len(self.logged), 1)
-        self.assertIn("pass: 3 open, mine 3, waiting 2, merged 1,", self.logged[0])
+        self.assertIn("pass: 3 open, mine 3, waiting 2, pending 0, checks 0, merged 1,", self.logged[0])
 
 
 class _Resp:

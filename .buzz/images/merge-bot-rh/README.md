@@ -12,14 +12,20 @@ them.
 
 - **Its business:** pull requests from a branch of pulp/hosted-agents itself whose every changed file is on a Buzz path
   (`.buzz/`, `deploy/buzz-agents*`, `.github/workflows/build-buzz-*`). Forks, drafts and anything else are left alone.
-- **Rules:** `.buzz/config/merge-bot/change-types.yaml` maps paths to change types, who may author each and the review
-  each needs; `.buzz/config/merge-bot/roster.yaml` names the review channel (RH #staff), the org chart and the login
-  roles. All are read from `main` only.
+- **Rules:** `.buzz/config/merge-bot/change-types.yaml` maps paths to change types, who may author each, the review
+  each needs and which roles' changes are `auto`; `.buzz/config/merge-bot/roster.yaml` names the review channel
+  (RH #staff), the org chart and the login roles. All are read from `main` only.
 - **Login roles:** bmbouter is Brian's Claude, which pushes as bmbouter; a line from Brian, Dennis or Decko approves
   its pull requests and its own line never does. hosted-pulp-bot is shared by cos-rh and PulpBot, so its pull requests
   take PulpBot's role: none merges alone, and each needs a line from Brian's Claude or a person.
-- **Enforcement** (the bot, its config, the org chart, its build and deploy, and auditor-rh) may be authored only from
-  the bmbouter login and approved only by Brian, Dennis or Decko.
+- **Enforcement** (the bot, its config, the org chart, its build and deploy, the auditor, the promise-watcher and
+  every workflow that builds or tests them) may be authored only by cos-rh's login (hosted-pulp-bot) and approved only
+  by Brian, Dennis or Decko. Trust (keys, owner tags, who an agent answers to) and deploy (where every credential
+  mounts) keep a review line too.
+- **Auto-merge** (Brian's decision, 2026-12-17, staff a9878ceb): routine types (definitions, docs, staff state, image
+  contents) merge with no review line as soon as the head sha's check runs pass. Pending checks wait silently for the
+  next pass, a failure is commented once, and a head sha no workflow ran on passes. brians-claude is in no auto list,
+  so its pull requests still need a line from a person (staff 541a7c50).
 - **A review line** is a Buzz post in RH #staff: `review: pulp/hosted-agents#<n> <40 hex head sha> approve`. The bot
   verifies its signature itself, and counts it only from a role the type names, other than the author's and not below
   it on the org chart.
@@ -31,7 +37,7 @@ them.
   written into the clone's config and git does not fall back to anonymous fetches.
   A timeout (`GIT_TIMEOUT_S`, 300 s) is the network, not the clone: it is logged and left for the next pass, with no
   wipe. git's own gc runs inside the fetch, never detached beside the next one.
-- **It says it is alive:** after a pass it logs `pass: <open> open, mine, waiting, merged, refused, unread, errors`
+- **It says it is alive:** after a pass it logs `pass: <open> open, mine, waiting, pending, checks, merged, refused, unread, errors`
   when the counts differ from the last pass, and otherwise every `HEARTBEAT_S` (1800 s). A quiet log with no such
   line for longer than that means the loop is stuck.
 - **Deploy:** the Deployment pins the image by registry digest before it runs (a test checks this).
