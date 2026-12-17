@@ -21,7 +21,12 @@
 # events; anything that could change the cluster (apply, delete, edit, exec,
 # rsh, cp, create, ...) is refused. `get secret` with -o yaml/json/jsonpath/
 # go-template/template is refused too (values in the output), and --debug is
-# refused because it logs the Authorization header. The kubeconfig is written
+# refused because it logs the Authorization header, and every flag that could
+# override the built kubeconfig (--server/-s, --kubeconfig, --context,
+# --cluster, --user, --token, --insecure-skip-tls-verify,
+# --certificate-authority, --tls-server-name, =value and space forms) is
+# refused too: oc lets a later flag reroute the bearer token to any host.
+# The kubeconfig is written
 # mode 600 into a temp file that is deleted when the command exits; the token
 # never reaches argv or the screen. stdout is whatever oc prints.
 # The secret-broker split (leak-proofing, 2026-12-14): the session container
@@ -53,6 +58,19 @@ shift 2
 for a in "$@"; do
   case "$a" in
     --debug) echo "oc-ro: --debug logs the Authorization header; not allowed" >&2; exit 2 ;;
+    # Later flags override the kubeconfig this wrapper built, so any of these
+    # would send the bearer token to a host of the caller's choosing, in both
+    # the --flag=value and --flag value forms.
+    --server|-s|--server=*|-s=*|\
+    --kubeconfig|--kubeconfig=*|\
+    --context|--context=*|\
+    --cluster|--cluster=*|\
+    --user|--user=*|\
+    --token|--token=*|\
+    --insecure-skip-tls-verify|\
+    --certificate-authority|--certificate-authority=*|\
+    --tls-server-name|--tls-server-name=*)
+      echo "oc-ro: '$a' overrides the server, kubeconfig or token; not allowed" >&2; exit 2 ;;
   esac
 done
 if [ "$verb" = "get" ]; then

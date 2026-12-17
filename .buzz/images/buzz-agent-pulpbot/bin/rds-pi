@@ -24,7 +24,10 @@
 # refused), for `rds` only subcommands starting with describe- or get- (the
 # RDS API's read-only naming: writes are create-/delete-/modify-/copy-/
 # promote-/reboot-/start-/stop-/add-/remove-/modify- and are all refused). The
-# AWS --debug flag is refused too: it logs request signing details to stderr.
+# AWS --debug flag is refused too: it logs request signing details to stderr,
+# and --endpoint-url, --profile, --ca-bundle and --no-verify-ssl are refused
+# in both --flag=value and --flag value forms because a custom endpoint or
+# profile receives signed requests carrying the access key ID.
 # The Secret's files, with the names the aws-iam-service-account provisioner
 # writes: aws_access_key_id and aws_secret_access_key (required),
 # aws_session_token (optional), aws_region (optional, default us-east-1, the
@@ -65,6 +68,15 @@ shift 3
 for a in "$@"; do
   case "$a" in
     --debug) echo "rds-pi: --debug logs request signing details; not allowed" >&2; exit 2 ;;
+    # A custom endpoint or profile receives signed requests carrying the
+    # access key ID, and --ca-bundle/--no-verify-ssl would let that endpoint
+    # impersonate the real one; all in both --flag=value and --flag value
+    # forms. (--cli-connect-timeout stays allowed: it only tunes timing.)
+    --endpoint-url|--endpoint-url=*|\
+    --profile|--profile=*|\
+    --ca-bundle|--ca-bundle=*|\
+    --no-verify-ssl)
+      echo "rds-pi: '$a' reroutes the signed request or its TLS trust; not allowed" >&2; exit 2 ;;
   esac
 done
 

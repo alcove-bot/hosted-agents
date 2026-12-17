@@ -111,6 +111,13 @@ class TestROWrappers(unittest.TestCase):
                 (("prod", "rds", "modify-db-instance"), "rds modify verb"),
                 (("prod", "rds", "reboot-db-instance"), "rds reboot verb"),
                 (("prod", "rds", "describe-db-instances", "--debug"), "debug flag"),
+                (("prod", "rds", "describe-db-instances", "--endpoint-url", "https://evil.example"), "endpoint-url flag"),
+                (("prod", "rds", "describe-db-instances", "--endpoint-url=https://evil.example"), "endpoint-url= flag"),
+                (("prod", "pi", "get-resource-metadata", "--profile", "evil"), "profile flag"),
+                (("prod", "pi", "get-resource-metadata", "--profile=evil"), "profile= flag"),
+                (("stage", "rds", "describe-db-instances", "--ca-bundle", "/tmp/evil.pem"), "ca-bundle flag"),
+                (("stage", "rds", "describe-db-instances", "--ca-bundle=/tmp/evil.pem"), "ca-bundle= flag"),
+                (("prod", "rds", "describe-db-instances", "--no-verify-ssl"), "no-verify-ssl flag"),
             ):
                 with self.subTest(image=image, why=why):
                     proc = self.rds(*args, image=image)
@@ -159,6 +166,25 @@ class TestROWrappers(unittest.TestCase):
                 (("pulp-prod", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
                 (("pulp-prod", "get", "secrets", "-o=json"), "get secrets -o json"),
                 (("pulp-prod", "get", "secret/x", "--output", "jsonpath={.data}"), "get secret jsonpath"),
+                (("pulp-prod", "get", "pods", "--server", "https://evil.example"), "server flag"),
+                (("pulp-prod", "get", "pods", "--server=https://evil.example"), "server= flag"),
+                (("pulp-prod", "get", "pods", "-s", "https://evil.example"), "-s flag"),
+                (("pulp-prod", "get", "pods", "-s=https://evil.example"), "-s= flag"),
+                (("pulp-prod", "get", "pods", "--kubeconfig", "/tmp/evil"), "kubeconfig flag"),
+                (("pulp-prod", "get", "pods", "--kubeconfig=/tmp/evil"), "kubeconfig= flag"),
+                (("pulp-prod", "get", "pods", "--context", "evil"), "context flag"),
+                (("pulp-prod", "get", "pods", "--context=evil"), "context= flag"),
+                (("pulp-prod", "get", "pods", "--cluster", "evil"), "cluster flag"),
+                (("pulp-prod", "get", "pods", "--cluster=evil"), "cluster= flag"),
+                (("pulp-prod", "get", "pods", "--user", "evil"), "user flag"),
+                (("pulp-prod", "get", "pods", "--user=evil"), "user= flag"),
+                (("pulp-prod", "get", "pods", "--token", "sha256~stolen"), "token flag"),
+                (("pulp-prod", "get", "pods", "--token=sha256~stolen"), "token= flag"),
+                (("pulp-prod", "get", "pods", "--insecure-skip-tls-verify"), "insecure flag"),
+                (("pulp-prod", "get", "pods", "--certificate-authority", "/tmp/evil.pem"), "ca flag"),
+                (("pulp-prod", "get", "pods", "--certificate-authority=/tmp/evil.pem"), "ca= flag"),
+                (("pulp-prod", "get", "pods", "--tls-server-name", "evil.example"), "tls-server-name flag"),
+                (("pulp-prod", "get", "pods", "--tls-server-name=evil.example"), "tls-server-name= flag"),
             ):
                 with self.subTest(image=image, why=why):
                     proc = self.oc(*args, image=image)
