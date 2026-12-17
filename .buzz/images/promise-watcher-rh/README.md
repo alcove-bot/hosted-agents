@@ -21,7 +21,6 @@ What it does, by code and with no model:
   escalation may reach a person, unlike the asks: a liveness output is owned by the CoS, whose only step up is
   Brian, and a silent stale liveness is exactly what he must hear about; STALE_ESCALATE_S (4 h) of owner silence
   brings one `escalated: stale` mentioning him.
-- Outputs declared in freshness.yaml or an agent.yaml `outputs:` get `stale:` and `fresh:` posts.
 - Escalation of stale agents (Brian, 2026-12-17, after every RH agent and cos-rh crash looped for about 22 hours
   while the only reader of the stale: posts was cos-rh): each agent's liveness is its check-in, and past its max gap
   (freshness.yaml `escalation:` max_gap, default 6h, or `gaps: {<role>: <age>}`) it is stale here. One top level
