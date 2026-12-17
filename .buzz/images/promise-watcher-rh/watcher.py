@@ -1656,6 +1656,195 @@ def with_cos_home(homes, text):
     return homes
 
 
+# ---------- Escalation of stale agents (Brian, 2026-12-17, approved design; built by Brian's Claude) ----------
+#
+# On 2026-12-16 to 17 every RH agent, its CoS among them, crash looped for about 22 hours. The stale: posts landed in
+# #staff, where only the CoS answers, and the CoS was down too: detection worked and escalation failed. So, in code
+# and with no model call:
+#
+# Check-ins. Each agent's liveness is its check-in: its liveness-<role> output above (cos-rh's included). An agent
+# is stale here when its check-in is older than its max gap: .buzz/config/freshness.yaml `escalation:` max_gap
+# (default ESC_GAP_S, 6 h) or its own entry in
+# `gaps: {<role>: <age>}`. An unreadable check-in counts from when this process first failed to read it, and at
+# least from its open stale: alert less the alert's max age, so a restart of this pod does not reset it. A role
+# mid follow is neither stale nor fresh.
+#
+# The first alert stays the stale: post to cos-rh (above). Then one top level post in #staff (ESC_CHANNEL), first
+# line `escalation: stale <role>, <role> (<why>)`, mentioning Brian's Claude's key from the org chart, when any of:
+# the CoS itself is stale; at least half the agents (the CoS counted) are stale at once; or a stale: alert is
+# ESC_UNANSWERED_S (1 h) old with no post from the CoS in its thread and its agent is stale. When that post is
+# ESC_BRIAN_S (1 h) old with no post from Brian's Claude in its thread and an agent it names is still not fresh, one reply
+# `escalation: to Brian ...` mentioning Brian's key from the org chart (his phone hears it through the Buzz app).
+# One incident at a time: while the newest escalation post has no `resolved:` reply, nothing new is posted; once
+# every agent it names is fresh again (or no longer watched) the watcher replies `resolved: stale <roles> ...` and the
+# next trigger opens a new one. `escalation:` is a prefix of its own, so no watcher that filters stale: lines drops
+# it. Its own signed posts are the state. A drill (`drill: {role, max_gap}`) watches a made up role with no tick
+# port, unreadable from its first read, so it is stale once its max gap has passed and escalates by itself: the
+# live check of this chain. It never counts among the agents.
+
+ESC_CHANNEL = STAFF_CHANNEL
+ESC_GAP_S = 6 * 3600
+ESC_UNANSWERED_S = int(os.environ.get("ESC_UNANSWERED_S", "3600"))
+ESC_BRIAN_S = int(os.environ.get("ESC_BRIAN_S", "3600"))
+ESC_COS = COS_ROLE
+ESC_ROLE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,40}\Z")
+ESC_POST = re.compile(r"\Aescalation: stale (?P<roles>[a-z0-9][a-z0-9-]{0,40}(?:, [a-z0-9][a-z0-9-]{0,40}){0,63}) \(")
+ESC_STEP = re.compile(r"\Aescalation: to Brian(?:[ ,]|\Z)")
+ESC_RESOLVED = re.compile(r"\Aresolved: stale ")
+
+
+def load_escalation(doc, org, roles):
+    """(conf, problems) from config/freshness.yaml's `escalation:` block: conf {"gap": s, "gaps": {role: s},
+    "drill": (role, s) or None}. roles are the watched agents; a missing block means the defaults."""
+    conf, problems = {"gap": ESC_GAP_S, "gaps": {}, "drill": None}, []
+    e = doc.get("escalation") if isinstance(doc, dict) else None
+    if e is None:
+        return conf, problems
+    if not isinstance(e, dict):
+        return conf, [f"{FRESHNESS_PATH} escalation: a mapping"]
+    if "max_gap" in e:
+        g = max_age_s(e.get("max_gap"))
+        if g is None or g < 600:
+            problems.append(f"{FRESHNESS_PATH} escalation: max_gap is <n>m or <n>h, at least 10m")
+        else:
+            conf["gap"] = g
+    gaps = e.get("gaps") or {}
+    for r, v in (gaps.items() if isinstance(gaps, dict) else []):
+        g = max_age_s(v)
+        if r not in roles:
+            problems.append(f"{FRESHNESS_PATH} escalation: gaps: {r!r} is not a watched agent")
+        elif g is None or g < 600:
+            problems.append(f"{FRESHNESS_PATH} escalation: gaps: {r}: <n>m or <n>h, at least 10m")
+        else:
+            conf["gaps"][r] = g
+    if not isinstance(gaps, dict):
+        problems.append(f"{FRESHNESS_PATH} escalation: gaps is a mapping of role to max gap")
+    d = e.get("drill")
+    if d is not None:
+        r = str(d.get("role") or "") if isinstance(d, dict) else ""
+        g = max_age_s(d.get("max_gap")) if isinstance(d, dict) else None
+        if not ESC_ROLE.match(r) or r in org or r in roles or g is None:
+            problems.append(f"{FRESHNESS_PATH} escalation: drill is {{role: <a name no role has>, max_gap: <n>m}}")
+        else:
+            conf["drill"] = (r, g)
+    return conf, problems
+
+
+def checkin_outputs(world, conf):
+    """The check-in that has no liveness output: the drill's. Read like liveness; its max age is its gap, so
+    output_states calls it stale exactly when the escalation does."""
+    out = []
+    if conf["drill"]:
+        r, g = conf["drill"]
+        out.append({"id": f"checkin-{r}", "owner": ESC_COS, "max_age": g, "about": "an escalation drill",
+                    "source": ("liveness", r)})
+    return out
+
+
+def checkin_age(o, st, thread, now):
+    """How old an output's check-in is, or None when that cannot be said now (not read yet)."""
+    if st is None or st[0] is None:
+        return None
+    stale, age, _ = st
+    if age is not None:
+        return age
+    a = now - _UNREAD.get(o["id"], (now, ""))[0]
+    if thread:
+        a = max(a, now - _at(thread["post"]) + o["max_age"])
+    return a
+
+
+def checkin_ages(outputs, states, threads, now):
+    """{role: age or None} for every liveness output and check-in output."""
+    return {o["source"][1]: checkin_age(o, states.get(o["id"]), threads.get(o["id"]), now)
+            for o in outputs if o["source"][0] == "liveness"}
+
+
+def escalation_incident(posts, thread_of, watcher_pk, valid=verify_event):
+    """{"post", "events"} for the newest escalation post in ESC_CHANNEL that has no resolved: reply, else None."""
+    mine = [e for e in posts if e.get("pubkey") == watcher_pk and top_level(e) and ESC_POST.match(first_line(e))
+            and (valid is None or valid(e))]
+    if not mine:
+        return None
+    root = max(mine, key=lambda e: (_at(e), e.get("id", "")))
+    evs = thread_of(ESC_CHANNEL, root["id"])
+    if any(x.get("pubkey") == watcher_pk and x.get("id") != root["id"] and ESC_RESOLVED.match(first_line(x))
+           and (valid is None or valid(x)) for x in evs):
+        return None
+    return {"post": root, "events": evs}
+
+
+def escalation_plan(world, ages, conf, threads, incident, watcher_pk, valid=verify_event):
+    """posts [(channel, reply to or None, mention pubkey or None, text)] for this pass, at most one."""
+    now = world.now()
+    drill = conf["drill"][0] if conf["drill"] else None
+
+    def gap(r):
+        return conf["drill"][1] if r == drill else conf["gaps"].get(r, conf["gap"])
+
+    def note(r):
+        return f"{r} {fmt_age(ages[r])} ago (max {fmt_age(gap(r))})" if ages.get(r) is not None else f"{r} not read"
+    stale = sorted(r for r, a in ages.items() if a is not None and a > gap(r))
+    fresh = {r for r, a in ages.items() if a is not None and a <= gap(r)}
+    key = lambda role: world.org.get(role, ("",))[0] or None  # noqa: E731
+    if incident is not None:
+        root = incident["post"]
+        evs = _sorted(incident["events"], root["id"])
+        named = ESC_POST.match(first_line(root)).group("roles").split(", ")
+        still = [r for r in named if r in ages and r not in fresh]
+        if not still:
+            return [(ESC_CHANNEL, root["id"], None, f"resolved: stale {', '.join(named)} checked in again, each within "
+                     f"its max gap ({'; '.join(note(r) for r in named if r in ages) or 'no longer watched'})")]
+        stepped = any(e.get("pubkey") == watcher_pk and ESC_STEP.match(first_line(e)) and (valid is None or valid(e))
+                      for e in evs)
+        answered = owner_moved(evs, root["id"], key("brians-claude") or "") >= _at(root)
+        quiet = now - _at(root)
+        if not stepped and not answered and quiet >= ESC_BRIAN_S:
+            return [(ESC_CHANNEL, root["id"], key("brian"),
+                     f"escalation: to Brian, no word from Brian's Claude here for {fmt_age(quiet)}\n"
+                     f"Brian: these agents are still not checking in: {'; '.join(note(r) for r in still)}. Brian's "
+                     f"Claude has not answered this thread. promise-watcher replies resolved: here once they check in.")]
+        return []
+    agents = [r for r in ages if r != drill]
+    why = []
+    if ESC_COS in stale:
+        why.append("the CoS is stale")
+    n = len([r for r in stale if r != drill])
+    if n and 2 * n >= len(agents):
+        why.append(f"{n} of {len(agents)} agents stale")
+    cos_pk = key(ESC_COS) or ""
+    quiet = []
+    for r in stale:
+        t = threads.get(f"liveness-{r}")
+        if r != drill and t and now - _at(t["post"]) >= ESC_UNANSWERED_S and \
+                owner_moved(t["events"], t["post"]["id"], cos_pk) < _at(t["post"]):
+            quiet.append(r)
+    if quiet:
+        why.append(f"no word from the CoS on the stale alert for {', '.join(quiet)} in {fmt_age(ESC_UNANSWERED_S)}")
+    if drill in stale:
+        why.append("a drill")
+    if not why:
+        return []
+    return [(ESC_CHANNEL, None, key("brians-claude"),
+             f"escalation: stale {', '.join(stale)} ({'; '.join(why)})\n"
+             f"Brian's Claude: these agents' check-ins are past their max gap: {'; '.join(note(r) for r in stale)}. "
+             f"Find out why, get them running, and post in this thread. With no post from you here in "
+             f"{fmt_age(ESC_BRIAN_S)} while one is still stale, promise-watcher asks Brian here. It replies resolved: "
+             f"once every agent named checks in again.")]
+
+
+def escalation_step(world, outputs, states, threads, posts_of, thread_of, watcher_pk, now):
+    """This pass's escalation posts: reads the extra check-ins and the open incident, then escalation_plan."""
+    roles = [o["source"][1] for o in outputs if o["source"][0] == "liveness"]
+    conf = getattr(world, "escalation", None) or load_escalation({}, world.org, roles)[0]
+    extra = checkin_outputs(world, conf)
+    states = dict(states)
+    states.update(output_states(extra, now))
+    ages = checkin_ages(list(outputs) + extra, states, threads, now)
+    incident = escalation_incident(posts_of(ESC_CHANNEL), thread_of, watcher_pk)
+    return escalation_plan(world, ages, conf, threads, incident, watcher_pk)
+
+
 def freshness_read():
     """(world, outputs, problems): the org, homes, agent.yaml docs and config/freshness.yaml from main."""
     homes, texts = {}, {}
@@ -1682,7 +1871,8 @@ def freshness_read():
             continue
     world = World({}, org, {}, homes=homes)
     outputs, problems = load_outputs(doc, agent_docs, org, homes)
-    return world, outputs, problems
+    world.escalation, more = load_escalation(doc, org, [o["source"][1] for o in outputs if o["source"][0] == "liveness"])
+    return world, outputs, problems + more
 
 
 def freshness_pass(watcher_pk, dry=False):
@@ -1703,6 +1893,10 @@ def freshness_pass(watcher_pk, dry=False):
         return t if isinstance(t, list) else []
     threads = stale_threads(world, posts_of, thread_of, watcher_pk, outputs)
     posts, wakes = freshness_plan(world, outputs, states, threads, watcher_pk)
+    try:
+        posts += escalation_step(world, outputs, states, threads, posts_of, thread_of, watcher_pk, now)
+    except Exception as e:  # noqa: BLE001 (the stale: posts above still go out)
+        log(f"escalation: step failed: {type(e).__name__}: {str(e)[:200]}")
     changed = wakes != _FRESH_WAKES
     _FRESH_WAKES.clear()
     _FRESH_WAKES.update(wakes)

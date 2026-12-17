@@ -21,6 +21,16 @@ What it does, by code and with no model:
   escalation may reach a person, unlike the asks: a liveness output is owned by the CoS, whose only step up is
   Brian, and a silent stale liveness is exactly what he must hear about; STALE_ESCALATE_S (4 h) of owner silence
   brings one `escalated: stale` mentioning him.
+- Outputs declared in freshness.yaml or an agent.yaml `outputs:` get `stale:` and `fresh:` posts.
+- Escalation of stale agents (Brian, 2026-12-17, after every RH agent and cos-rh crash looped for about 22 hours
+  while the only reader of the stale: posts was cos-rh): each agent's liveness is its check-in, and past its max gap
+  (freshness.yaml `escalation:` max_gap, default 6h, or `gaps: {<role>: <age>}`) it is stale here. One top level
+  #staff post `escalation: stale <roles> (<why>)` mentions Brian's Claude (key from the org chart) when cos-rh is
+  stale, when at least half the agents are, or when a stale: alert went an hour with no word from cos-rh in its
+  thread; an hour later with no word from Brian's Claude in that thread, one reply `escalation: to Brian ...`
+  mentions Brian. One incident at a time, closed by a `resolved:` reply once every agent named checks in again.
+  A `drill: {role, max_gap}` entry watches a made up agent that never checks in, for a live check.
+
 - Serves each owner's wakes at `GET /wakes/<role>.json` on the Service `promise-watcher-rh:8080`, for the heartbeat
   gate's promise-check in agent-base. The namespace admits every pod in it, so there is no /hook (a POST gets 405).
 

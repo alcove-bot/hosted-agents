@@ -18,3 +18,10 @@ liveness:
   owner: cos-rh
   max_age: 3h
   max_unread: 20m
+# Escalation of stale agents (Brian, 2026-12-17; .buzz/images/promise-watcher-rh/README.md): each agent's liveness is
+# its check-in; past its max gap it is stale here. promise-watcher-rh posts `escalation:` in #staff mentioning Brian's
+# Claude when cos-rh is stale, when at least half the agents are, or when a stale: alert went an hour with no word from
+# cos-rh, mentions Brian in that thread after an hour with no word from Brian's Claude, and replies resolved: once they
+# check in again. max_gap is the default; gaps: {<role>: <age>} sets one agent's (at least 10m).
+escalation:
+  max_gap: 6h
