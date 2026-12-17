@@ -72,6 +72,13 @@ VAULT_AUTH_TAG=""
 [ -s "$SEC/auth-tag" ] && VAULT_AUTH_TAG="$(cat "$SEC/auth-tag")"
 
 fetch_definition() {
+  # A clone saved from another repo (the 2026-12-16 move from pulp-service to
+  # pulp/hosted-agents left one on every state PVC) is thrown away and cloned
+  # fresh, or the fetch below would keep reading the old repo.
+  if [ -d "$REPO_DIR/.git" ] && [ "$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null)" != "$AGENT_DEFINITION_REPO" ]; then
+    echo "agent-entrypoint: saved definition clone is from another repo; cloning $AGENT_DEFINITION_REPO"
+    rm -rf "${REPO_DIR:?}"
+  fi
   if [ -d "$REPO_DIR/.git" ]; then
     timeout "${AGENT_GIT_TIMEOUT:-120}" git -C "$REPO_DIR" fetch -q --depth 1 origin "$AGENT_DEFINITION_REF" && git -C "$REPO_DIR" reset -q --hard FETCH_HEAD
   else
