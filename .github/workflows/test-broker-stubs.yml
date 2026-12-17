@@ -7,6 +7,7 @@ on:
       - '.buzz/images/buzz-agent-pulpbot/bin/**'
       - '.buzz/images/buzz-agent-experiments-rh/bin/**'
       - '.buzz/images/agent-base/tests/test_broker_stubs.py'
+      - '.buzz/images/agent-base/tests/test_ro_wrappers.py'
       - '.github/workflows/test-broker-stubs.yml'
 
 jobs:
@@ -19,3 +20,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Test
         run: python3 .buzz/images/agent-base/tests/test_broker_stubs.py
+      # The standing read-only wrappers (rds-pi, oc-ro) run for real against
+      # fake Secrets at the real mount paths, so the runner needs its sudo.
+      - name: Test read-only wrappers
+        run: python3 .buzz/images/agent-base/tests/test_ro_wrappers.py

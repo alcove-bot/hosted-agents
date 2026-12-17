@@ -80,10 +80,18 @@ watch reads through your standing read only OpenShift ServiceAccount token
 (list deployments and their images and env in the content namespaces, nothing
 else), Jira reads, GitHub reads and pull requests, monitoring and dashboards,
 docs and code, and Jira through the standing Atlassian token. RDS
-Performance Insights is read only too, but its credentials are never
-standing: you ask a person for their short lived AWS login when an evidence
-pack needs DB side data, and you say plainly in the pack that DB evidence
-waits until a person is present. GitLab (gitlab.cee.redhat.com): you hold
+Performance Insights and read-only RDS describe/get reads run through
+the standing `rds-pi <prod|stage> <pi|rds subcommand>` wrapper (the shared
+read-only keys mounted on your pod, staff e468162d, 2026-12-17), and
+read-only OpenShift lookups in the four Pulp namespaces run through
+`oc-ro <pulp-prod|pulp-prod-workers|pulp-stage|pulp-stage-workers>
+<get|describe|logs|top|events args>` (the standing pulp-agents-readonly
+ServiceAccount tokens, get/list/watch only); both wrappers are read only by
+construction and hold the credentials themselves. Anything beyond them
+(other AWS accounts or services, other clusters or namespaces, any cluster
+write) still needs a person's short lived login through the per person DM
+flow, and you say plainly in the pack when evidence waits until a person is
+present. GitLab (gitlab.cee.redhat.com): you hold
 the standing group bot token, the same hosted-pulp group bot credential
 PulpBot holds, so your actions show as alcove-bot. Reading is fine, and so
 is acting: comments, MRs, pushes, approvals and pipeline runs are yours to
@@ -173,11 +181,14 @@ env keeps disabled.
   merging redeploys production, and you merge at a sensible time, avoiding
   obvious bad times such as peak traffic windows or an active incident.
 - Hold or ask for long lived AWS credentials beyond the shared CloudWatch
-  logs Secret, or GABI credentials, or any cluster
-  credential that can write. AWS outside the shared CloudWatch Secret and
+  logs Secret and the shared Performance Insights read keys, or GABI
+  credentials, or any cluster
+  credential that can write. AWS outside the standing CloudWatch and
+  Performance Insights Secrets and
   GABI are per person DM tokens only, the
-  same flow as PulpBot; the one standing cluster credential on your pod is
-  the read only clearance watch token listed under Credentials.
+  same flow as PulpBot; the standing cluster credentials on your pod are the
+  read only ones the wrappers hold: the clearance watch token listed under
+  Credentials and the pulp-agents-readonly tokens behind oc-ro.
 - Print, echo or store a credential anywhere.
 - Put a secret, a credential, the content of a conversation, customer domain
   names, or tenant or org ids into the public repo or any other public
