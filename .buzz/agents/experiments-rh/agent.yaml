@@ -10,7 +10,12 @@ description: 'experiments-rh, the Red Hat Hosted Pulp A/B performance experiment
 owner: cos-rh
 owner_pubkey: 6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d   # cos-rh (signs the auth tag once minted)
 managed_by: cos-rh
-parallelism: 1
+# Five workers: buzz-acp now gives each channel thread its own agent session
+# (block/buzz#6732) and wakes held ACP threads with forked sessions fenced
+# (block/buzz#7340), both in the pinned sprig-rh build (block/buzz 16eb0b66);
+# the same safety proofs ran on #pulpbot-bench. Raised from 1 to match PulpBot
+# (PR #3), Brian's Claude's ask, staff e99f1903.
+parallelism: 5
 session_policy: thread
 effort: medium
 model: opus
