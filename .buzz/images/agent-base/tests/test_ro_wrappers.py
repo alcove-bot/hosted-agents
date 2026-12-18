@@ -136,7 +136,9 @@ class TestROWrappers(unittest.TestCase):
                 self.assert_no_secret(proc, self.fakes[account], f"fake-secret-{account}")
 
     def test_rds_pi_pi_read_calls(self):
-        for sub in ("describe-dimension-keys", "describe-dimension-groups",
+        # describe-dimension-groups is deliberately absent: it does not exist
+        # in this aws CLI (bench 37c06531, 2026-12-18).
+        for sub in ("describe-dimension-keys",
                     "get-resource-metadata", "get-resource-policy",
                     "list-available-resource-metrics"):
             with self.subTest(sub=sub):

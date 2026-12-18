@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# glitchtip: one read-only GlitchTip lookup as a broker tool. The session
+# container mounts no credential Secret, so the GLITCHTIP_TOKEN lives only
+# in the secret-broker sidecar; without BROKER_MODE this forwards argv and
+# stdin to the sidecar (broker-client replays exit code and both streams),
+# with BROKER_MODE it is the sidecar's local path, reading the token from
+# the mounted agent Secret. Read only by construction: exactly one call is
+# wired, a GET of the organizations list, and it prints only a count, never
+# a token, a member or alert body.
+#
+#   glitchtip organizations    print "<n> organizations" for the token
+#
+# The token goes to curl through its config on stdin, never argv, the same
+# pattern as sumo-search. -f plus the jq array check, so an error body
+# (401 detail, HTML) cannot fake a success.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client glitchtip "$@"; fi
+
+set -uo pipefail
+SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
+tok="${GLITCHTIP_TOKEN:-}"
+if [ -z "$tok" ] && [ -s "$SEC/GLITCHTIP_TOKEN" ]; then tok="$(cat "$SEC/GLITCHTIP_TOKEN")"; fi
+[ -n "$tok" ] || { echo "glitchtip: no GLITCHTIP_TOKEN at $SEC/GLITCHTIP_TOKEN; GlitchTip calls have no credentials" >&2; exit 2; }
+
+cmd="${1:-}"
+case "$cmd" in
+  organizations)
+    if out="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" \
+        | curl -q -fsS --max-time 20 --cacert /etc/ssl/certs/ca-certificates.crt -K - \
+            -H 'Accept: application/json' https://glitchtip.devshift.net/api/0/organizations/ 2>&1 \
+        | jq -r 'if type=="array" then length else error("not a list") end' 2>/dev/null)"; then
+      [ -n "$out" ] && echo "$out organizations" || echo "GET /api/0/organizations/ returned no list"
+    else
+      echo "glitchtip: GET /api/0/organizations/ failed" >&2
+      exit 1
+    fi
+    ;;
+  *) echo "usage: glitchtip organizations  (read only; no other call is wired)" >&2; exit 2 ;;
+esac

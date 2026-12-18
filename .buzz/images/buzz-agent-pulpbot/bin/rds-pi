@@ -10,18 +10,25 @@
 #
 #   rds-pi prod rds describe-db-instances --query 'DBInstances[].DBInstanceIdentifier'
 #   rds-pi prod pi describe-dimension-keys --service-type RDS \
-#       --identifier pg-xxxxxxxx --start-time <epoch> --end-time <epoch> \
-#       --metric db.load.avg --group-by Group=DBInstance
+#       --identifier db-QDV6UQ23OB6FAXB7VXUQ7QQH5I --start-time <epoch> \
+#       --end-time <epoch> --metric db.load.avg \
+#       --group-by Group=db.wait_event --dimensions "db.wait_event.name"
 #   rds-pi stage pi list-available-resource-metrics --service-type RDS \
-#       --identifier pg-xxxxxxxx --metric-types os.surface
+#       --identifier db-xxxxxxxx --metric-types os.surface
+#
+# The --identifier must be the DbiResourceId (db-..., read from
+# `rds-pi prod rds describe-db-instances`); the instance name like pulp-prod
+# gets NotAuthorizedException. For top wait events the working group-by is
+# Group=db.wait_event with Dimensions=["db.wait_event.name"]; Group=DBInstance
+# is rejected as not a known group (bench 37c06531, 2026-12-18).
 #
 # <account> is prod (insights-prod, the 296389277756 account that holds the
 # Pulp prod RDS Performance Insights role) or stage (insights-stage); it picks
 # which mounted Secret the keys come from. Only read-only subcommands are
 # accepted: for `pi` an exact allowlist (describe-dimension-keys,
-# describe-dimension-groups, get-resource-metadata, get-resource-policy,
-# list-available-resource-metrics; put-resource-policy is a write and is
-# refused), for `rds` only subcommands starting with describe- or get- (the
+# get-resource-metadata, get-resource-policy,
+# list-available-resource-metrics; describe-dimension-groups does not exist
+# in this aws CLI and put-resource-policy is a write and is refused), for `rds` only subcommands starting with describe- or get- (the
 # RDS API's read-only naming: writes are create-/delete-/modify-/copy-/
 # promote-/reboot-/start-/stop-/add-/remove-/modify- and are all refused). The
 # AWS --debug flag is refused too: it logs request signing details to stderr,
@@ -55,7 +62,7 @@ case "$account" in
 esac
 case "$service" in
   pi)  case "$sub" in
-         describe-dimension-keys|describe-dimension-groups|get-resource-metadata|get-resource-policy|list-available-resource-metrics) : ;;
+         describe-dimension-keys|get-resource-metadata|get-resource-policy|list-available-resource-metrics) : ;;
          *) echo "rds-pi: 'pi $sub' is not a read-only Performance Insights subcommand (put-resource-policy is a write and is never allowed)" >&2; exit 2 ;;
        esac ;;
   rds) case "$sub" in

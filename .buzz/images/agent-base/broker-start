@@ -12,6 +12,17 @@
 # that must hold the credentials themselves run here, where the Secrets are
 # mounted, instead of in the session container.
 set -eu
+# The leak-alarm posts with this pod's agent identity, and the relay's
+# mention preflight needs that identity's auth tag: a tagless send fails
+# with "could not load channel membership for mention preflight" (bench
+# 578f42d8, 2026-12-18). agent-entrypoint exports BUZZ_AUTH_TAG from the
+# definition or the mounted agent Secret; the sidecar has no definition
+# clone, so take it from the Secret (absent means no tag, same as the
+# entrypoint's fallback).
+SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
+if [ -s "$SEC/auth-tag" ]; then
+  export BUZZ_AUTH_TAG="$(tr -d '\n' < "$SEC/auth-tag")"
+fi
 if [ -n "${BROKER_BOOT_COMMAND:-}" ]; then
   sh -c "$BROKER_BOOT_COMMAND" &
 fi

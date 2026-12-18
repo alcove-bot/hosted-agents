@@ -206,7 +206,7 @@ spec:
         - name: GITEA_TOKEN_FILE
           value: /run/secrets/gitea/token
         - name: BROKER_TOOLS
-          value: cloudwatch-logs,gabi-query,git-credential-broker,glab,jira-selftest,oc-ro,pulp-api,rds-pi,reach-selftest,sumo-search
+          value: gh,glitchtip,cloudwatch-logs,gabi-query,git-credential-broker,glab,jira-selftest,oc-ro,pulp-api,rds-pi,reach-selftest,sumo-search
         - name: BROKER_SPAWN_TOOLS
           value: jira-mcp
         # Start-of-pod self test in the sidecar, where the credentials live:
