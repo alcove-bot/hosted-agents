@@ -60,7 +60,7 @@ roles:
   dkliban: {{pubkey: {PK['dkliban']}, github: [dkliban]}}
   ddebrito: {{pubkey: {PK['ddebrito']}, github: [decko]}}
   brians-claude: {{pubkey: {PK['brians-claude']}, reports_to: [brian, dkliban, ddebrito]}}
-  cos-rh: {{pubkey: {PK['cos-rh']}, github: [hosted-pulp-bot], reports_to: brian}}
+  cos-rh: {{pubkey: {PK['cos-rh']}, github: [hosted-pulp-bot], reports_to: [brian, brians-claude]}}
   pulpbot: {{reports_to: cos-rh}}
 """), m.yaml.safe_load(repo_file(".buzz/config/merge-bot/roster.yaml"))["login_roles"])
 TYPES = m.load_types(repo_file(".buzz/config/merge-bot/change-types.yaml"))
@@ -140,11 +140,11 @@ class Decide(unittest.TestCase):
             self.assertEqual(d["checks"], "required", path)
             self.assertEqual(d["reviews"], [], path)
 
-    def test_trust_and_enforcement_still_need_a_person_even_from_the_shared_login(self):
+    def test_trust_and_enforcement_still_need_a_reviewer_even_from_the_shared_login(self):
         charter = files(".buzz/agents/pulpbot/agent.yaml")
         self.assertFalse(merges(pr(), charter))
         self.assertFalse(merges(pr(), charter, "cos-rh"))  # cos-rh's own line cannot approve its shared login
-        self.assertFalse(merges(pr(), charter, "brians-claude"))  # signer of record, in no approver list (541a7c50)
+        self.assertTrue(merges(pr(), charter, "brians-claude"))  # an approver since staff 89074cb7 (2026-12-18)
         self.assertTrue(merges(pr(), charter, "dkliban"))
         for path in ("deploy/buzz-agents/pulpbot-deployment.yaml", ".buzz/config/freshness.yaml",
                      ".github/workflows/build-buzz-agent-pulpbot.yml"):
@@ -155,10 +155,24 @@ class Decide(unittest.TestCase):
         self.assertFalse(merges(pr(author="bmbouter"), charter))  # brians-claude left author_alone (541a7c50)
         self.assertTrue(merges(pr(author="bmbouter"), charter, "brian"))
         trust = files(".buzz/agents/pulpbot/agent.yaml")
-        self.assertFalse(merges(pr(author="bmbouter"), trust, "brians-claude"))
+        self.assertFalse(merges(pr(author="bmbouter"), trust, "brians-claude"))  # a line never approves its own role
         self.assertFalse(merges(pr(author="bmbouter"), trust, "cos-rh"))  # not an approver
         for person in ("brian", "dkliban", "ddebrito"):
             self.assertTrue(merges(pr(author="bmbouter"), trust, person), person)
+
+    def test_brians_claudes_line_approves_cos_rh_prs_but_never_its_own(self):
+        # Brian's decision, 2026-12-18, staff 89074cb7: brians-claude reviews enforcement, trust, deploy and the
+        # rest, so its line merges cos-rh's pull requests; a bmbouter pull request is its own role's and still needs
+        # a line from Brian, Dennis or Decko.
+        for path in (".buzz/config/merge-bot/change-types.yaml", ".buzz/agents/pulpbot/agent.yaml",
+                     "deploy/buzz-agents/pulpbot-deployment.yaml"):
+            self.assertTrue(merges(pr(), files(path), "brians-claude"), path)
+        fs = files(".buzz/agents/pulpbot/charter.md")
+        self.assertFalse(merges(pr(author="bmbouter"), fs, "brians-claude"))
+        d = decide(pr(author="bmbouter"), fs, [review("brians-claude")])
+        self.assertIn("needs a review line from", d["why"][0])
+        for person in ("brian", "dkliban", "ddebrito"):
+            self.assertTrue(merges(pr(author="bmbouter"), fs, person), person)
 
     def test_a_stranger_needs_a_line(self):
         d = decide(pr(author="someone"), files(".buzz/agents/pulpbot/charter.md"), [])
@@ -579,7 +593,9 @@ class RepoConfig(unittest.TestCase):
 
     def test_the_real_org_chart_loads(self):
         org = m.load_org(repo_file(".buzz/config/org-chart.yaml"))
-        self.assertEqual(m.above(org, "cos-rh"), {"brian"})
+        # brians-claude is above cos-rh (89074cb7), and through it so are Dennis and Decko, its own reports.
+        self.assertIn("brians-claude", m.above(org, "cos-rh"))
+        self.assertIn("brians-claude", org["keys"].values())
 
 
 if __name__ == "__main__":

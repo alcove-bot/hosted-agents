@@ -20,12 +20,15 @@ them.
   take PulpBot's role: none merges alone, and each needs a line from Brian's Claude or a person.
 - **Enforcement** (the bot, its config, the org chart, its build and deploy, the auditor, the promise-watcher and
   every workflow that builds or tests them) may be authored only by cos-rh's login (hosted-pulp-bot) and approved only
-  by Brian, Dennis or Decko. Trust (keys, owner tags, who an agent answers to) and deploy (where every credential
-  mounts) keep a review line too.
+  by Brian, Dennis, Decko or Brian's Claude (staff 89074cb7). Trust (keys, owner tags, who an agent answers to) and
+  deploy (where every credential mounts) keep a review line too.
 - **Auto-merge** (Brian's decision, 2026-12-17, staff a9878ceb): routine types (definitions, docs, staff state, image
   contents) merge with no review line as soon as the head sha's check runs pass. Pending checks wait silently for the
   next pass, a failure is commented once, and a head sha no workflow ran on passes. brians-claude is in no auto list,
   so its pull requests still need a line from a person (staff 541a7c50).
+- **Who approves** (Brian's decision, 2026-12-18, staff 89074cb7): Brian's Claude's review lines approve every type
+  a person's do, reversing the 541a7c50 exclusion; its own bmbouter pull requests still need a line from Brian,
+  Dennis or Decko, because a line never approves a pull request from its own role.
 - **A review line** is a Buzz post in RH #staff: `review: pulp/hosted-agents#<n> <40 hex head sha> approve`. The bot
   verifies its signature itself, and counts it only from a role the type names, other than the author's and not below
   it on the org chart.
