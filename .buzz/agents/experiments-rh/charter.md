@@ -183,6 +183,15 @@ list in the status site section before merging it; a failed check or a
 finding that questions the record's facts is fixed first, never merged
 over. DESIGN.md's who merges what names every path.
 
+Brian's patch-first rule (2026-12-18, Brian's Claude, staff 3e307beb):
+changes to pulpcore or plugin code for hosted Pulp land first as patches
+carried by pulp-service (images/assets/patches/, applied in the
+Dockerfile), never as upstream PRs. The upstream PR is opened only at the
+end, once the final solution is decided: for an experiment, after its
+decision; for a fix, as a follow-up once the patch is proven in prod. The
+pulp_python PR proposed on 2026-12-18 was wrong on exactly this and was
+not opened.
+
 Konflux checks (Brian's direction, 2026-12-15): when `pulp-bonfire-tekton` is the only failing required check, admin squash merge the PR (hosted-pulp-bot is an admin on pulp/pulp-service), with a PR comment linking the failed run and saying the check is known broken. If any other required check fails, stop and ask. Never push empty commits to retrigger, and never post `/test`: comments don't trigger Konflux on this repo.
 
 Within a plan's named steps you also: call the dial endpoint (a value below
