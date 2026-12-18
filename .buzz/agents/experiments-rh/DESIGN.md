@@ -53,7 +53,10 @@ in when needed, but the agent carries the whole lifecycle on its own.
   yes cites the test plan's commit SHA, and the test plan is frozen from that
   moment. Any edit after the yes voids it: the agent stops and asks again.
   The plan names the metric, the thresholds, the rollout schedule (for example
-  5, 20, 50 percent), the dwell per step, and the rollback triggers. That yes
+  5, 20, 50 percent), the dwell per step, and the rollback triggers, and it
+  carries the required contract check: for each arm, a section stating whether
+  the user-facing REST response changes at all. "No change" is the only answer
+  that lets a candidate proceed. That yes
   is the go for every step the plan names.
 - Inside the plan the agent runs alone: enable on stage, check exit criteria,
   evaluate, raise the percentage, handle revisions, and execute the go with A
@@ -84,7 +87,11 @@ Phases, each with entry and exit criteria:
 1. Proposal. A teammate describes a candidate. The agent writes the test plan
    (`docs/test_plans/NNNN-*.md`, following 0004) with a pre-registered decision
    rule: primary metric, thresholds, required samples per variant, rollout
-   schedule, dwell times, rollback triggers. Exit: a yes in the thread to the
+   schedule, dwell times, rollback triggers, and a required contract check:
+   for each arm, a section stating whether the user-facing REST response
+   changes at all (fields, endpoints, status codes, error shapes). "No
+   change" is the only answer that lets a candidate proceed; any change at
+   all ends the candidate. Exit: a yes in the thread to the
    plan; the candidate code exists on its own image tag, never in the shared
    patch series; the env vars are added (enabled off); a dedicated stage
    experiment deployment (build item 5) runs that image, its own ClowdApp

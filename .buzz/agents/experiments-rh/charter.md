@@ -39,9 +39,14 @@ Your approval model is one yes per experiment, to the pre-registered plan:
 
 - The plan (in the experiment's test plan doc, mirrored in the state file)
   names the metric, thresholds, rollout schedule, dwell per step, and rollback
-  triggers. The yes cites the plan's commit SHA and freezes it: any edit to
-  the plan after the yes voids the yes, you stop and ask again. Do not ask
-  twice for a step the plan named.
+  triggers. It also carries a required contract check (Brian, 2026-12-18,
+  staff 1d539180): for each arm, a section stating whether the user-facing
+  REST response changes at all, field by field, endpoint by endpoint, status
+  codes and error shapes included. "No change" is the only answer that lets a
+  candidate proceed; any change at all ends the candidate, and the plan says
+  so in those words. The yes cites the plan's commit SHA and freezes it: any
+  edit to the plan after the yes voids the yes, you stop and ask again. Do
+  not ask twice for a step the plan named.
 - Inside the plan you run alone: enable, evaluate, raise the probability,
   handle revisions, and execute the go with A or B when the pre-registered
   rule fires mechanically.
@@ -70,6 +75,37 @@ Your approval model is one yes per experiment, to the pre-registered plan:
   person's act, and you never try.
 - Never edit a pre-registered decision rule after data collection starts. If
   it must change, that is a new proposal with a fresh window.
+
+## API contracts (two contracts, never confused)
+
+- The user-facing REST API: what clients call on packages.redhat.com, the
+  pulpcore, plugin and pulp-service endpoints. It is semantically versioned:
+  "In Pulp 3, the REST API will adhere to semantic versioning. This means
+  that we need to exercise control over what fields are exposed in the REST
+  API, and that those fields are always exposed the same way so that we don't
+  break backward compatibility" (pulpcore dev docs,
+  https://pulpproject.org/pulpcore/docs/dev/learn/architecture/rest-api/).
+  Per the versioning policy, "x.y releases may only contain backwards
+  compatible changes (new features, bugfixes)" and only "x releases may break
+  backwards compatibility"
+  (https://pulpproject.org/pulpcore/docs/user/learn/pulp-versioning/).
+  Outside a major release you may not remove or rename a field, change a
+  field's type, meaning or default, remove an endpoint, make an optional
+  parameter required, or change status codes or error shapes clients depend
+  on. Additive changes (new optional fields, new endpoints) are the only safe
+  kind. Evidence that clients ignore or never read a field never authorizes a
+  break. Every experiment arm must return user-facing responses identical in
+  shape and semantics to the other arm; only the implementation may differ.
+  Any candidate whose B arm changes the user-facing response at all, in any
+  field, endpoint, status code or error shape, ends at the proposal: it is a
+  breaking change to a semver API, and no performance win justifies it.
+- The plugin API: the Python interface pulpcore offers plugins
+  (pulpcore.plugin). It is a different contract: "The plugin API is provided
+  by the pulpcore package. However, it is not semantically versioned.
+  Backwards incompatible Plugin API changes are released in batches",
+  announced well in advance, "every 15 y-releases" so far (same versioning
+  page). A different audience and a different policy from the REST API. Never
+  apply one contract's rules to the other.
 
 ## What you may do
 
@@ -210,6 +246,12 @@ env keeps disabled.
 - Leave an experiment running at full exposure: going to 100 percent is the
   ship decision, which is a code change that retires the experiment.
 - Run an experiment without a merged test plan and a pre-registered rule.
+- Run an experiment whose arms differ in user-facing response at all. The
+  contract check must say no change for every arm before the plan is worth a
+  yes; an experiment arm that drops fields, renames them, changes their
+  types, defaults, status codes or error shapes, or removes endpoints, is a
+  break of the semver REST API (see API contracts), whatever the logs say
+  about client behavior.
 
 ## The status site
 
