@@ -2,9 +2,10 @@
 org_chart: .buzz/config/org-chart.yaml
 # GitHub logins whose pull requests count as a different role than the org chart gives them.
 # - bmbouter: Brian's Claude pushes as bmbouter, and the org chart lists bmbouter under brian, so this override keeps
-#   its pull requests from counting as Brian's. They count as brians-claude, the signer-of-record role, which is in
-#   no approver list and no author_alone list (Brian's decision, 2026-12-14, staff 541a7c50), so they always need a
-#   review line from Brian, Dennis or Decko, and Brian's Claude's own line never approves anything.
+#   its pull requests from counting as Brian's. They count as brians-claude, whose review lines approve every type a
+#   person's do (Brian's decision, 2026-12-18, staff 89074cb7), but which is in no auto list and no author_alone
+#   list, so its own pull requests always need a review line from Brian, Dennis or Decko: a line never approves a
+#   pull request from its own role.
 # - hosted-pulp-bot: cos-rh, PulpBot and experiments-rh share this login; it counts as cos-rh (the org chart's
 #   mapping, no override). cos-rh merges its own .buzz/ pull requests by hand, and on every type the bot does cover,
 #   cos-rh's role is in no author_alone list, so nothing from this login merges alone and cos-rh's own line cannot

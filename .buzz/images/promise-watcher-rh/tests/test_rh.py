@@ -48,8 +48,10 @@ class Org(unittest.TestCase):
 
     def test_brians_claude_reports_to_all_three_equals(self):
         self.assertEqual(w.above(self.org, "brians-claude"), ["brian", "dkliban", "ddebrito"])
-        self.assertEqual(w.above(self.org, "cos-rh"), ["brian"])  # cos-rh reports to Brian only (541a7c50)
-        self.assertEqual(w.above(self.org, "pulpbot"), ["cos-rh", "brian"])
+        # cos-rh reports to Brian and Brian's Claude (89074cb7), and through it to Dennis and Decko.
+        # So a `verified` for a cos-rh promise counts from any of the four, and cos-rh escalations reach them.
+        self.assertEqual(w.above(self.org, "cos-rh"), ["brian", "brians-claude", "dkliban", "ddebrito"])
+        self.assertEqual(w.above(self.org, "pulpbot"), ["cos-rh", "brian", "brians-claude", "dkliban", "ddebrito"])
 
     def test_the_cos_has_no_home_but_staff(self):
         self.assertEqual(w.owner_channel(w.World({}, self.org, {}), "cos-rh"), w.STAFF_CHANNEL)
