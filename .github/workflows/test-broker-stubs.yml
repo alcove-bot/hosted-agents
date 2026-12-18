@@ -1,14 +1,9 @@
 name: Test broker stubs
+# No pull_request path filter: this is a required check, and a filtered-out run leaves the merge blocked on a
+# check that never ran (staff 9446c9af, 2026-12-18). The job always reports; it exits 0 when nothing it
+# covers changed.
 on:
   pull_request:
-    paths:
-      - '.buzz/images/buzz-agent-cos-rh/bin/**'
-      - '.buzz/images/buzz-agent-auditor-rh/bin/**'
-      - '.buzz/images/buzz-agent-pulpbot/bin/**'
-      - '.buzz/images/buzz-agent-experiments-rh/bin/**'
-      - '.buzz/images/agent-base/tests/test_broker_stubs.py'
-      - '.buzz/images/agent-base/tests/test_ro_wrappers.py'
-      - '.github/workflows/test-broker-stubs.yml'
 
 jobs:
   test:
@@ -18,9 +13,24 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Did the files this test covers change?
+        id: changed
+        run: |
+          # merge-base, not the base tip: a stale merge ref must not skip or run the tests by mistake.
+          base="$(git merge-base "${{ github.event.pull_request.base.sha }}" HEAD)"
+          if git diff --name-only "$base" HEAD | grep -qE \
+            '^(\.buzz/images/buzz-agent-(cos-rh|auditor-rh|pulpbot|experiments-rh)/bin/|\.buzz/images/agent-base/tests/(test_broker_stubs|test_ro_wrappers)\.py|\.github/workflows/test-broker-stubs\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Test
+        if: steps.changed.outputs.run == 'true'
         run: python3 .buzz/images/agent-base/tests/test_broker_stubs.py
       # The standing read-only wrappers (rds-pi, oc-ro) run for real against
       # fake Secrets at the real mount paths, so the runner needs its sudo.
       - name: Test read-only wrappers
+        if: steps.changed.outputs.run == 'true'
         run: python3 .buzz/images/agent-base/tests/test_ro_wrappers.py

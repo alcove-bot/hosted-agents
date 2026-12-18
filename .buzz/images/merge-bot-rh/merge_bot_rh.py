@@ -4,7 +4,8 @@
 No model decides anything here. For each open pull request whose every changed file is on a Buzz path, it maps the
 files to change types (.buzz/config/merge-bot/change-types.yaml on main), checks the review each type needs (signed
 Buzz posts in RH #staff, verified here) and merges with the record in the commit message. A pull request that touches
-anything outside the Buzz paths is not its business and is left alone.
+anything outside the Buzz paths is not its business and is left alone; one that mixes Buzz and non-Buzz paths still
+gets a comment saying so, because a silent skip reads as the bot being broken (staff 9446c9af, 2026-12-18).
 
 A type may also name `auto` roles (Brian's decision, 2026-12-17, staff a9878ceb): a pull request whose author's role
 is in it needs no review line for that type and merges as soon as the head sha's check runs pass. Trust and
@@ -50,8 +51,14 @@ POLL_S = int(os.environ.get("POLL_S", "60"))
 CLOCK_SLACK_S = 300
 REVIEW_LIMIT = int(os.environ.get("REVIEW_LIMIT", "500"))
 MARK = "<!-- merge-bot-rh -->"
-# Only these paths are the bot's business; a pull request with any other file is left alone.
-BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*", ".github/workflows/build-buzz-*")
+# Only these paths are the bot's business; a pull request with any other file is left alone (with one comment when
+# it mixes the two, in decide_one). They are the paths its change types can match (change-types.yaml), so the bot and
+# its config agree: a path the config types but this list misses made the bot skip pull requests silently
+# (Brian's Claude, staff 9446c9af, 2026-12-18). Grow them together; a test holds them to it.
+BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
+              ".github/workflows/build-buzz-*", ".github/workflows/test-buzz-*",
+              ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
+              "tools/experiments/*")
 
 
 def log(*a):
@@ -200,6 +207,22 @@ def type_of(path, types):
 
 def on_buzz_path(path):
     return any(fnmatch.fnmatchcase(path, p) for p in BUZZ_PATHS)
+
+
+def foreign(pr, paths, act):
+    """True when the pull request is not entirely the bot's business. A pull request entirely off the Buzz paths
+    is left alone in silence, but one that mixes Buzz and non-Buzz paths gets one comment naming the off-Buzz
+    files: the author learns why the bot will never merge it, instead of watching it sit green and unmerged
+    (Brian's Claude, staff 9446c9af, 2026-12-18)."""
+    off = sorted({p for p in paths if not on_buzz_path(p)})
+    if not off:
+        return False
+    if act and any(on_buzz_path(p) for p in paths):
+        count("waiting")
+        comment_once(pr["number"], pr["head"],
+                     "not merged: this pull request mixes Buzz and non-Buzz paths (" + ", ".join(off)
+                     + "); the bot only merges pull requests entirely on Buzz paths")
+    return True
 
 
 # ---------- Files ----------
@@ -620,7 +643,7 @@ def api_paths(pr):
 def decide_one(pr, org, channels, types, events, act, only):
     """Decide one pull request and act on it; returns the review events, read once per pass when first needed."""
     paths = api_paths(pr)
-    if not paths or not all(on_buzz_path(p) for p in paths):
+    if not paths or foreign(pr, paths, act):
         if only is not None:
             print(json.dumps({"number": pr["number"], "mine": False}))
         return events
@@ -631,7 +654,7 @@ def decide_one(pr, org, channels, types, events, act, only):
         count("unread")
         log(f"#{pr['number']}: could not read its files ({e.__class__.__name__}: {e}); next pass")
         return events
-    if not all(on_buzz_path(p) for f in files for p in filter(None, (f["path"], f.get("old_path")))):
+    if foreign(pr, [p for f in files for p in filter(None, (f["path"], f.get("old_path")))], act):
         return events
     if events is None:
         events = review_events(channels)
