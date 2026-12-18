@@ -196,10 +196,20 @@ class Decide(unittest.TestCase):
         self.assertFalse(decide(pr(base="stable"), files(".buzz/agents/x/charter.md"), [])["merge"])
 
     def test_buzz_paths(self):
-        for p in (".buzz/x", "deploy/buzz-agents/a.yaml", "deploy/buzz-agents.yaml", ".github/workflows/build-buzz-x.yml"):
+        for p in (".buzz/x", "deploy/buzz-agents/a.yaml", "deploy/buzz-agents.yaml", ".github/workflows/build-buzz-x.yml",
+                  ".github/workflows/test-buzz-merge-bot-rh.yml", ".github/workflows/test-broker-stubs.yml",
+                  ".github/workflows/validate-experiments-state.yml", "tools/experiments/validate_state.py"):
             self.assertTrue(m.on_buzz_path(p), p)
-        for p in ("pulp_service/app/models.py", ".github/workflows/ci.yml", "deploy/clowdapp.yaml"):
+        for p in ("pulp_service/app/models.py", ".github/workflows/ci.yml", ".gitignore", "deploy/clowdapp.yaml"):
             self.assertFalse(m.on_buzz_path(p), p)
+
+    def test_every_change_type_path_is_a_buzz_path(self):
+        # The bot's scope and its config's must agree (staff 9446c9af, 2026-12-18): a path change-types.yaml types
+        # that BUZZ_PATHS misses makes the bot skip those pull requests silently. Every pattern, read as a path,
+        # must be on a Buzz path; grow the two lists together.
+        for t in TYPES:
+            for pattern in t["paths"]:
+                self.assertTrue(m.on_buzz_path(pattern), (t["name"], pattern))
 
     def test_every_merge_carries_the_trailer_and_its_review_ids(self):
         d = decide(pr(author="bmbouter"), files(".buzz/agents/pulpbot/agent.yaml"), [review("dkliban")])
@@ -267,6 +277,49 @@ class AutoMerge(unittest.TestCase):
     def test_no_auto_list_holds_brians_claude_or_a_stranger(self):
         for t in TYPES:
             self.assertNotIn("brians-claude", t["auto"], t["name"])  # its pull requests keep needing a line (541a7c50)
+
+
+class MixedPullRequests(unittest.TestCase):
+    """A pull request that mixes Buzz and non-Buzz paths is left alone like a foreign one, but never silently
+    (staff 9446c9af, 2026-12-18): one comment names the off-Buzz files, so the author knows why the bot ignores it."""
+
+    def setUp(self):
+        self.comments = []
+        for x in [mock.patch.object(m, "comment_once",
+                                    side_effect=lambda n, h, t: self.comments.append((n, h, t))),
+                  mock.patch.object(m, "changed_files", return_value=files(".buzz/a.md"))]:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def run_one(self, api_paths, act=True, only=None):
+        with mock.patch.object(m, "api_paths", return_value=api_paths):
+            return m.decide_one(pr(), ORG, [CH], TYPES, [], act, only)
+
+    def test_a_mixed_pull_request_gets_one_comment_and_no_merge(self):
+        self.run_one([".buzz/a.md", ".gitignore"])
+        self.assertEqual(len(self.comments), 1)
+        n, head, text = self.comments[0]
+        self.assertEqual((n, head), (pr()["number"], SHA))
+        self.assertIn("mixes Buzz and non-Buzz paths", text)
+        self.assertIn(".gitignore", text)
+
+    def test_a_foreign_pull_request_stays_silent(self):
+        self.run_one(["docs/x.md", ".gitignore"])
+        self.assertEqual(self.comments, [])
+
+    def test_check_mode_comments_nothing(self):
+        self.run_one([".buzz/a.md", ".gitignore"], act=False, only=7)
+        self.assertEqual(self.comments, [])
+
+    def test_the_git_read_agrees_with_the_api_read(self):
+        # api_paths says all Buzz, the git read says mixed (a rename's old name, say): same one comment, no merge.
+        with mock.patch.object(m, "api_paths", return_value=[".buzz/new.md"]), \
+             mock.patch.object(m, "changed_files",
+                               return_value=[{"path": ".buzz/new.md", "old_path": "old.md", "mode": "100644",
+                                              "old_mode": "100644", "status": "renamed"}]):
+            m.decide_one(pr(), ORG, [CH], TYPES, [], True, None)
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("old.md", self.comments[0][2])
 
 
 class Deployment(unittest.TestCase):
