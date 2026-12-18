@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Post a note to a thread whose turn was cut off mid work.
+
+    agent-cut-note <turn log> <claude config dir>
+
+agent-entrypoint runs this once buzz-acp is gone. It reads the same turn log
+agent-stop-hold reads: a "turn starting for <label>" with no end line after it
+is a turn that was entered and never returned, i.e. one cut off by a restart or
+a crash. The replay floor is set past the mention that started it, so the
+thread would otherwise wait for an answer that never comes.
+
+Only channel labels post. buzz-acp's pool.rs labels them
+"channel <uuid> (thread:<root8>)" or "channel <uuid> (conversation)": the log
+holds just the first 8 chars of the thread root, so the full id is recovered
+from the session transcripts, which quote it whole in the turn's context block
+("Thread root: <64 hex>"). When no transcript matches, the note goes to the
+channel top-level and names the prefix. Heartbeat and other labels (no channel)
+are skipped: no human waits on them.
+
+Posts with the buzz CLI under the agent's own identity, from the same env the
+entrypoint runs in. Best effort: any failure logs to stdout and exits 0,
+because a stopping container must not hang on the relay.
+"""
+import glob
+import os
+import re
+import subprocess
+import sys
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+START = re.compile(r"turn starting for (.+?)\s*$")
+# The same end lines agent-stop-hold pairs a start with.
+END = re.compile(r"turn (?:complete|cancelled|refused|hit \w+) for (.+?)(?:: end_turn|\s+— .*)?\s*$")
+CHANNEL = re.compile(r"^channel ([0-9a-fA-F-]{36}) \((thread:([0-9a-f]{8})|conversation)\)$")
+NOTE = (
+    "My turn in this thread was cut off mid work by a restart of my runtime, "
+    "before I could reply. I am back up now. The request that started the turn "
+    "was not answered; please re-ask if it still matters."
+)
+
+
+def open_turns(log: str) -> set:
+    """Labels whose last logged line is a start with no end after it."""
+    busy = set()
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = ANSI.sub("", line)
+                m = END.search(line)
+                if m:
+                    busy.discard(m.group(1))
+                    continue
+                m = START.search(line)
+                if m:
+                    busy.add(m.group(1))
+    except OSError:
+        pass  # no log: nothing ever started
+    return busy
+
+
+def thread_root(config_dir: str, root8: str) -> str:
+    """The full thread root id whose first 8 chars are root8, or "".
+
+    The transcripts are read newest first, and only the ones that mention the
+    prefix, so a long-lived config dir costs at most a few reads past its most
+    recent sessions.
+    """
+    pat = re.compile(r"thread root: " + root8 + r"([0-9a-f]{56})", re.IGNORECASE)
+    paths = sorted(
+        glob.glob(os.path.join(config_dir, "projects", "*", "*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = pat.search(line)
+                    if m:
+                        return root8 + m.group(1)
+        except OSError:
+            pass  # a transcript removed between the glob and the read
+    return ""
+
+
+def send(*args: str) -> None:
+    cmd = ["buzz", "messages", "send", *args]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"agent-cut-note: could not run {' '.join(cmd)}: {e}", flush=True)
+        return
+    if r.returncode != 0:
+        print(f"agent-cut-note: buzz exited {r.returncode}: {r.stdout.strip()} {r.stderr.strip()}", flush=True)
+    else:
+        print(f"agent-cut-note: posted a cut-off note to {args[1]}", flush=True)
+
+
+def main() -> int:
+    log, config_dir = sys.argv[1], sys.argv[2]
+    for label in sorted(open_turns(log)):
+        m = CHANNEL.search(label)
+        if not m:
+            print(f"agent-cut-note: open turn '{label}' has no channel; not posting", flush=True)
+            continue
+        channel, root8 = m.group(1), m.group(3)
+        if root8:
+            root = thread_root(config_dir, root8)
+            if root:
+                send("--channel", channel, "--reply-to", root, "--content", NOTE)
+            else:
+                send(
+                    "--channel", channel,
+                    "--content",
+                    f"A turn I was running in thread {root8}… was cut off mid work by a restart of "
+                    f"my runtime, before I could reply. I am back up now. The request that started "
+                    f"it was not answered; please re-ask if it still matters.",
+                )
+        else:
+            send("--channel", channel, "--content", NOTE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

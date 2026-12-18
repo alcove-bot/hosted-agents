@@ -12,6 +12,9 @@ passes it on once the agent is idle, which takes both of:
   "turn starting for <label>" followed by an end line for that label. A long
   tool call or model request can leave the transcript quiet mid turn; this
   catches it. A turn that errors logs no end line, so it holds to the cap.
+<cap seconds> of 0 or an empty string means no cap: hold until idle. The stop
+path has a pod grace period to fit, but a definition refresh does not, and
+must never cut a turn short.
 Exits 0 when idle, 3 when <cap seconds> pass first; the caller sends SIGTERM
 either way.
 """
@@ -58,9 +61,10 @@ def open_turns(log: str) -> set:
 
 
 def main() -> int:
-    config_dir, idle, cap = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+    config_dir, idle = sys.argv[1], float(sys.argv[2])
+    cap = float(sys.argv[3]) if sys.argv[3] else 0.0
     log = sys.argv[4] if len(sys.argv) > 4 else ""
-    deadline = time.time() + cap
+    deadline = (time.time() + cap) if cap > 0 else None
     while True:
         last = last_write(config_dir)
         quiet_for = time.time() - last
@@ -69,7 +73,7 @@ def main() -> int:
             why = f"{quiet_for:.0f}s since the last transcript write" if last else "no transcripts"
             print(f"agent-stop-hold: idle ({why})", flush=True)
             return 0
-        if time.time() >= deadline:
+        if deadline is not None and time.time() >= deadline:
             left = f" ({len(busy)} turn(s) with no end line)" if busy else ""
             print(f"agent-stop-hold: still busy after {cap:.0f}s{left}; stopping anyway", flush=True)
             return 3

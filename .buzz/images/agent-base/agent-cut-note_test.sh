@@ -1,0 +1,83 @@
+#!/bin/bash
+# Runs agent-cut-note against a fake turn log, transcript and buzz CLI: an open
+# channel-thread turn posts to its thread (the full root recovered from the
+# transcript), a conversation turn posts to the channel, an unmatchable root
+# falls back to a top-level post, other labels are skipped, ended turns post
+# nothing, and a failing buzz CLI never fails the script. Needs bash and
+# python3, as the agent image has:
+#   podman run --rm -v "$PWD/.buzz/images/agent-base:/t:ro" alpine:3.20 sh -c \
+#     'apk add -q bash python3 && bash /t/agent-cut-note_test.sh'
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/bin" "$W/cfg/projects/-chan"
+cp "$HERE/agent-cut-note" "$W/bin/"; chmod +x "$W/bin/"*
+export PATH="$W/bin:$PATH" OUT="$W/out"; mkdir -p "$OUT"
+
+pass=0 fail=0
+check() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
+
+CH=ab32a1ee-7b21-4187-a556-de579d1c6a7a
+ROOT=8b83cbc7041a57a77d60dd094f8281de39702d14ac27a978a4b550cf9dba4d44
+
+# The fake buzz records its arguments and can be made to fail.
+cat > "$W/bin/buzz" <<'EOF'
+#!/bin/bash
+echo "$@" >> "$OUT/args"
+[ -e "$OUT/fail" ] && exit 1
+EOF
+chmod +x "$W/bin/buzz"
+
+# A transcript that quotes the thread root whole, as the turn's context does.
+printf '%s\n' '{"type":"junk"}' "{\"system\":\"Thread root: $ROOT\"}" \
+  > "$W/cfg/projects/-chan/s.jsonl"
+
+# An open thread turn posts to its thread, reply-to the full root id.
+printf '%s\n' \
+  "turn starting for channel $CH (thread:${ROOT:0:8})" \
+  > "$W/turns.log"
+: > "$OUT/args"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
+check "an open thread turn posts to its thread (got: $(cat "$OUT/args"))" \
+  "grep -q -- '--channel $CH --reply-to $ROOT' \"\$OUT/args\""
+check "the note names the cut-off turn" 'grep -q "cut off mid work" "$OUT/args"'
+check "exit 0" '[ $RC -eq 0 ]'
+
+# An ended turn posts nothing.
+printf '%s\n' \
+  "turn starting for channel $CH (thread:${ROOT:0:8})" \
+  "INFO pool::prompt: turn complete for channel $CH (thread:${ROOT:0:8}): end_turn" \
+  > "$W/turns.log"
+: > "$OUT/args"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
+check "an ended turn posts nothing" '[ ! -s "$OUT/args" ]'
+
+# A conversation turn posts to the channel with no reply-to.
+printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"
+: > "$OUT/args"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
+check "a conversation turn posts with no reply-to" \
+  "grep -q -- '--channel $CH --content' \"\$OUT/args\" && ! grep -q reply-to \"\$OUT/args\""
+
+# A thread root no transcript matches falls back to a top-level post.
+printf '%s\n' "turn starting for channel $CH (thread:deadbeef)" > "$W/turns.log"
+: > "$OUT/args"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
+check "an unmatchable root posts top-level, naming the prefix" \
+  "grep -q 'thread deadbeef' \"\$OUT/args\" && ! grep -q reply-to \"\$OUT/args\""
+
+# A label with no channel (heartbeat, boot-resume) is skipped with a log line.
+printf '%s\n' "turn starting for heartbeat" > "$W/turns.log"
+: > "$OUT/args"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
+check "a non-channel turn is not posted" '[ ! -s "$OUT/args" ]'
+check "the skip is logged" 'grep -q "has no channel; not posting" "$OUT/log"'
+
+# A failing buzz CLI logs the failure and still exits 0.
+printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"
+touch "$OUT/fail"
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
+check "a failed send is logged" 'grep -q "agent-cut-note: buzz exited 1" "$OUT/log"'
+check "a failed send still exits 0" '[ $RC -eq 0 ]'
+
+echo "agent-cut-note tests: $pass passed, $fail failed"; [ $fail -eq 0 ]
