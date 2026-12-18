@@ -1,18 +1,21 @@
 #!/bin/bash
 # Runs agent-cut-note against a fake turn log, transcript and buzz CLI: an open
 # channel-thread turn posts to its thread (the full root recovered from the
-# transcript), a conversation turn posts to the channel, an unmatchable root
-# falls back to a top-level post, other labels are skipped, ended turns post
-# nothing, and a failing buzz CLI never fails the script. Needs bash and
-# python3, as the agent image has:
+# transcript) with the worktree and branch in it and a mention of the agent
+# itself, a conversation turn posts to the channel, an unmatchable root falls
+# back to a top-level post, other labels are skipped, ended turns post
+# nothing, every open channel turn is recorded for agent-cut-resume, and a
+# failing buzz CLI never fails the script. Needs bash, git and python3, as the
+# agent image has:
 #   podman run --rm -v "$PWD/.buzz/images/agent-base:/t:ro" alpine:3.20 sh -c \
-#     'apk add -q bash python3 && bash /t/agent-cut-note_test.sh'
+#     'apk add -q bash git python3 && bash /t/agent-cut-note_test.sh'
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/bin" "$W/cfg/projects/-chan"
 cp "$HERE/agent-cut-note" "$W/bin/"; chmod +x "$W/bin/"*
 export PATH="$W/bin:$PATH" OUT="$W/out"; mkdir -p "$OUT"
+export AGENT_RESTART_DIR="$W/restart" AGENT_PUBKEY=00000000000000000000000000000000000000000000000000000000000000aa AGENT_DISPLAY_NAME=TT
 
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
@@ -28,8 +31,13 @@ echo "$@" >> "$OUT/args"
 EOF
 chmod +x "$W/bin/buzz"
 
-# A transcript that quotes the thread root whole, as the turn's context does.
-printf '%s\n' '{"type":"junk"}' "{\"system\":\"Thread root: $ROOT\"}" \
+# A worktree on a branch, as the cut session's working directory.
+WT="$W/wt"; mkdir -p "$WT"; git -C "$WT" init -q -b main
+GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com git -C "$WT" commit -qm x --allow-empty
+
+# A transcript that quotes the thread root whole, as the turn's context does,
+# and records where the session works.
+printf '%s\n' '{"type":"junk"}' "{\"system\":\"Thread root: $ROOT\"}" "{\"cwd\":\"$WT\"}" \
   > "$W/cfg/projects/-chan/s.jsonl"
 
 # An open thread turn posts to its thread, reply-to the full root id.
@@ -41,9 +49,16 @@ agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
 check "an open thread turn posts to its thread (got: $(cat "$OUT/args"))" \
   "grep -q -- '--channel $CH --reply-to $ROOT' \"\$OUT/args\""
 check "the note names the cut-off turn" 'grep -q "cut off mid work" "$OUT/args"'
+check "the note mentions the agent itself" 'grep -q -- "--mention $AGENT_PUBKEY" "$OUT/args" && grep -q "TT: " "$OUT/args"'
+check "the note names the worktree and branch" 'grep -q "worktree $WT, branch main" "$OUT/args"'
+check "the cut turn is recorded for resume" '[ -s "$AGENT_RESTART_DIR/cut-turns/"*.json ]'
+rec=$(cat "$AGENT_RESTART_DIR"/cut-turns/*.json)
+check "the record carries channel, root, worktree and branch" \
+  '[ -n "$rec" ] && [ "$(printf "%s" "$rec" | jq -r ".channel")" = "$CH" ] && [ "$(printf "%s" "$rec" | jq -r ".root")" = "$ROOT" ] && [ "$(printf "%s" "$rec" | jq -r ".worktree")" = "$WT" ] && [ "$(printf "%s" "$rec" | jq -r ".branch")" = "main" ]'
 check "exit 0" '[ $RC -eq 0 ]'
 
-# An ended turn posts nothing.
+# An ended turn posts and records nothing.
+rm -rf "$AGENT_RESTART_DIR/cut-turns"
 printf '%s\n' \
   "turn starting for channel $CH (thread:${ROOT:0:8})" \
   "INFO pool::prompt: turn complete for channel $CH (thread:${ROOT:0:8}): end_turn" \
@@ -51,6 +66,7 @@ printf '%s\n' \
 : > "$OUT/args"
 agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
 check "an ended turn posts nothing" '[ ! -s "$OUT/args" ]'
+check "an ended turn records nothing" '[ ! -e "$AGENT_RESTART_DIR/cut-turns" ] || [ -z "$(ls -A "$AGENT_RESTART_DIR/cut-turns")" ]'
 
 # A conversation turn posts to the channel with no reply-to.
 printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"

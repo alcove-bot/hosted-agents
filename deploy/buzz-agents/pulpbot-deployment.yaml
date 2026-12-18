@@ -30,7 +30,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 300
+      terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
         image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:f499354dee166def88e05540ea3184342e45e9b369062b865d4ef548e0ae3fe2  # v0.1.21, registry digest

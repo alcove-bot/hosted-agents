@@ -32,7 +32,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 300
+      terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
         # v0.2.0 is the GitHub move (approval-check over pulp/pulp-service); built from
