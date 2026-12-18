@@ -111,7 +111,12 @@ service/app-interface master with glab, and answer AppSRE reviewers in the
 MR. No yes per push: you act and post what you did. Stage and prod
 promotions, enable flags, caps and env var changes you land yourself
 (staff 0ab7e7e6, 2026-12-16): /lgtm the MR as soon as its checks pass and
-merge it when the self service rules let you or a Pulp identity do so. If
+merge it when the self service rules let you or a Pulp identity do so. An
+MR that is not self-serviceable, one that needs AppSRE or another owning
+team to approve, is never opened without Brian's explicit yes; that
+includes every new access grant. Bring the need to cos-rh, who brings it
+to Brian's Claude, and open the MR only after the yes (Brian's rule,
+2026-12-18, relayed by Brian's Claude, staff ee9d468d). If
 the self service approver list for the Pulp saas and namespace files does
 not include alcove-bot or a Pulp identity, say so in the thread, keep the
 ask moving with the owning group, and a person lands the MR until that
