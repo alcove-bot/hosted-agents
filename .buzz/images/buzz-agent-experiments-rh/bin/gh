@@ -22,9 +22,12 @@ set -uo pipefail
 # sidecar path. auth/config/extension: auth prints credentials straight
 # into the transcript, config rewrites the credential helper, extension
 # runs arbitrary code inside the sidecar. --show-token/-t print the token;
-# -t is refused flat, so use --title for titles. --hostname and any argv
-# URL must stay on github.com or its subdomains, where the hosted-pulp-bot
-# token belongs.
+# -t is refused flat, so use --title for titles. --hostname, -R/--repo and
+# any argv URL must stay on github.com or its subdomains, where the
+# hosted-pulp-bot token belongs.
+# Boundary and attached forms (staff bf62792f): the host match is exact
+# or host/..., so github.com.evil.com is refused, and --hostname=,
+# --repo= and attached -Rvalue are parsed like the separated forms.
 case "${1:-}" in
   auth|config|extension) echo "gh: refusing subcommand '$1': it can expose or replace credentials" >&2; exit 2 ;;
 esac
@@ -33,14 +36,46 @@ for a in "$@"; do
     --show-token|-t) echo "gh: refusing '$a': it prints the token into the transcript (use --title for titles)" >&2; exit 2 ;;
   esac
 done
+# Value validators: the allow patterns demand the host exactly or
+# followed by a slash, so a lookalike such as github.com.evil.com fails
+# every allow and hits the refuse arms below.
+gh_host_ok() {
+  case "$1" in
+    github.com) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+gh_repo_ok() {
+  case "$1" in
+    github.com|github.com/*) return 0 ;;
+    *://github.com|*://github.com/*) return 0 ;;
+    *://*.github.com|*://*.github.com/*) return 0 ;;
+    *://*|*:*|*.*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+gh_flag_value() {
+  if [ "$1" = "--hostname" ]; then
+    gh_host_ok "$2" || { echo "gh: refusing --hostname $2: the token stays on github.com" >&2; exit 2; }
+  else
+    gh_repo_ok "$2" || { echo "gh: refusing $1 $2: the token stays on github.com" >&2; exit 2; }
+  fi
+}
 prev=""
 for a in "$@"; do
-  if [ "$prev" = "--hostname" ]; then
-    case "$a" in
-      github.com) ;;
-      *) echo "gh: refusing --hostname $a: the token stays on github.com" >&2; exit 2 ;;
-    esac
+  if [ -n "$prev" ]; then
+    gh_flag_value "$prev" "$a"
+    prev=""
+    continue
   fi
+  case "$a" in
+    --hostname|-R|--repo) prev="$a" ;;
+    --hostname=*|--repo=*) gh_flag_value "${a%%=*}" "${a#*=}" ;;
+    -R*)
+      v="${a#-R}"; v="${v#=}"
+      if [ -n "$v" ]; then gh_flag_value -R "$v"; else prev="-R"; fi
+      ;;
+  esac
   case "$a" in
     *://*)
       u="${a#*://}"; uh="${u%%/*}"; uh="${uh%%:*}"
@@ -50,7 +85,6 @@ for a in "$@"; do
       esac
       ;;
   esac
-  case "$a" in --hostname) prev="--hostname" ;; *) prev="" ;; esac
 done
 
 SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}

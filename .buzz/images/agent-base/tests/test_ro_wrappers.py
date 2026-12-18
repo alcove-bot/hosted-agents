@@ -237,7 +237,10 @@ class TestROWrappers(unittest.TestCase):
 
 # The gh and glab broker stubs' refusal guard (staff 6880600f): auth,
 # config, extension, --show-token, -t and off-host --hostname/-R/URL must
-# never reach the real CLI inside the sidecar. Runs the stubs for real
+# never reach the real CLI inside the sidecar. Boundary and attached
+# forms (staff bf62792f): host lookalikes (gitlab.cee.redhat.com.evil.com,
+# github.com.evil.com) and --flag=value / -Rvalue / --hostname=value forms
+# must be refused the same as the separated forms. Runs the stubs for real
 # with BROKER_MODE=1 and an empty secret dir: refusals exit before any
 # token read, so no sudo and no fake Secret is needed; allowed argv falls
 # through to the missing-token error, which asserts it was NOT refused.
@@ -274,9 +277,16 @@ class TestGhGlabGuards(unittest.TestCase):
             self.assert_refused(image, "gh", "api", "--hostname", "evil.example.com", "user")
             self.assert_refused(image, "gh", "api", "https://api.github.com/user", "--hostname", "github.com.evil.example")
             self.assert_refused(image, "gh", "api", "https://gitlab.com/api/v4/user")
+            self.assert_refused(image, "gh", "api", "--hostname=evil.example.com", "user")
+            self.assert_refused(image, "gh", "pr", "list", "--repo=evil.example.com/a/b")
+            self.assert_refused(image, "gh", "pr", "list", "-Revil.example.com/a/b")
+            self.assert_refused(image, "gh", "pr", "list", "-R", "github.com.evil.example/a/b")
+            self.assert_refused(image, "gh", "api", "https://github.com.evil.example/user")
             self.assert_allowed(image, "gh", "api", "repos/pulp/hosted-agents")
             self.assert_allowed(image, "gh", "api", "--hostname", "github.com", "user")
+            self.assert_allowed(image, "gh", "api", "--hostname=github.com", "user")
             self.assert_allowed(image, "gh", "api", "https://api.github.com/user")
+            self.assert_allowed(image, "gh", "pr", "list", "-Rpulp/hosted-agents")
 
     def test_glab_refusals(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
@@ -290,9 +300,17 @@ class TestGhGlabGuards(unittest.TestCase):
             self.assert_refused(image, "glab", "mr", "list", "-R", "gitlab.com/foo/bar")
             self.assert_refused(image, "glab", "mr", "list", "--repo", "https://gitlab.com/foo/bar")
             self.assert_refused(image, "glab", "api", "https://gitlab.com/api/v4/user")
+            self.assert_refused(image, "glab", "mr", "list", "-R", "gitlab.cee.redhat.com.evil.example/a/b")
+            self.assert_refused(image, "glab", "api", "--hostname=evil.example.com", "user")
+            self.assert_refused(image, "glab", "mr", "list", "--repo=evil.example.com/a/b")
+            self.assert_refused(image, "glab", "mr", "list", "-Revil.example.com/a/b")
+            self.assert_refused(image, "glab", "api", "https://gitlab.cee.redhat.com.evil.example/api/v4/user")
             self.assert_allowed(image, "glab", "mr", "list")
             self.assert_allowed(image, "glab", "mr", "list", "-R", "service/app-interface")
+            self.assert_allowed(image, "glab", "mr", "list", "-Rservice/app-interface")
+            self.assert_allowed(image, "glab", "mr", "list", "-R", "gitlab.cee.redhat.com/service/app-interface")
             self.assert_allowed(image, "glab", "api", "--hostname", "gitlab.cee.redhat.com", "user")
+            self.assert_allowed(image, "glab", "api", "--hostname=gitlab.cee.redhat.com", "user")
             self.assert_allowed(image, "glab", "api", "https://gitlab.cee.redhat.com/api/v4/user")
 
 
