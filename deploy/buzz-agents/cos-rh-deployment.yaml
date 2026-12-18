@@ -36,7 +36,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:3e7748acb19c79ecceb167ef5168f72abcb3b22700776c787194312fe4cdedb9  # v0.2.4, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:559db393b12476846707bdf904d901f138e55896d552066c59cef946283d4b7d  # v0.2.6, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -147,7 +147,7 @@ spec:
       # its mounts for now; moving them out entirely is the leak-proofing
       # promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:3e7748acb19c79ecceb167ef5168f72abcb3b22700776c787194312fe4cdedb9  # v0.2.4, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:559db393b12476846707bdf904d901f138e55896d552066c59cef946283d4b7d  # v0.2.6, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
