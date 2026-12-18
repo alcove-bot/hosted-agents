@@ -172,10 +172,12 @@ if [ -z "${BUZZ_ACP_REPLAY_FLOOR:-}" ] && [ -s "$RESTART_DIR/stopping-at" ]; the
   floor_pending=1
 fi
 # Hold SIGTERM until no Claude Code transcript has been written for STOP_IDLE
-# seconds, up to STOP_HOLD, then pass it on. The defaults fit the pod's 300s
-# grace: up to 22s of preStop, 230s here, then buzz-acp's own 30s.
+# seconds, up to STOP_HOLD, then pass it on. The default fits the deployments'
+# 3600s grace: up to 22s of preStop, 3500s here, then buzz-acp's own 30s. A pod
+# roll then waits out a long turn instead of killing it at 230s; a definition
+# refresh holds with no cap at all (hold_child none).
 STOP_IDLE=${AGENT_STOP_IDLE_SECONDS:-20}
-STOP_HOLD=${AGENT_STOP_HOLD_SECONDS:-230}
+STOP_HOLD=${AGENT_STOP_HOLD_SECONDS:-3500}
 # buzz-acp's own "turn starting for" / "turn complete for" lines, kept so the
 # hold can tell a turn that is quiet mid tool call from one that has ended.
 TURN_LOG=$STATE/turns.log
@@ -288,6 +290,11 @@ drain_child() {
 }
 while :; do
   start_acp
+  # Resume what an earlier stop cut (records agent-cut-note left): one
+  # background task per cut turn, once buzz-acp is up. A second copy in the
+  # same pod exits on the lock, and the session dir the lock lives in is
+  # emptied at start, so a restart never leaves a stale one behind.
+  command -v agent-cut-resume >/dev/null 2>&1 && agent-cut-resume &
   [ $signalled -eq 1 ] && kill -TERM "$child" 2>/dev/null
   # Watch the definition while buzz-acp runs, polling every few seconds so a
   # crash is noticed at once. A changed tree ends this round: buzz-acp gets

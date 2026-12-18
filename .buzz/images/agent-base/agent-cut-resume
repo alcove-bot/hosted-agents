@@ -1,0 +1,84 @@
+#!/bin/bash
+# Resume what a restart cut. agent-cut-note recorded each cut turn under the
+# restart dir; this runs one buzz-acp task per record, oldest first, so the new
+# pod picks the work back up without a person re-waking it. buzz-acp never
+# wakes on the agent's own events (the cut note's self mention included), which
+# is why the wake has to come from here.
+#
+# Spawned in the background by agent-entrypoint right after buzz-acp starts
+# (a boot and a definition reload both count), so it inherits the entrypoint's
+# exported environment: the key, relay and tag, and the BUZZ_ACP_* that make
+# `buzz-acp run --task` spawn the agent. The lock lives in the session dir,
+# which agent-entrypoint empties at start and the pod loses on a restart, so a
+# second copy in the same pod exits at once while a crashed pod never leaves a
+# stale one behind. Its turn lines go to the same turn log the entrypoint
+# keeps, so a pod stop holds for a running resume as for any other turn.
+#
+# A record is removed once its task has run, whatever the outcome: a failed
+# resume says so in the thread itself, and a repeat would only race the session
+# that already answered.
+set -uo pipefail
+STATE=${AGENT_STATE_DIR:-/state}
+RESTART_DIR=${AGENT_RESTART_DIR:-$STATE/restart}
+CUT_DIR=$RESTART_DIR/cut-turns
+SESSION_DIR=${AGENT_SESSION_DIR:-/run/agent-session}
+TURN_LOG=$STATE/turns.log
+ACP=${BUZZ_ACP_BIN:-buzz-acp}
+DELAY=${CUT_RESUME_DELAY:-15}
+
+mkdir -p "$RESTART_DIR" "$SESSION_DIR" 2>/dev/null || true
+# The lock belongs in the session dir (pod lifetime: emptied at start, lost on
+# a restart), so a stale lock can never outlive the pod that made it. A pod
+# without one falls back to the restart dir, whose records this reads anyway.
+mkdir -p "$SESSION_DIR" 2>/dev/null || SESSION_DIR="$RESTART_DIR"
+lock="$SESSION_DIR/cut-resume.lock"
+mkdir "$lock" 2>/dev/null || exit 0
+trap 'rm -rf "$lock"' EXIT
+
+[ -n "${AGENT_PUBKEY:-}" ] || { echo "agent-cut-resume: no AGENT_PUBKEY, skipped" >&2; exit 0; }
+[ -d "$CUT_DIR" ] || exit 0
+files=$(ls "$CUT_DIR"/*.json 2>/dev/null)
+[ -n "$files" ] || { rmdir "$CUT_DIR" 2>/dev/null; exit 0; }
+
+# Wait for buzz-acp, like boot-resume: the definition must be installed (and
+# its env inherited) before a task can run.
+for _ in $(seq 60); do pgrep -f "$ACP" >/dev/null && break; sleep 5; done
+pgrep -f "$ACP" >/dev/null || { echo "agent-cut-resume: buzz-acp not up, skipped" >&2; exit 0; }
+# Let replayed mentions claim their threads first, so a thread a live session
+# already took is verified rather than worked twice.
+sleep "$DELAY"
+
+for f in $files; do
+  root=$(jq -r '.root // empty' "$f" 2>/dev/null) || { rm -f "$f"; continue; }
+  ch=$(jq -r '.channel // empty' "$f" 2>/dev/null) || { rm -f "$f"; continue; }
+  th=$(jq -r '.thread // empty' "$f" 2>/dev/null)
+  conv=$(jq -r '.conversation // false' "$f" 2>/dev/null)
+  wt=$(jq -r '.worktree // empty' "$f" 2>/dev/null)
+  br=$(jq -r '.branch // empty' "$f" 2>/dev/null)
+  at=$(jq -r '.at // 0' "$f" 2>/dev/null); at=${at:-0}
+  [ -n "$ch" ] || { rm -f "$f"; continue; }
+  when=$(python3 -c "import datetime;print(datetime.datetime.fromtimestamp(int('$at'),datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))" 2>/dev/null) || when="an unknown time"
+  if [ "$conv" = true ]; then
+    where="The cut turn was a conversation (a DM thread) in channel $ch. Find it with \\u0060buzz messages get --channel $ch --since $((at - 3600))\\u0060 and pick the one that was in flight at $when."
+  elif [ -n "$root" ]; then
+    where="Read the thread with \\u0060buzz messages thread --channel $ch --event $root\\u0060."
+  else
+    where="The record holds only a thread id prefix, $th. Find the full root with \\u0060buzz messages search\\u0060 over your own recent messages around $when, then read the thread with \\u0060buzz messages thread\\u0060."
+  fi
+  prompt=$(jq -n --arg ch "$ch" --arg wt "${wt:-unknown}" \
+                 --arg br "${br:-unknown}" --arg when "$when" --arg where "$where" '[
+  "Restart resume. A restart of your runtime cut one of your turns before it finished, at " + $when + ", and nothing has answered it since.",
+  $where,
+  "The cut session was working in worktree " + $wt + " on branch " + $br + ". Check \\u0060git -C " + $wt + " status\\u0060 and its \\u0060git log\\u0060 for where it stopped; if the worktree is missing, say so in the thread and work without it.",
+  "First check the thread or conversation: if your own reply there is newer than " + $when + ", a live session already has it, so verify that reply instead of redoing the work.",
+  "Otherwise finish what the cut session was doing and answer in that same thread or conversation. Never post that you restarted; if there turns out to be nothing to do, post nothing."
+] | join("\n\n")')
+  t=$(mktemp -d) && chmod 700 "$t"
+  jq -n --arg id "cut-$(date -u +%s)" --arg pk "$AGENT_PUBKEY" --arg p "$prompt" \
+    '{version:1, taskId:$id, agentPubkey:$pk, prompt:$p, maxDurationMs:1200000}' > "$t/task.json"
+  echo "agent-cut-resume: turn starting for cut-resume" >> "$TURN_LOG"
+  ( cd "${AGENT_WORKDIR:-$STATE/work}" && "$ACP" run --task "$t/task.json" 2>&1 | sed 's/^/agent-cut-resume: /' ) || true
+  echo "agent-cut-resume: turn complete for cut-resume" >> "$TURN_LOG"
+  rm -rf "$t" "$f"
+done
+rmdir "$CUT_DIR" 2>/dev/null || true

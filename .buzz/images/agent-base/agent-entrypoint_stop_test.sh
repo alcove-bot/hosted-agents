@@ -9,7 +9,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/bin" "$W/sec"
-cp "$HERE/agent-entrypoint" "$HERE/definition-env" "$HERE/agent-stop-hold" "$HERE/agent-cut-note" "$W/bin/"
+cp "$HERE/agent-entrypoint" "$HERE/definition-env" "$HERE/agent-stop-hold" "$HERE/agent-cut-note" "$HERE/agent-cut-resume" "$W/bin/"
 chmod +x "$W/bin/"*
 export PATH="$W/bin:$PATH" HOME="$W/home"; mkdir -p "$HOME"
 git config --global init.defaultBranch main
@@ -30,16 +30,24 @@ git -C "$R" init -q && git -C "$R" add -A && git -C "$R" commit -qm def
 # command finishes, and wait is interrupted at once.
 cat > "$W/bin/fake-acp" <<'EOF'
 #!/bin/bash
+# agent-cut-resume runs "<acp> run --task <file>": log the prompt, exit 0.
+if [ "${1:-}" = run ]; then shift; [ "${1:-}" = --task ] && shift; jq -r '.prompt' "$1" >> "$OUT/task-prompt"; exit 0; fi
 trap 'date +%s > "$OUT/term-at"; exit 0' TERM
 mkdir -p "$CLAUDE_CONFIG_DIR/projects/-w"
 # Like buzz-acp, the turn lines come only when RUST_LOG enables pool::prompt
 # (its default filter is buzz_acp=info alone).
 turnlog() { case ",${RUST_LOG:-}," in *,pool::prompt=info,*|*,pool::prompt=debug,*|*,pool::prompt,*) echo "INFO pool::prompt: $1";; esac; }
-turnlog "turn starting for channel t"
+# LABEL names the turn the way buzz-acp does for channel threads; the default
+# keeps the old plain label the earlier runs grep for.
+turnlog "turn starting for ${LABEL:-channel t}"
+# A transcript that records where the session works and quotes the thread
+# root, as a real one does, so agent-cut-note can recover both. Written up
+# front: a TURN of 0 never ends its loop.
+[ -n "${WT:-}" ] && printf '{"cwd":"%s","system":"Thread root: %s"}\n' "$WT" "${ROOT:-}" >> "$CLAUDE_CONFIG_DIR/projects/-w/s.jsonl"
 i=0
 while [ "$TURN" = 0 ] || [ $i -lt "$TURN" ]; do [ -n "${DIE:-}" ] && [ $i -ge "$DIE" ] && exit 101; echo x >> "$CLAUDE_CONFIG_DIR/projects/-w/s.jsonl"; sleep 1 & wait $!; i=$((i+1)); done
 sleep "${SILENT:-0}" & wait $!
-turnlog "turn complete for channel t: end_turn"
+turnlog "turn complete for ${LABEL:-channel t}: end_turn"
 while true; do sleep 1 & wait $!; done
 EOF
 chmod +x "$W/bin/fake-acp"
@@ -113,6 +121,55 @@ for i in $(seq 1 40); do [ -s "$OUT/term-at" ] && break; sleep 1; done
 kill -0 "$pid" 2>/dev/null && wait $pid
 check "the pod's SIGTERM still ends it, through the capped hold" '[ -s "$OUT/term-at" ]'
 check "a cut turn gets a cut-off note attempt" 'grep -q "agent-cut-note: open turn .channel t. has no channel; not posting" "$OUT/log"'
+
+# A pod stop that cuts a thread turn: the turn is recorded with its worktree
+# and branch, and the note goes to the thread, mentioning the agent itself (the
+# fake buzz logs its arguments).
+CH2=ab32a1ee-7b21-4187-a556-de579d1c6a7a
+ROOT2=8b83cbc7041a57a77d60dd094f8281de39702d14ac27a978a4b550cf9dba4d44
+PK2=00000000000000000000000000000000000000000000000000000000000000aa
+WT2="$W/wt"; mkdir -p "$WT2"; git -C "$WT2" init -q -b main; git -C "$WT2" commit -qm x --allow-empty
+cat > "$W/bin/buzz" <<'EOF'
+#!/bin/bash
+echo "$@" >> "$OUT/buzz-args"
+EOF
+chmod +x "$W/bin/buzz"
+S="$W/state-cut"; export OUT="$W/out-cut"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=0 \
+WT="$WT2" ROOT="$ROOT2" LABEL="channel $CH2 (thread:${ROOT2:0:8})" \
+AGENT_PUBKEY="$PK2" AGENT_DISPLAY_NAME=T \
+AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+sleep 3; kill -TERM $pid; wait $pid; RC=$?
+check "a cut thread turn is recorded for resume" '[ -s "$S/restart/cut-turns/"*.json ]'
+rec=$(cat "$S"/restart/cut-turns/*.json 2>/dev/null)
+check "the record carries channel, root, worktree and branch" \
+  '[ -n "$rec" ] && [ "$(printf "%s" "$rec" | jq -r ".channel")" = "$CH2" ] && [ "$(printf "%s" "$rec" | jq -r ".root")" = "$ROOT2" ] && [ "$(printf "%s" "$rec" | jq -r ".worktree")" = "$WT2" ] && [ "$(printf "%s" "$rec" | jq -r ".branch")" = "main" ]'
+check "the note replies in the cut thread, mentioning the agent" \
+  'grep -q -- "--channel $CH2 --reply-to $ROOT2" "$OUT/buzz-args" && grep -q -- "--mention $PK2" "$OUT/buzz-args"'
+check "the note names the worktree and branch" 'grep -q "worktree $WT2" "$OUT/buzz-args" && grep -q "branch main" "$OUT/buzz-args"'
+
+# The recorded cut turn is resumed on the next start: agent-cut-resume runs one
+# buzz-acp task per record once buzz-acp is up, the prompt carries the thread,
+# worktree and branch, and the record is removed once its task has run.
+S="$W/state-resume"; export OUT="$W/out-resume"; mkdir -p "$S/restart/cut-turns" "$OUT"
+jq -n --arg ch "$CH2" --arg th "${ROOT2:0:8}" --arg root "$ROOT2" --arg wt "$WT2" \
+      --arg br main --argjson at "$(date +%s)" \
+  '{n:1, at:$at, label:("channel "+$ch+" (thread:"+$th+")"), channel:$ch, thread:$th,
+    root:$root, conversation:false, worktree:$wt, branch:$br}' > "$S/restart/cut-turns/100-1.json"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=60 \
+AGENT_SESSION_DIR="$W/session" AGENT_PUBKEY="$PK2" CUT_RESUME_DELAY=1 \
+AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=10 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+for i in $(seq 1 30); do [ -s "$OUT/task-prompt" ] && break; sleep 1; done
+sleep 2
+check "the resume task ran with the thread, worktree and branch in its prompt" \
+  'grep -q -- "--event $ROOT2" "$OUT/task-prompt" && grep -q "worktree $WT2" "$OUT/task-prompt" && grep -q "branch main" "$OUT/task-prompt"'
+check "the resume task is held for by the turn log" 'grep -q "turn starting for cut-resume" "$S/turns.log"'
+check "the record is removed once its task has run" '[ ! -e "$S/restart/cut-turns/100-1.json" ]'
+kill -TERM $pid; wait $pid 2>/dev/null
 
 # A long tool call: the transcript goes quiet mid turn, but the turn has not
 # ended in buzz-acp's log, so SIGTERM waits for its end line.

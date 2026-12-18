@@ -30,7 +30,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 300
+      terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Post a note to a thread whose turn was cut off mid work.
+"""Post a note to a thread whose turn was cut off mid work, and record it so
+the next start resumes it.
 
     agent-cut-note <turn log> <claude config dir>
 
@@ -9,7 +10,7 @@ is a turn that was entered and never returned, i.e. one cut off by a restart or
 a crash. The replay floor is set past the mention that started it, so the
 thread would otherwise wait for an answer that never comes.
 
-Only channel labels post. buzz-acp's pool.rs labels them
+Only channel labels count. buzz-acp's pool.rs labels them
 "channel <uuid> (thread:<root8>)" or "channel <uuid> (conversation)": the log
 holds just the first 8 chars of the thread root, so the full id is recovered
 from the session transcripts, which quote it whole in the turn's context block
@@ -17,26 +18,31 @@ from the session transcripts, which quote it whole in the turn's context block
 channel top-level and names the prefix. Heartbeat and other labels (no channel)
 are skipped: no human waits on them.
 
+Two halves, so the work is not just noted but picked back up:
+- the note mentions the agent itself in the interrupted thread, with the
+  worktree and branch the cut session was in, for the people watching;
+- the same facts go into a record under the restart dir, which
+  agent-cut-resume (spawned by agent-entrypoint after the next start) turns
+  into a resume task. buzz-acp never wakes a session on the agent's own
+  events, so a self mention is not a wake: the record is what resumes.
+
 Posts with the buzz CLI under the agent's own identity, from the same env the
 entrypoint runs in. Best effort: any failure logs to stdout and exits 0,
 because a stopping container must not hang on the relay.
 """
 import glob
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 START = re.compile(r"turn starting for (.+?)\s*$")
 # The same end lines agent-stop-hold pairs a start with.
 END = re.compile(r"turn (?:complete|cancelled|refused|hit \w+) for (.+?)(?:: end_turn|\s+— .*)?\s*$")
 CHANNEL = re.compile(r"^channel ([0-9a-fA-F-]{36}) \((thread:([0-9a-f]{8})|conversation)\)$")
-NOTE = (
-    "My turn in this thread was cut off mid work by a restart of my runtime, "
-    "before I could reply. I am back up now. The request that started the turn "
-    "was not answered; please re-ask if it still matters."
-)
 
 
 def open_turns(log: str) -> set:
@@ -58,6 +64,12 @@ def open_turns(log: str) -> set:
     return busy
 
 
+def transcripts(config_dir: str) -> list:
+    """Session transcripts, newest first."""
+    paths = glob.glob(os.path.join(config_dir, "projects", "*", "*.jsonl"))
+    return sorted(paths, key=os.path.getmtime, reverse=True)
+
+
 def thread_root(config_dir: str, root8: str) -> str:
     """The full thread root id whose first 8 chars are root8, or "".
 
@@ -66,12 +78,7 @@ def thread_root(config_dir: str, root8: str) -> str:
     recent sessions.
     """
     pat = re.compile(r"thread root: " + root8 + r"([0-9a-f]{56})", re.IGNORECASE)
-    paths = sorted(
-        glob.glob(os.path.join(config_dir, "projects", "*", "*.jsonl")),
-        key=os.path.getmtime,
-        reverse=True,
-    )
-    for path in paths:
+    for path in transcripts(config_dir):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -81,6 +88,67 @@ def thread_root(config_dir: str, root8: str) -> str:
         except OSError:
             pass  # a transcript removed between the glob and the read
     return ""
+
+
+def last_cwd(path: str) -> str:
+    """The last working directory a transcript records, or ""."""
+    cwd = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    c = json.loads(line).get("cwd")
+                except ValueError:
+                    continue
+                if c:
+                    cwd = c
+    except OSError:
+        pass
+    return cwd
+
+
+def cut_worktree(config_dir: str, root8: str) -> str:
+    """Where the cut session was working, or "".
+
+    The transcript of the cut turn when it can be told (it quotes the thread
+    root), else the newest transcript with a recorded cwd: better a near miss
+    than nothing.
+    """
+    paths = transcripts(config_dir)
+    if root8:
+        pat = re.compile(r"thread root: " + re.escape(root8), re.IGNORECASE)
+        for path in paths:
+            if _mentions(path, pat):
+                cwd = last_cwd(path)
+                if cwd:
+                    return cwd
+    for path in paths:
+        cwd = last_cwd(path)
+        if cwd:
+            return cwd
+    return ""
+
+
+def _mentions(path: str, pat) -> bool:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return any(pat.search(line) for line in f)
+    except OSError:
+        return False
+
+
+def git_branch(worktree: str) -> str:
+    """The branch a worktree is on, or ""."""
+    if not worktree:
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def send(*args: str) -> None:
@@ -96,28 +164,65 @@ def send(*args: str) -> None:
         print(f"agent-cut-note: posted a cut-off note to {args[1]}", flush=True)
 
 
+def record(restart_dir: str, rec: dict) -> None:
+    """Write the resume record; a failure logs and carries on."""
+    d = os.path.join(restart_dir, "cut-turns")
+    try:
+        os.makedirs(d, exist_ok=True)
+        name = f"{rec['at']}-{rec['n']}.json"
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        print(f"agent-cut-note: recorded cut turn {rec['thread'] or 'conversation'} for resume", flush=True)
+    except OSError as e:
+        print(f"agent-cut-note: could not record: {e}", flush=True)
+
+
 def main() -> int:
     log, config_dir = sys.argv[1], sys.argv[2]
-    for label in sorted(open_turns(log)):
+    state = os.environ.get("AGENT_STATE_DIR", "/state")
+    restart_dir = os.environ.get("AGENT_RESTART_DIR", os.path.join(state, "restart"))
+    pubkey = os.environ.get("AGENT_PUBKEY", "")
+    name = os.environ.get("AGENT_DISPLAY_NAME") or pubkey
+    mention = ["--mention", pubkey] if pubkey else []
+    at = int(time.time())
+    for n, label in enumerate(sorted(open_turns(log)), start=1):
         m = CHANNEL.search(label)
         if not m:
             print(f"agent-cut-note: open turn '{label}' has no channel; not posting", flush=True)
             continue
         channel, root8 = m.group(1), m.group(3)
-        if root8:
-            root = thread_root(config_dir, root8)
-            if root:
-                send("--channel", channel, "--reply-to", root, "--content", NOTE)
-            else:
-                send(
-                    "--channel", channel,
-                    "--content",
-                    f"A turn I was running in thread {root8}… was cut off mid work by a restart of "
-                    f"my runtime, before I could reply. I am back up now. The request that started "
-                    f"it was not answered; please re-ask if it still matters.",
-                )
+        root = thread_root(config_dir, root8) if root8 else ""
+        worktree = cut_worktree(config_dir, root8)
+        branch = git_branch(worktree)
+        where = f"worktree {worktree or 'unknown'}, branch {branch or 'unknown'}"
+        record(restart_dir, {
+            "n": n, "at": at, "label": label, "channel": channel,
+            "thread": root8 or None, "root": root or None,
+            "conversation": not root8,
+            "worktree": worktree or None, "branch": branch or None,
+        })
+        me = f"{name}: " if name else ""
+        if root8 and root:
+            note = (
+                f"{me}my turn in this thread was cut off mid work by a restart of my "
+                "runtime, before I could reply. I pick it up where it stopped on the new "
+                f"pod and answer here ({where}); no need to re-ask."
+            )
+            send("--channel", channel, "--reply-to", root, "--content", note, *mention)
+        elif root8:
+            note = (
+                f"{me}a turn I was running in thread {root8}… was cut off mid work by a "
+                "restart of my runtime, before I could reply. I pick it up on the new pod "
+                f"({where}); if it was yours and still matters, no need to re-ask."
+            )
+            send("--channel", channel, "--content", note, *mention)
         else:
-            send("--channel", channel, "--content", NOTE)
+            note = (
+                f"{me}my turn in this conversation was cut off mid work by a restart of "
+                "my runtime, before I could reply. I pick it up where it stopped on the "
+                f"new pod ({where}); no need to re-ask."
+            )
+            send("--channel", channel, "--content", note, *mention)
     return 0
 
 
