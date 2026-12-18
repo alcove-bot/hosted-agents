@@ -39,7 +39,7 @@ class ForwardingTest(unittest.TestCase):
 
     def test_pulpbot(self):
         for name in ("sumo-search", "cloudwatch-logs", "pulp-api", "gabi-query",
-                     "reach-selftest"):
+                     "reach-selftest", "rds-pi", "oc-ro"):
             self.check("buzz-agent-pulpbot", name)
         self.check("buzz-agent-pulpbot", "jira-mcp", stdio=True)
         # jira-selftest is python; its guard execs broker-client too.
@@ -48,7 +48,8 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_experiments_rh(self):
-        for name in ("sumo-search", "cloudwatch-logs", "gabi-query", "clearance-watch"):
+        for name in ("sumo-search", "cloudwatch-logs", "gabi-query", "clearance-watch",
+                     "rds-pi", "oc-ro"):
             self.check("buzz-agent-experiments-rh", name)
         self.check("buzz-agent-experiments-rh", "jira-mcp", stdio=True)
         src, path = wrapper("buzz-agent-experiments-rh", "jira-selftest")

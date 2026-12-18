@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# rds-pi: run one read-only RDS Performance Insights or RDS describe/get call
+# with the shared Pulp agents read-only AWS keys, read from the separately
+# mounted pulp-agents-{prod,stage}-performance-insights Secrets, never from the
+# environment or argv. secret-guard blocks a session that names the mount path;
+# this is the tool that holds the credential, the same way cloudwatch-logs does
+# (staff e468162d, 2026-12-17). Same tool as the experiments-rh image.
+#
+#   rds-pi <account> <aws pi|rds subcommand and args>
+#
+#   rds-pi prod rds describe-db-instances --query 'DBInstances[].DBInstanceIdentifier'
+#   rds-pi prod pi describe-dimension-keys --service-type RDS \
+#       --identifier pg-xxxxxxxx --start-time <epoch> --end-time <epoch> \
+#       --metric db.load.avg --group-by Group=DBInstance
+#   rds-pi stage pi list-available-resource-metrics --service-type RDS \
+#       --identifier pg-xxxxxxxx --metric-types os.surface
+#
+# <account> is prod (insights-prod, the 296389277756 account that holds the
+# Pulp prod RDS Performance Insights role) or stage (insights-stage); it picks
+# which mounted Secret the keys come from. Only read-only subcommands are
+# accepted: for `pi` an exact allowlist (describe-dimension-keys,
+# describe-dimension-groups, get-resource-metadata, get-resource-policy,
+# list-available-resource-metrics; put-resource-policy is a write and is
+# refused), for `rds` only subcommands starting with describe- or get- (the
+# RDS API's read-only naming: writes are create-/delete-/modify-/copy-/
+# promote-/reboot-/start-/stop-/add-/remove-/modify- and are all refused). The
+# AWS --debug flag is refused too: it logs request signing details to stderr,
+# and --endpoint-url, --profile, --ca-bundle and --no-verify-ssl are refused
+# in both --flag=value and --flag value forms because a custom endpoint or
+# profile receives signed requests carrying the access key ID.
+# The Secret's files, with the names the aws-iam-service-account provisioner
+# writes: aws_access_key_id and aws_secret_access_key (required),
+# aws_session_token (optional), aws_region (optional, default us-east-1, the
+# region the Pulp RDS instances live in, per the team's notes). stdout is
+# whatever aws prints; the keys are exported only inside this process, never
+# echoed. Region us-east-1 for both accounts.
+# The secret-broker split (leak-proofing, 2026-12-14): the session container
+# mounts no credential Secret, so without BROKER_MODE this forwards the whole
+# call to the sidecar that alone holds it (broker-client replays exit code and
+# both streams; the CLI surface is unchanged). BROKER_MODE marks the sidecar
+# itself, where the code below runs with the Secret in place.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client rds-pi "$@"; fi
+
+set -uo pipefail
+
+account="${1:-}"; service="${2:-}"; sub="${3:-}"
+if [ -z "$sub" ]; then
+  echo "usage: rds-pi <prod|stage> <pi|rds> <read-only subcommand and args>  (e.g. rds-pi prod rds describe-db-instances)" >&2
+  exit 2
+fi
+case "$account" in
+  prod)  SEC="/run/secrets/performance-insights-prod" ;;
+  stage) SEC="/run/secrets/performance-insights-stage" ;;
+  *) echo "rds-pi: account must be prod or stage, not '$account'" >&2; exit 2 ;;
+esac
+case "$service" in
+  pi)  case "$sub" in
+         describe-dimension-keys|describe-dimension-groups|get-resource-metadata|get-resource-policy|list-available-resource-metrics) : ;;
+         *) echo "rds-pi: 'pi $sub' is not a read-only Performance Insights subcommand (put-resource-policy is a write and is never allowed)" >&2; exit 2 ;;
+       esac ;;
+  rds) case "$sub" in
+         describe-*|get-*) : ;;
+         *) echo "rds-pi: 'rds $sub' is not a read-only subcommand; only describe-* and get-* are allowed" >&2; exit 2 ;;
+       esac ;;
+  *) echo "rds-pi: service must be pi or rds, not '$service'" >&2; exit 2 ;;
+esac
+shift 3
+for a in "$@"; do
+  case "$a" in
+    --debug) echo "rds-pi: --debug logs request signing details; not allowed" >&2; exit 2 ;;
+    # A custom endpoint or profile receives signed requests carrying the
+    # access key ID, and --ca-bundle/--no-verify-ssl would let that endpoint
+    # impersonate the real one; all in both --flag=value and --flag value
+    # forms. (--cli-connect-timeout stays allowed: it only tunes timing.)
+    --endpoint-url|--endpoint-url=*|\
+    --profile|--profile=*|\
+    --ca-bundle|--ca-bundle=*|\
+    --no-verify-ssl)
+      echo "rds-pi: '$a' reroutes the signed request or its TLS trust; not allowed" >&2; exit 2 ;;
+  esac
+done
+
+# A projected Secret is a ..data symlink to the current generation directory,
+# swapped atomically on rotation. Resolve it once so all values come from one
+# generation, the same cloudwatch-logs does.
+if [ -L "$SEC/..data" ]; then
+  SEC=$(readlink -f "$SEC/..data") || { echo "rds-pi: cannot resolve the ${account} performance-insights Secret" >&2; exit 3; }
+fi
+read_secret() {
+  [ -s "$SEC/$1" ] || { echo "rds-pi: $1 not mounted in the ${account} performance-insights Secret" >&2; exit 3; }
+  tr -d '\r\n' < "$SEC/$1"
+}
+
+# The two halves of the key pair must exist. A missing mount is the expected
+# state on a cluster where the performance-insights app-interface role has not
+# been provisioned, so say that plainly instead of letting aws fail on empty
+# credentials.
+[ -s "$SEC/aws_access_key_id" ] && [ -s "$SEC/aws_secret_access_key" ] || {
+  echo "rds-pi: the key pair is not mounted in the ${account} performance-insights Secret; the app-interface role has not landed on this cluster" >&2
+  exit 3
+}
+region="us-east-1"
+[ -s "$SEC/aws_region" ] && region=$(tr -d '\r\n' < "$SEC/aws_region")
+
+# aws reads its credentials from the environment, so expand them inside a
+# subshell whose environment never reaches the session: the exported names exist
+# only for this exec, and nothing here echoes a value.
+(
+  export AWS_ACCESS_KEY_ID="$(read_secret aws_access_key_id)"
+  export AWS_SECRET_ACCESS_KEY="$(read_secret aws_secret_access_key)"
+  [ -s "$SEC/aws_session_token" ] && export AWS_SESSION_TOKEN="$(tr -d '\r\n' < "$SEC/aws_session_token")"
+  export AWS_REGION="$region"
+  exec aws "$service" "$sub" "$@"
+)
