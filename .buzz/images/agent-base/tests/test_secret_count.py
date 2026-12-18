@@ -44,8 +44,10 @@ class TestSecretCount(unittest.TestCase):
                 subprocess.run(["sudo", "tee", os.path.join(mount, name)],
                                input=value + "\n", text=True, check=True,
                                stdout=subprocess.DEVNULL)
-        # /run/secrets/performance-insights-stage stays absent on purpose: a
-        # missing mount must be reported, not crash the scan.
+        # test_ro_wrappers may have created /run/secrets/performance-insights-stage
+        # in the same job, so absence is proven with a mount of our own that
+        # nothing else creates; it must be reported, not crash the scan.
+        cls.mounts = ":".join(list(FAKE) + ["/run/secrets/secret-count-absent"])
         cls.values = [v for files in FAKE.values() for k, v in files.items()
                       if k != "aws_region"]
 
@@ -62,7 +64,7 @@ class TestSecretCount(unittest.TestCase):
 
     def run_tool(self, image, root):
         path = os.path.join(IMAGES, image, "bin", "secret-count")
-        env = dict(os.environ, BROKER_MODE="1")
+        env = dict(os.environ, BROKER_MODE="1", SECRET_COUNT_MOUNTS=self.mounts)
         return subprocess.run([path, "--transcripts", root],
                               capture_output=True, text=True, env=env)
 
@@ -83,9 +85,9 @@ class TestSecretCount(unittest.TestCase):
                       proc.stdout)
         self.assertIn("cloudwatch-logs/aws_access_key_id: 1 occurrences in 1 transcript files",
                       proc.stdout)
-        # The absent stage mount is reported, and the region file is not
-        # counted (it is not a credential).
-        self.assertIn("performance-insights-stage: NOT MOUNTED", proc.stdout)
+        # The absent mount is reported, and the region file is not counted
+        # (it is not a credential).
+        self.assertIn("secret-count-absent: NOT MOUNTED", proc.stdout)
         self.assertNotIn("aws_region", proc.stdout)
 
     def test_pulpbot_counts_and_names_only(self):
