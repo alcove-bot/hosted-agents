@@ -13,7 +13,10 @@ import tempfile
 import unittest
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-HAVE_SUDO = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+try:
+    HAVE_SUDO = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+except FileNotFoundError:
+    HAVE_SUDO = False  # no sudo binary at all (the CI runner has one)
 
 AWS_STUB = """#!/bin/bash
 echo "service=$1 sub=$2 args=${*:3}"
@@ -136,7 +139,9 @@ class TestROWrappers(unittest.TestCase):
                 self.assert_no_secret(proc, self.fakes[account], f"fake-secret-{account}")
 
     def test_rds_pi_pi_read_calls(self):
-        for sub in ("describe-dimension-keys", "describe-dimension-groups",
+        # describe-dimension-groups is deliberately absent: it does not exist
+        # in this aws CLI (bench 37c06531, 2026-12-18).
+        for sub in ("describe-dimension-keys",
                     "get-resource-metadata", "get-resource-policy",
                     "list-available-resource-metrics"):
             with self.subTest(sub=sub):
@@ -228,6 +233,67 @@ class TestROWrappers(unittest.TestCase):
                     self.assertIn(f"TOKEN_SHA={tok_sha}", proc.stdout)
                     self.assertIn(f"NS={ns}", proc.stdout)
                     self.assert_no_secret(proc, self.fakes[name])
+
+
+# The gh and glab broker stubs' refusal guard (staff 6880600f): auth,
+# config, extension, --show-token, -t and off-host --hostname/-R/URL must
+# never reach the real CLI inside the sidecar. Runs the stubs for real
+# with BROKER_MODE=1 and an empty secret dir: refusals exit before any
+# token read, so no sudo and no fake Secret is needed; allowed argv falls
+# through to the missing-token error, which asserts it was NOT refused.
+import subprocess
+
+
+class TestGhGlabGuards(unittest.TestCase):
+    ENV = {**os.environ, "BROKER_MODE": "1", "AGENT_SECRET_DIR": "/nonexistent-ro"}
+
+    def run_stub(self, image, tool, *args):
+        return subprocess.run([os.path.join(IMAGES, image, "bin", tool), *args],
+                              capture_output=True, text=True, env=self.ENV)
+
+    def assert_refused(self, image, tool, *args):
+        with self.subTest(image=image, tool=tool, args=args):
+            proc = self.run_stub(image, tool, *args)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("refusing", proc.stderr)
+            self.assertNotIn("AKIA", proc.stdout + proc.stderr)
+
+    def assert_allowed(self, image, tool, *args):
+        with self.subTest(image=image, tool=tool, args=args):
+            proc = self.run_stub(image, tool, *args)
+            self.assertNotIn("refusing", proc.stderr)
+
+    def test_gh_refusals(self):
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            self.assert_refused(image, "gh", "auth", "token")
+            self.assert_refused(image, "gh", "auth", "status", "--show-token")
+            self.assert_refused(image, "gh", "api", "--show-token", "user")
+            self.assert_refused(image, "gh", "pr", "create", "-t", "title")
+            self.assert_refused(image, "gh", "config", "list")
+            self.assert_refused(image, "gh", "extension", "install", "x/y")
+            self.assert_refused(image, "gh", "api", "--hostname", "evil.example.com", "user")
+            self.assert_refused(image, "gh", "api", "https://api.github.com/user", "--hostname", "github.com.evil.example")
+            self.assert_refused(image, "gh", "api", "https://gitlab.com/api/v4/user")
+            self.assert_allowed(image, "gh", "api", "repos/pulp/hosted-agents")
+            self.assert_allowed(image, "gh", "api", "--hostname", "github.com", "user")
+            self.assert_allowed(image, "gh", "api", "https://api.github.com/user")
+
+    def test_glab_refusals(self):
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            self.assert_refused(image, "glab", "auth", "status", "-t")
+            self.assert_refused(image, "glab", "auth", "status", "--show-token")
+            self.assert_refused(image, "glab", "api", "--show-token", "user")
+            self.assert_refused(image, "glab", "mr", "create", "-t", "title")
+            self.assert_refused(image, "glab", "config", "list")
+            self.assert_refused(image, "glab", "extension", "install", "x/y")
+            self.assert_refused(image, "glab", "api", "--hostname", "gitlab.com", "user")
+            self.assert_refused(image, "glab", "mr", "list", "-R", "gitlab.com/foo/bar")
+            self.assert_refused(image, "glab", "mr", "list", "--repo", "https://gitlab.com/foo/bar")
+            self.assert_refused(image, "glab", "api", "https://gitlab.com/api/v4/user")
+            self.assert_allowed(image, "glab", "mr", "list")
+            self.assert_allowed(image, "glab", "mr", "list", "-R", "service/app-interface")
+            self.assert_allowed(image, "glab", "api", "--hostname", "gitlab.cee.redhat.com", "user")
+            self.assert_allowed(image, "glab", "api", "https://gitlab.cee.redhat.com/api/v4/user")
 
 
 if __name__ == "__main__":

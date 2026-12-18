@@ -16,6 +16,46 @@
 if [ -z "${BROKER_MODE:-}" ]; then exec broker-client glab "$@"; fi
 
 set -uo pipefail
+# Guard (staff 6880600f): the stub must never hand the token to the
+# session or to another host. Refusals run before anything else in the
+# sidecar path. auth/config/extension: auth prints credentials straight
+# into the transcript, config rewrites the credential helper, extension
+# runs arbitrary code inside the sidecar. --show-token/-t print the token;
+# -t is refused flat, so use --title for titles. --hostname, -R/--repo and
+# any argv URL must stay on gitlab.cee.redhat.com, where the alcove-bot
+# token belongs: --hostname accepts only that host, -R/--repo accepts
+# plain owner/repo paths and that host, and a URL anywhere must be on it.
+case "${1:-}" in
+  auth|config|extension) echo "glab: refusing subcommand '$1': it can expose or replace credentials" >&2; exit 2 ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    --show-token|-t) echo "glab: refusing '$a': it prints the token into the transcript (use --title for titles)" >&2; exit 2 ;;
+  esac
+done
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--hostname" ]; then
+    case "$a" in
+      gitlab.cee.redhat.com) ;;
+      *) echo "glab: refusing --hostname $a: the token stays on gitlab.cee.redhat.com" >&2; exit 2 ;;
+    esac
+  elif [ "$prev" = "-R" ] || [ "$prev" = "--repo" ]; then
+    case "$a" in
+      gitlab.cee.redhat.com*|*://gitlab.cee.redhat.com*) ;;
+      *://*|*:*|*.*/*) echo "glab: refusing $prev $a: the token stays on gitlab.cee.redhat.com" >&2; exit 2 ;;
+      *) ;;
+    esac
+  fi
+  case "$a" in
+    *://*)
+      u="${a#*://}"; uh="${u%%/*}"; uh="${uh%%:*}"
+      [ "$uh" = "gitlab.cee.redhat.com" ] || { echo "glab: refusing $a: the token stays on gitlab.cee.redhat.com" >&2; exit 2; }
+      ;;
+  esac
+  case "$a" in --hostname|-R|--repo) prev="$a" ;; *) prev="" ;; esac
+done
+
 SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
 if [ -n "${GITLAB_TOKEN:-}" ]; then :
 elif [ -s "$SEC/GITLAB_TOKEN" ]; then export GITLAB_TOKEN="$(cat "$SEC/GITLAB_TOKEN")"

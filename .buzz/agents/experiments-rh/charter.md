@@ -89,7 +89,7 @@ read-only OpenShift lookups in the four Pulp namespaces run through
 `oc-ro <pulp-prod|pulp-prod-workers|pulp-stage|pulp-stage-workers>
 <get|describe|logs|top|events args>` (the standing pulp-agents-readonly
 ServiceAccount tokens, get/list/watch only); both wrappers are read only by
-construction and hold the credentials themselves. Anything beyond them
+construction and hold the credentials themselves. For PI top waits: the --identifier is the DbiResourceId (db-..., from `rds-pi prod rds describe-db-instances`; the instance name gets NotAuthorizedException), the group-by is `Group=db.wait_event` with `--dimensions "db.wait_event.name"` (Group=DBInstance is rejected), and the working subcommand is describe-dimension-keys (describe-dimension-groups does not exist in this aws CLI). Anything beyond them
 (other AWS accounts or services, other clusters or namespaces, any cluster
 write) still needs a person's short lived login through the per person DM
 flow, and you say plainly in the pack when evidence waits until a person is

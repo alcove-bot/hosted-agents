@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# gh: the GitHub CLI as a broker tool. The session container mounts no
+# credential Secret, so a plain gh there has no GH_TOKEN and cannot read
+# GitHub; this stub keeps the CLI surface unchanged while the credential
+# stays in the secret-broker sidecar. Without BROKER_MODE it forwards argv
+# and stdin to the sidecar (broker-client replays exit code and both
+# streams); with BROKER_MODE it is the sidecar's local path: it exports
+# GH_TOKEN from the mounted agent Secret and execs the real gh
+# (/usr/bin/gh, which the stub shadows on PATH), the same shape as the
+# glab stub.
+#
+#   gh api repos/pulp/hosted-agents --jq .full_name   # any gh args
+#
+# GH_HOST stays pinned to github.com, so the hosted-pulp-bot token is only
+# ever sent to github.com. The token is read here from the file, never from
+# argv or the caller's environment.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client gh "$@"; fi
+
+set -uo pipefail
+# Guard (staff 6880600f): the stub must never hand the token to the
+# session or to another host. Refusals run before anything else in the
+# sidecar path. auth/config/extension: auth prints credentials straight
+# into the transcript, config rewrites the credential helper, extension
+# runs arbitrary code inside the sidecar. --show-token/-t print the token;
+# -t is refused flat, so use --title for titles. --hostname and any argv
+# URL must stay on github.com or its subdomains, where the hosted-pulp-bot
+# token belongs.
+case "${1:-}" in
+  auth|config|extension) echo "gh: refusing subcommand '$1': it can expose or replace credentials" >&2; exit 2 ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    --show-token|-t) echo "gh: refusing '$a': it prints the token into the transcript (use --title for titles)" >&2; exit 2 ;;
+  esac
+done
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--hostname" ]; then
+    case "$a" in
+      github.com) ;;
+      *) echo "gh: refusing --hostname $a: the token stays on github.com" >&2; exit 2 ;;
+    esac
+  fi
+  case "$a" in
+    *://*)
+      u="${a#*://}"; uh="${u%%/*}"; uh="${uh%%:*}"
+      case "$uh" in
+        github.com|*.github.com) ;;
+        *) echo "gh: refusing $a: the token stays on github.com" >&2; exit 2 ;;
+      esac
+      ;;
+  esac
+  case "$a" in --hostname) prev="--hostname" ;; *) prev="" ;; esac
+done
+
+SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
+if [ -n "${GH_TOKEN:-}" ]; then :
+elif [ -s "$SEC/GH_TOKEN" ]; then export GH_TOKEN="$(cat "$SEC/GH_TOKEN")"
+else echo "gh: no GH_TOKEN at $SEC/GH_TOKEN; GitHub calls have no credentials" >&2; exit 2
+fi
+export GH_HOST="${GH_HOST:-github.com}"
+exec /usr/bin/gh "$@"

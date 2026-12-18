@@ -39,7 +39,7 @@ class ForwardingTest(unittest.TestCase):
 
     def test_pulpbot(self):
         for name in ("sumo-search", "cloudwatch-logs", "pulp-api", "gabi-query",
-                     "reach-selftest", "rds-pi", "oc-ro"):
+                     "reach-selftest", "rds-pi", "oc-ro", "gh", "glitchtip"):
             self.check("buzz-agent-pulpbot", name)
         self.check("buzz-agent-pulpbot", "jira-mcp", stdio=True)
         # jira-selftest is python; its guard execs broker-client too.
@@ -49,7 +49,7 @@ class ForwardingTest(unittest.TestCase):
 
     def test_experiments_rh(self):
         for name in ("sumo-search", "cloudwatch-logs", "clearance-watch",
-                     "rds-pi", "oc-ro"):
+                     "rds-pi", "oc-ro", "gh"):
             self.check("buzz-agent-experiments-rh", name)
         self.check("buzz-agent-experiments-rh", "jira-mcp", stdio=True)
         src, path = wrapper("buzz-agent-experiments-rh", "jira-selftest")
@@ -60,6 +60,20 @@ class ForwardingTest(unittest.TestCase):
         src, path = wrapper("buzz-agent-cos-rh", "cos-tick")
         self.assertNotIn("GITHUB_TOKEN_FILE", src, path)
         self.assertIn("github-api", src, path)
+
+    def test_gh_stubs(self):
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            src, path = wrapper(image, "gh")
+            self.assertIn("BROKER_MODE", src, path)
+            guard = src.index("BROKER_MODE")
+            fwd = src.index("exec broker-client")
+            self.assertLess(guard, fwd, f"{path}: the guard must come first")
+            # The sidecar path runs the real gh and reads the token only
+            # after BROKER_MODE is set, pinned to github.com.
+            self.assertIn("exec /usr/bin/gh", src, path)
+            self.assertLess(guard, src.index("/usr/bin/gh"), path)
+            self.assertLess(fwd, src.index("$SEC/GH_TOKEN"), path)
+            self.assertIn("GH_HOST", src, path)
 
     def test_glab_stubs(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
@@ -73,6 +87,15 @@ class ForwardingTest(unittest.TestCase):
             self.assertIn("exec /usr/bin/glab", src, path)
             self.assertLess(guard, src.index("/usr/bin/glab"), path)
             self.assertLess(fwd, src.index("$SEC/GITLAB_TOKEN"), path)
+
+    def test_broker_start_exports_auth_tag(self):
+        with open(os.path.join(IMAGES, "agent-base", "broker-start")) as f:
+            src = f.read()
+        self.assertIn("BUZZ_AUTH_TAG", src)
+        tag = src.index("BUZZ_AUTH_TAG")
+        self.assertIn("$SEC/auth-tag", src)
+        self.assertLess(tag, src.index("leak-alarm &"),
+                        "broker-start: the tag must be exported before leak-alarm starts")
 
     def test_git_credential_broker_guard(self):
         with open(os.path.join(IMAGES, "agent-base", "git-credential-broker")) as f:
