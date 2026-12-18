@@ -21,7 +21,7 @@ jobs:
           # merge-base, not the base tip: a stale merge ref must not skip or run the tests by mistake.
           base="$(git merge-base "${{ github.event.pull_request.base.sha }}" HEAD)"
           if git diff --name-only "$base" HEAD | grep -qE \
-            '^(\.buzz/images/buzz-agent-(cos-rh|auditor-rh|pulpbot|experiments-rh)/bin/|\.buzz/images/agent-base/tests/(test_broker_stubs|test_ro_wrappers)\.py|\.github/workflows/test-broker-stubs\.yml)'; then
+            '^(\.buzz/images/buzz-agent-(cos-rh|auditor-rh|pulpbot|experiments-rh)/bin/|\.buzz/images/agent-base/tests/(test_broker_stubs|test_ro_wrappers|test_secret_count)\.py|\.github/workflows/test-broker-stubs\.yml)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -34,3 +34,8 @@ jobs:
       - name: Test read-only wrappers
         if: steps.changed.outputs.run == 'true'
         run: python3 .buzz/images/agent-base/tests/test_ro_wrappers.py
+      # secret-count scans fake transcripts for the fake mounted values and
+      # must report counts only, never a value.
+      - name: Test secret-count
+        if: steps.changed.outputs.run == 'true'
+        run: python3 .buzz/images/agent-base/tests/test_secret_count.py
