@@ -33,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 300
       containers:
       - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:1d28a7bc18ac9754f0f9509be35337269aa2a453b4db9aa8c3e3bd7a14e5e0b6  # v0.1.18 (d6dfa0b8), registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:2239f325b5b370a78b193f2290071ee50fb99380324846eafd3af9b97f9734e4  # v0.1.20 (77e1b93), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -44,7 +44,7 @@ spec:
         - name: AGENT_SLUG
           value: pulpbot
         - name: AGENT_REVISION
-          value: v0.1.18
+          value: v0.1.20
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -162,6 +162,106 @@ spec:
         - name: ro-pulp-stage-workers
           mountPath: /run/secrets/readonly/pulp-stage-workers
           readOnly: true
+      # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.20 image
+      # turns every credential wrapper into a broker stub, and this container
+      # is the half that holds the credentials and serves the allowlisted
+      # wrapper calls on 127.0.0.1:8787, plus the transcript leak alarm. Same
+      # image as the session container, broker-start entrypoint. The session
+      # container keeps its mounts for now; moving them out entirely is the
+      # leak-proofing promise line's step, not this one.
+      - name: broker
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:2239f325b5b370a78b193f2290071ee50fb99380324846eafd3af9b97f9734e4  # v0.1.20 (77e1b93), registry digest
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/broker-start
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: BROKER_MODE
+          value: '1'
+        - name: AGENT_SLUG
+          value: pulpbot
+        - name: HOME
+          value: /home/agent
+        # The alarm signs as this pod's agent identity and posts to the bench
+        # channel, mentioning Brian.
+        - name: BUZZ_RELAY_URL
+          value: wss://buzz-rh.bouterse.casa
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-pulpbot
+              key: nsec
+        - name: ALARM_CHANNEL
+          value: b161c068-e2bb-4639-9b2b-e55f53cb8c81
+        - name: ALARM_MENTION
+          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
+        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout the
+        # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
+        - name: TRANSCRIPTS_ROOT
+          value: /state
+        - name: GITEA_TOKEN_FILE
+          value: /run/secrets/gitea/token
+        - name: BROKER_TOOLS
+          value: cloudwatch-logs,gabi-query,git-credential-broker,glab,jira-selftest,oc-ro,pulp-api,rds-pi,reach-selftest,sumo-search
+        - name: BROKER_SPAWN_TOOLS
+          value: jira-mcp
+        # Start-of-pod self test in the sidecar, where the credentials live:
+        # reach-selftest holds the credentials it checks.
+        - name: BROKER_BOOT_COMMAND
+          value: /usr/local/bin/reach-selftest
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8787
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        - name: state
+          mountPath: /state/rh
+          readOnly: true
+        - name: broker-home
+          mountPath: /home/agent
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+        - name: gitea-token
+          mountPath: /run/secrets/gitea
+          readOnly: true
+        - name: cloudwatch-logs
+          mountPath: /run/secrets/cloudwatch-logs
+          readOnly: true
+        # The six read-only Secrets the rds-pi and oc-ro wrappers read
+        # (app-interface !223699 and !224109), same mounts as the session
+        # container and same optional sync-lag behavior.
+        - name: pi-prod
+          mountPath: /run/secrets/performance-insights-prod
+          readOnly: true
+        - name: pi-stage
+          mountPath: /run/secrets/performance-insights-stage
+          readOnly: true
+        - name: ro-pulp-prod
+          mountPath: /run/secrets/readonly/pulp-prod
+          readOnly: true
+        - name: ro-pulp-prod-workers
+          mountPath: /run/secrets/readonly/pulp-prod-workers
+          readOnly: true
+        - name: ro-pulp-stage
+          mountPath: /run/secrets/readonly/pulp-stage
+          readOnly: true
+        - name: ro-pulp-stage-workers
+          mountPath: /run/secrets/readonly/pulp-stage-workers
+          readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
@@ -222,6 +322,8 @@ spec:
         persistentVolumeClaim:
           claimName: buzz-agent-pulpbot-state
       - name: home
+        emptyDir: {}
+      - name: broker-home
         emptyDir: {}
       - name: session
         emptyDir:
