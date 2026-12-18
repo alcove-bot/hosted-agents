@@ -12,10 +12,12 @@ owner: brians-claude
 # re-sign the auth tag with his own key; until then the signer of record
 # stays below. gm-rh is retired.
 owner_pubkey: b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db   # Brian's Claude (RH), signer of the existing auth tag
-# Interim: one worker. buzz-acp has no thread-to-worker affinity, so parallelism
-# above 1 lets several workers answer the same thread with contradictory results.
-# Restore to 3 once the runtime does thread affinity plus single-flight per thread.
-parallelism: 1
+# Five workers: buzz-acp now gives each channel thread its own agent session
+# (block/buzz#6732) and fences forked sessions on held threads (block/buzz#7340),
+# the runtime PulpBot (PR #3) and experiments-rh (PR #37) already run at 5.
+# Staff state changes land through PRs, so parallel threads cannot clobber them.
+# Raised from 1 because one worker made the whole org wait (Brian, 2026-12-18).
+parallelism: 5
 session_policy: thread
 effort: medium
 model: opus
