@@ -593,7 +593,7 @@ class RepoConfig(unittest.TestCase):
 
     def test_the_real_org_chart_loads(self):
         org = m.load_org(repo_file(".buzz/config/org-chart.yaml"))
-        # brians-claude is above cos-rh (89074cb7), and through it so are Dennis and Decko, its own reports.
+        # brians-claude is above cos-rh (89074cb7); so are Dennis and Decko, to whom brians-claude reports.
         self.assertIn("brians-claude", m.above(org, "cos-rh"))
         self.assertIn("brians-claude", org["keys"].values())
 

@@ -7,6 +7,9 @@ What it does, by code and with no model:
 
 - Reads `.buzz/staff/promises.md`, `.buzz/config/org-chart.yaml`, `.buzz/config/freshness.yaml` and every
   `.buzz/agents/<slug>/agent.yaml` from pulp/hosted-agents main through the GitHub API, polling (no webhooks).
+- Who is above whom comes from the org chart. Since cos-rh reports to Brian and Brian's Claude (staff 89074cb7,
+  2026-12-18), and Brian's Claude to all three equals, a cos-rh promise's `verified`, `blocked:`/`withdrawn:`
+  and escalations may come from, or reach, Brian, Brian's Claude, Dennis or Decko.
 - Resolves `blocked:` refs (`promise`, `pr pulp/hosted-agents#<n>`, `github`, `until`) and posts `unblocked:` in the
   promise's thread. `decision` refs are refused: RH has no board.
 - Checks `| check: pr pulp/hosted-agents#<n> merged` and `| check: file pulp/hosted-agents <path> contains|lacks <text>`
@@ -18,9 +21,9 @@ What it does, by code and with no model:
 - Outputs declared in freshness.yaml or an agent.yaml `outputs:` get `stale:` and `fresh:` posts. Liveness outputs
   add `max_unread` (20m): a crash-looping agent's sidecar refuses connections and its tick never ages, so the
   unread window is what reaches #staff, within an hour of a hard outage (staff 93f3221b, 2026-12-17). Freshness
-  escalation may reach a person, unlike the asks: a liveness output is owned by the CoS, whose only step up is
-  Brian, and a silent stale liveness is exactly what he must hear about; STALE_ESCALATE_S (4 h) of owner silence
-  brings one `escalated: stale` mentioning him.
+  escalation may reach a person, unlike the asks: a liveness output is owned by the CoS, whose steps up are
+  Brian, Brian's Claude, and through it Dennis and Decko, and a silent stale liveness is exactly what they must
+  hear about; STALE_ESCALATE_S (4 h) of owner silence brings one `escalated: stale` mentioning them.
 - Escalation of stale agents (Brian, 2026-12-17, after every RH agent and cos-rh crash looped for about 22 hours
   while the only reader of the stale: posts was cos-rh): each agent's liveness is its check-in, and past its max gap
   (freshness.yaml `escalation:` max_gap, default 6h, or `gaps: {<role>: <age>}`) it is stale here. One top level
