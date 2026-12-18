@@ -9,7 +9,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/bin" "$W/sec"
-cp "$HERE/agent-entrypoint" "$HERE/definition-env" "$HERE/agent-stop-hold" "$W/bin/"
+cp "$HERE/agent-entrypoint" "$HERE/definition-env" "$HERE/agent-stop-hold" "$HERE/agent-cut-note" "$W/bin/"
 chmod +x "$W/bin/"*
 export PATH="$W/bin:$PATH" HOME="$W/home"; mkdir -p "$HOME"
 git config --global init.defaultBranch main
@@ -93,6 +93,26 @@ for i in $(seq 1 40); do [ -s "$OUT/term-at" ] && break; sleep 1; done
 GOT=$(( $(cat "$OUT/term-at" 2>/dev/null || echo 0) - changed ))
 check "a reload waits for the turn to go quiet (got SIGTERM ${GOT}s after the change)" '[ $GOT -ge 15 ] && [ $GOT -le 25 ]'
 kill -TERM $pid; wait $pid 2>/dev/null
+
+# A definition change during a turn that never ends: the reload hold has no
+# cap (only the pod's SIGTERM bounds it, inside hold_child), so buzz-acp does
+# not get SIGTERM while the turn still runs, even past STOP_HOLD. The pod's
+# SIGTERM then ends it through the capped hold, and the cut turn gets a
+# cut-off note attempt (the fake's label "channel t" has no channel id, so
+# agent-cut-note logs the skip).
+S="$W/state-reload-stuck"; export OUT="$W/out-reload-stuck"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=0 \
+AGENT_DEFINITION_WATCH_SECONDS=3 AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+sleep 1; echo "# t, changed again" > "$R/.buzz/agents/t/charter.md"; git -C "$R" commit -qam change2; changed=$(date +%s)
+sleep 14
+check "an unending turn holds the reload with no cap (no SIGTERM 14s past a 5s STOP_HOLD)" '[ ! -s "$OUT/term-at" ]'
+kill -TERM $pid
+for i in $(seq 1 40); do [ -s "$OUT/term-at" ] && break; sleep 1; done
+kill -0 "$pid" 2>/dev/null && wait $pid
+check "the pod's SIGTERM still ends it, through the capped hold" '[ -s "$OUT/term-at" ]'
+check "a cut turn gets a cut-off note attempt" 'grep -q "agent-cut-note: open turn .channel t. has no channel; not posting" "$OUT/log"'
 
 # A long tool call: the transcript goes quiet mid turn, but the turn has not
 # ended in buzz-acp's log, so SIGTERM waits for its end line.

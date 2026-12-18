@@ -231,15 +231,36 @@ hold_left() {
   local left=$(( STOP_HOLD - spent ))
   [ $left -gt 0 ] && echo $left || echo 0
 }
-# Hold until buzz-acp's turns are done (agent-stop-hold). A buzz-acp that dies
+# Hold until buzz-acp's turns are done (agent-stop-hold). With no argument the
+# cap is the remaining pod grace (hold_left), for the stop path; "none" holds
+# with no cap at all, for a definition refresh that must not cut a turn short
+# and has nothing to fit inside. A SIGTERM during an uncapped hold switches it
+# to the capped one: the pod still has to stop in time. A buzz-acp that dies
 # during the hold ends it: its open turn will never get an end line.
 hold_child() {
-  local h
-  agent-stop-hold "$CLAUDE_CONFIG_DIR" "$STOP_IDLE" "$(hold_left)" "$TURN_LOG" &
+  local cap h uncapped=0
+  if [ "${1:-}" = none ]; then uncapped=1; cap=""; else cap="$(hold_left)"; fi
+  agent-stop-hold "$CLAUDE_CONFIG_DIR" "$STOP_IDLE" "$cap" "$TURN_LOG" &
   h=$!
-  while kill -0 "$h" 2>/dev/null && kill -0 "$child" 2>/dev/null; do sleep 1 & wait $!; done
+  while kill -0 "$h" 2>/dev/null && kill -0 "$child" 2>/dev/null; do
+    if [ $uncapped -eq 1 ] && [ $signalled -eq 1 ]; then
+      kill "$h" 2>/dev/null; wait "$h" 2>/dev/null
+      agent-stop-hold "$CLAUDE_CONFIG_DIR" "$STOP_IDLE" "$(hold_left)" "$TURN_LOG" &
+      h=$!
+      uncapped=0
+    fi
+    sleep 1 & wait $!
+  done
   kill "$h" 2>/dev/null; wait "$h" 2>/dev/null
   return 0
+}
+# A turn whose start line never got an end line was cut off mid work, and the
+# replay floor is past its mention, so its thread would wait for an answer that
+# never comes. agent-cut-note posts the thread a line saying so. Best effort: a
+# stop must never hang on the relay.
+note_cut_turns() {
+  command -v agent-cut-note >/dev/null 2>&1 || return 0
+  agent-cut-note "$TURN_LOG" "$CLAUDE_CONFIG_DIR" || true
 }
 # Let the reader copy buzz-acp's last lines (a panic, the drain) to the log
 # before PID 1 exits and takes the container with it.
@@ -286,9 +307,11 @@ while :; do
     [ $fetched -eq 0 ] || continue
     if [ "$(current_tree)" != "$installed_tree" ]; then
       echo "agent-entrypoint: definition changed; restarting buzz-acp"
-      # Same hold as a pod stop, so the reload does not cut a turn short, and
-      # the restarted buzz-acp replays what arrived during the restart.
-      restart=1; hold_child
+      # Hold with no cap: a definition refresh is only that, and must never
+      # cut an in flight turn short (the pod's SIGTERM still bounds the wait
+      # inside hold_child). The restarted buzz-acp replays what arrived during
+      # the restart.
+      restart=1; hold_child none
       export BUZZ_ACP_REPLAY_FLOOR="$(date +%s)"
       kill -TERM "$child" 2>/dev/null; drain_child; break
     fi
@@ -298,10 +321,12 @@ while :; do
     # wait returns early when another signal arrives; keep waiting while buzz-acp drains.
     while kill -0 "$child" 2>/dev/null; do wait "$child" 2>/dev/null; done
     flush_reader
+    note_cut_turns
     exit 0
   fi
   wait "$child" 2>/dev/null; rc=$?
   flush_reader
+  note_cut_turns
   [ $signalled -eq 1 ] && exit 0
   if [ $restart -eq 1 ]; then
     if install_definition; then publish_profile; else echo "agent-entrypoint: install failed; keeping the old definition and retrying later"; fi
