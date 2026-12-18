@@ -15,7 +15,7 @@
 # Built by hosted-agents CI to ghcr.io/pulp/buzz-agent-experiments-rh.
 #
 # v0.1.0 is the first tag: launch image for the DESIGN go-live steps.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.3@sha256:4c6f75dfef3d7fba5cf75c3e89078e4dab2a8079d58737437d96fb05e0179760
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.4@sha256:2fcc083beb89526d1cb0ab7d6ef327284163829288237c5f3194b1ead27f9c9d
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 
