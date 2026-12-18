@@ -243,10 +243,16 @@ spec:
           limits:
             cpu: 500m
             memory: 512Mi
+        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
+        # the broker to the cluster network), so an httpGet probe on the pod IP
+        # always gets connection refused and the pod never goes Ready. Probe
+        # from inside the container instead.
         readinessProbe:
-          httpGet:
-            path: /healthz
-            port: 8787
+          exec:
+            command:
+            - python3
+            - -c
+            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
           initialDelaySeconds: 5
           periodSeconds: 10
         volumeMounts:
