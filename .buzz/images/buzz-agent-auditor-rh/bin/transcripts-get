@@ -23,13 +23,14 @@ if [ -z "${BROKER_MODE:-}" ]; then exec broker-client transcripts-get "$@"; fi
 set -uo pipefail
 
 slug=${1:-}; path=${2:-}
-[ -n "$slug" ] && [ -n "$path" ] || { echo "usage: transcripts-get <cos-rh|pulpbot|experiments-rh> <path>" >&2; exit 2; }
+[ -n "$slug" ] && [ -n "$path" ] || { echo "usage: transcripts-get <cos-rh|pulpbot|experiments-rh|alcove-dev> <path>" >&2; exit 2; }
 
 case "$slug" in
   cos-rh) host="http://buzz-agent-cos-rh-transcripts.pulp-agents-stage.svc:8090" ;;
   pulpbot) host="http://buzz-agent-pulpbot-transcripts.pulp-agents-stage.svc:8090" ;;
   experiments-rh) host="http://buzz-agent-experiments-rh-transcripts.pulp-agents-stage.svc:8090" ;;
-  *) echo "transcripts-get: unknown slug '$slug' (cos-rh, pulpbot or experiments-rh)" >&2; exit 2 ;;
+  alcove-dev) host="http://buzz-agent-alcove-dev-transcripts.pulp-agents-stage.svc:8090" ;;
+  *) echo "transcripts-get: unknown slug '$slug' (cos-rh, pulpbot, experiments-rh or alcove-dev)" >&2; exit 2 ;;
 esac
 
 # Screen the path as one whole string, anchored, with no ':' and no newline, so a
