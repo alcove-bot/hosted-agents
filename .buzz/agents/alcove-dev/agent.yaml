@@ -1,0 +1,38 @@
+# alcove-dev, the Red Hat Alcove developer agent. The identity is minted by
+# Brian's Claude (Secret agent-alcove-dev in Vault, ask open, staff d986caf5);
+# cos-rh signs the NIP-OA auth tag and lands it here as auth-tag once minted.
+# Nothing runs until the pubkey below is filled in, an image tag
+# buzz-agent-alcove-dev-v0.1.0 is built, the app-interface SaaS target and
+# Secret sync land, and the deployment's replicas go to 1 with a pinned
+# digest. cos-rh owns this agent end to end.
+display_name: alcove-dev
+description: 'alcove-dev, the Red Hat Alcove developer agent: an AI agent (Claude).'
+owner: cos-rh
+owner_pubkey: 6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d   # cos-rh (signs the auth tag once minted)
+managed_by: cos-rh
+# One worker to start: a single developer agent on one repo. Raise only with a
+# benchmarked reason.
+parallelism: 1
+session_policy: thread
+effort: medium
+model: opus
+relay: wss://buzz-rh.bouterse.casa
+# Release and promotion work wants a timely look at CI and MR state.
+heartbeat_interval: 3600
+respond_to: allowlist
+# Minted by Brian's Claude; cos-rh holds the signed NIP-OA tag and the
+# kind:30177 record. Filled in when the Secret lands (ask open, staff d986caf5).
+# pubkey: <pending mint>
+home_channel: 4e4a3cef-bca1-4324-8073-b9b28bc3d194   # #alcove-bench
+# Staged: flips to true at the launch check once the pod first runs.
+in_service: false
+# The three approvers (the Pulp team as equals) plus cos-rh, the owner.
+# Brian's Claude speaks for Brian (Brian's yes, 2026-12-16, staff 2b614c5d):
+# its asks and yeses count as Brian's.
+allowlist:
+  - 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1   # Brian Bouterse (bmbouter)
+  - b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db   # Brian's Claude (speaks for Brian, staff 2b614c5d)
+  - 643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710   # Dennis Kliban (dkliban)
+  - 6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d   # cos-rh (owner)
+  - 84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd   # Decko de Brito (ddebrito)
+channels: []   # channel membership is managed on the relay

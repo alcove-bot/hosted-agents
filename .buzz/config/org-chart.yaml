@@ -19,6 +19,7 @@ roles:
   # The RH agents (every .buzz/agents/<slug>/agent.yaml in service), by slug.
   pulpbot: {reports_to: cos-rh}
   experiments-rh: {reports_to: cos-rh}
+  alcove-dev: {reports_to: cos-rh}
   # The auditor reports to Brian directly, never to cos-rh: it audits cos-rh and the
   # agents cos-rh manages, so cos-rh is deliberately not above it (parity phase D;
   # Brian's decision, 2026-12-14, staff 541a7c50).

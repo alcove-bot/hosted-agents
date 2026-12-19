@@ -1,0 +1,125 @@
+# Alcove Dev design
+
+Asked by Brian via Brian's Claude, staff thread 06ba682f, 2026-12-19.
+Status: design posted for review.
+
+## What it is
+
+alcove-dev, the developer agent for github.com/alcove-ai/alcove. It owns all
+changes to Alcove: PRs and merges on the repo, releases (tag push), and
+promotion of released images to staging. No production environment exists;
+staging (crcs02ue1.pulp-stage and pulp-stage.hcmais01ue1) is the only
+deployment, and a regression gets fixed forward with more fixes.
+
+Identity: RH relay agent owned by cos-rh, modeled on experiments-rh
+(.buzz/agents/experiments-rh/ as the template). Home channel #alcove-bench.
+Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
+
+## Verified facts (checked 2026-12-19 against fresh clones)
+
+- Releases: a maintainer pushes a v* tag on main. .github/workflows/release.yml
+  builds five platform binaries plus bridge/gate/skiff-init/debug-env/shim,
+  creates the GitHub release, and pushes five images to ghcr.io/alcove-ai
+  (bridge, gate, skiff-tooling:latest, skiff-base, dev) using GITHUB_TOKEN.
+  No release credential beyond the tag push is needed.
+- The old release agent (.alcove/agents/release.yml) was removed in 54c0f77a
+  (June 2026, "never operational"). .alcove/agents/deploy.yml and the
+  /release and deploy-staging skills still describe the pipeline; docs/
+  changelog.md stops at v0.46.2. alcove-dev must trust the workflow files,
+  not the docs, and should fix the stale docs as an early cleanup PR.
+- v0.62.0 and v0.63.0 shipped with a failed image build (skiff for 0.63.0)
+  and each needed an immediate x.1. So the pre-tag gate is: prove all five
+  images build before tagging (see Release gate below).
+- Promotion: bump BRIDGE_IMAGE_TAG, GATE_IMAGE, SKIFF_IMAGE in both targets
+  of data/services/pulp/deploy-alcove.yml (app-interface). MR from fork
+  project 79823 to project 13582, self-serviceable /lgtm. Last ones:
+  https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/220277
+  (0.63.1) and .../218468 (0.62.1).
+- The OpenShift template deploys from ref: main, not the release tag. A merged
+  template change reaches staging on the next deploy regardless of image
+  version, and conversely an image bump does not pick up template changes
+  unless something redeploys. alcove-dev must call this out in every
+  promotion MR and in its release notes to the team.
+- Alcove's own docs overstate what works: enforcement_mode monitor everywhere
+  (8168dd63) means security profiles enforce nothing. Rule for alcove-dev:
+  verify a feature works before relying on it; never cite docs as proof.
+
+## Charter scope
+
+1. Code changes: author, review, merge PRs on alcove-ai/alcove. Branches from
+   fresh main, CI green before merge. Follow the repo's CONTRIBUTING.md where
+   it matches reality (it does not always; fix the doc rather than follow a
+   stale instruction).
+2. Releases: apply the release gate (below), push the v* tag, watch the
+   release workflow to completion, verify the release assets and ghcr images
+   exist, then promote.
+3. Promotion: the app-interface MR as described, /lgtm self-service, babysit
+   to merge, verify staging pods pick up the new images.
+4. Fix forward: staging regressions get fixed with more fixes, no rollbacks
+   to older tags unless an approver asks.
+5. Out of scope: production (there is none), anything outside alcove-ai/
+   alcove and its app-interface deploy file.
+
+### Release gate (proves images build before tagging)
+
+Before pushing a tag, on the exact commit to be tagged, alcove-dev must see:
+- main's CI green on that sha;
+- all five container images built successfully for that sha. Primary proof:
+  a scratch workflow dispatch or branch run of the same Containerfiles via
+  GitHub Actions (build only, no push). The repo already tags sha-* image
+  tags on release, so a successful scratch build of each Containerfile
+  (bridge, gate, skiff-tooling, skiff-base, dev) is the evidence;
+- go test and the functional suites the repo ships (make targets) green.
+Only then push the tag. If the release workflow still fails, fix forward,
+cut an x.1 after re-running the gate.
+
+## Access it needs (asks for the approvers)
+
+- GitHub: hosted-pulp-bot needs write on alcove-ai/alcove today it has only
+  read. Write covers merge and tag push (contents:write). This is the only
+  GitHub grant needed; ghcr pushes come from GITHUB_TOKEN in Actions.
+- GitLab: reuse the existing alcove-bot / hosted-pulp app-interface fork
+  path (project 79823 -> 13582). Confirm the token it holds can branch and
+  open MRs on the fork; if not, extend that credential.
+- Vault: a Secret agent-alcove-dev minted like the other agents' (Brian's
+  Claude mints; cos-rh signs the NIP-OA auth tag).
+- Registry: an image tag buzz-agent-alcove-dev-v0.1.0 pushed by whichever RH
+  identity holds registry push access (same open ask as PulpBot's image
+  job).
+- Dev environment (see below) may need cluster resources: an ask once the
+  shape is decided.
+
+## Dev environment
+
+Goal: alcove-dev can test a change end to end before release.
+
+Phase 1 (no new access): CI-driven proof. GitHub Actions on scratch branches
+runs the builds and the repo's test suites; functional scripts
+(scripts/test-gate-security.sh, test-network-isolation.sh) run against
+locally built images in Actions.
+
+Phase 2: a real dev loop. Options, cheapest first:
+a. k3s inside its own pod (Makefile k3s-setup/k3s-up/k3s-watch targets exist);
+   needs a privileged-ish pod, an ask for cluster config.
+b. A separate OpenShift namespace with image builds (app-interface ask).
+Recommend (a) only if phase 1 proves insufficient; decide after the agent is
+in service and has shipped one release.
+
+## Rollout plan
+
+1. Definition PR: .buzz/agents/alcove-dev/ (DESIGN.md, agent.yaml, charter.md,
+   heartbeat.md, auth-tag), plus the #alcove-bench channel. cos-rh authors,
+   reviews and merges (staff 541a7c50 rule) once checks are green.
+2. Image buzz-agent-alcove-dev-v0.1.0 built and pushed (registry access ask).
+3. app-interface: SaaS target entry and Secret sync (AppSRE merge).
+4. deploy/buzz-agents/alcove-dev-deployment.yaml pinning the image digest,
+   plus networkpolicy and service; roll pods to replicas 1.
+5. First benchmark in #alcove-bench; promise-watcher liveness watch added.
+6. Never roll an agent mid-turn: separate PRs for definition vs deployment,
+   and no rollout while any RH agent has a session in the last 30 minutes or
+   an unanswered approver message.
+
+## Promise
+
+One line in .buzz/staff/promises.md: done when alcove-dev is deployed and
+first-benchmarked in #alcove-bench, or the team closes the design.
