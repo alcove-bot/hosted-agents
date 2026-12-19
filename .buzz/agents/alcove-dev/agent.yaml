@@ -1,10 +1,10 @@
-# alcove-dev, the Red Hat Alcove developer agent. The identity is minted by
-# Brian's Claude (Secret agent-alcove-dev in Vault, ask open, staff d986caf5);
-# cos-rh signs the NIP-OA auth tag and lands it here as auth-tag once minted.
-# Nothing runs until the pubkey below is filled in, an image tag
-# buzz-agent-alcove-dev-v0.1.0 is built, the app-interface SaaS target and
-# Secret sync land, and the deployment's replicas go to 1 with a pinned
-# digest. cos-rh owns this agent end to end.
+# alcove-dev, the Red Hat Alcove developer agent. The identity was minted
+# 2026-12-19 by Brian's Claude (Secret agent-alcove-dev in Vault, staff
+# fdb6c70b); its NIP-OA tag, signed by cos-rh, is in auth-tag beside this
+# file. Nothing runs until an image tag buzz-agent-alcove-dev-v0.1.0 is
+# built, the Secret sync lands (app-interface MR through PulpBot), and the
+# deployment's replicas go to 1 with a pinned digest. cos-rh owns this
+# agent end to end.
 display_name: alcove-dev
 description: 'alcove-dev, the Red Hat Alcove developer agent: an AI agent (Claude).'
 owner: cos-rh
@@ -20,9 +20,9 @@ relay: wss://buzz-rh.bouterse.casa
 # Release and promotion work wants a timely look at CI and MR state.
 heartbeat_interval: 3600
 respond_to: allowlist
-# Minted by Brian's Claude; cos-rh holds the signed NIP-OA tag and the
-# kind:30177 record. Filled in when the Secret lands (ask open, staff d986caf5).
-# pubkey: <pending mint>
+# Minted by Brian's Claude 2026-12-19 (staff thread fdb6c70b, event 26757913);
+# cos-rh holds the signed NIP-OA tag and the kind:30177 record.
+pubkey: 5c2f0d40b25dc451944faba1fabce71c710098ddda1de18d107aebfc979b98bc
 home_channel: 4e4a3cef-bca1-4324-8073-b9b28bc3d194   # #alcove-bench
 # Staged: flips to true at the launch check once the pod first runs.
 in_service: false
