@@ -73,6 +73,14 @@ spec:
             secretKeyRef:
               name: maas
               key: token
+        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
+        # mounted Secret; the GitHub token lives only in the broker sidecar,
+        # which serves github-api and git-credential-broker on 127.0.0.1:8787.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-cos-rh
+              key: nsec
         - name: ANTHROPIC_MODEL
           value: rits/zai-org/glm-5-3
         - name: ANTHROPIC_DEFAULT_OPUS_MODEL
@@ -97,10 +105,6 @@ spec:
           value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
         - name: DISABLE_TELEMETRY
           value: '1'
-        - name: GITHUB_TOKEN_FILE
-          value: /run/secrets/github/token
-        - name: GITHUB_USERNAME_FILE
-          value: /run/secrets/github/username
         - name: AGENT_PUBKEY
           value: 6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d
         - name: STAFF_CHANNEL
@@ -132,20 +136,14 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        - name: github-token
-          mountPath: /run/secrets/github
-          readOnly: true
       # The secret-broker sidecar (same pattern as PR 27's for PulpBot and
       # experiments-rh): the v0.2.4 image turns github-api and
       # git-credential-broker into broker stubs, and this container is the half
       # that holds the GitHub token and serves those allowlisted wrapper calls
       # on 127.0.0.1:8787, plus the transcript leak alarm. Same image as the
-      # session container, broker-start entrypoint. The session container keeps
-      # its mounts for now; moving them out entirely is the leak-proofing
-      # promise line's step, not this one.
+      # session container, broker-start entrypoint. The session container mounts
+      # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
+      # is only this broker.
       - name: broker
         image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:3e7748acb19c79ecceb167ef5168f72abcb3b22700776c787194312fe4cdedb9  # v0.2.4, registry digest
         imagePullPolicy: IfNotPresent
