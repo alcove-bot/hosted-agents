@@ -1,0 +1,22 @@
+# alcove-dev draft, prepared by cos-rh (2026-12-19). Maintained by hand
+# like the other post-gm-rh manifests: edit directly, never re-render.
+apiVersion: v1
+kind: Service
+metadata:
+  name: buzz-agent-alcove-dev-transcripts
+  labels:
+    app: buzz-agent
+    agent: alcove-dev
+spec:
+  selector:
+    app: buzz-agent
+    agent: alcove-dev
+  ports:
+  - name: transcripts
+    protocol: TCP
+    port: 8090
+    targetPort: 8090
+  - name: usage
+    protocol: TCP
+    port: 8091
+    targetPort: 8091

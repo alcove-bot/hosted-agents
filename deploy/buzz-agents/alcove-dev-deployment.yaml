@@ -1,0 +1,300 @@
+# alcove-dev deployment, prepared by cos-rh (2026-12-19). Maintained by hand
+# like the other post-gm-rh deployments: edit this file directly; do not
+# re-render from the old template.
+#
+# Launch order (DESIGN.md go-live steps): the image tag
+# buzz-agent-alcove-dev-v0.1.0 must be built and its digest pinned in the image
+# lines below before replicas goes to 1; the pod then waits FailedMount on the
+# agent-alcove-dev Secret until the app-interface Secret sync MR lands (an
+# approver lands it), by design, like experiments-rh's launch.
+#
+# Secrets: the identity and standing credentials (nsec, auth tag, transcripts
+# and usage tokens, GH_TOKEN hosted-pulp-bot, GITLAB_TOKEN the hosted-pulp
+# group bot token) live in the one Secret agent-alcove-dev, written to Vault
+# by Brian's Claude 2026-12-19 (staff thread fdb6c70b) and synced into the
+# namespace by the app-interface MR. Nothing else is standing; the charter
+# names no per requester credential flow.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: buzz-agent-alcove-dev
+  labels:
+    app: buzz-agent
+    agent: alcove-dev
+  annotations:
+    qontract.recycle: 'true'
+spec:
+  # 0 until the image digest is pinned and the Secret sync lands; cos-rh
+  # raises it to 1 at the launch check.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: buzz-agent
+      agent: alcove-dev
+  template:
+    metadata:
+      labels:
+        app: buzz-agent
+        agent: alcove-dev
+    spec:
+      serviceAccountName: default
+      # alcove-dev holds no OpenShift access at all: its charter reaches only
+      # github.com/alcove-ai/alcove and the app-interface fork path.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 3600
+      containers:
+      - name: agent
+        # buzz-agent-alcove-dev-v0.1.0, pinned by registry digest like the
+        # other agents. Filled in by the launch PR once the tag is built.
+        image: ghcr.io/pulp/buzz-agent-alcove-dev:v0.1.0
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: AGENT_SLUG
+          value: alcove-dev
+        - name: AGENT_REVISION
+          value: v0.1.0
+        - name: AGENT_DEFINITION_REPO
+          value: https://github.com/pulp/hosted-agents.git
+        - name: AGENT_DEFINITION_REF
+          value: main
+        - name: AGENT_STATE_DIR
+          value: /state
+        - name: HOME
+          value: /home/agent
+        - name: KUBERNETES_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ANTHROPIC_BASE_URL
+          value: https://api.enmaas.devshift.net
+        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+          value: '1'
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: maas
+              key: token
+        - name: ANTHROPIC_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_SMALL_FAST_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: HTTP_PROXY
+          value: ''
+        - name: HTTPS_PROXY
+          value: ''
+        - name: NO_PROXY
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: http_proxy
+          value: ''
+        - name: https_proxy
+          value: ''
+        - name: no_proxy
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: DISABLE_TELEMETRY
+          value: '1'
+        # Minted with the identity by Brian's Claude 2026-12-19 (staff thread
+        # fdb6c70b); signed by cos-rh's NIP-OA tag in
+        # .buzz/agents/alcove-dev/auth-tag, kind:30177 record
+        # 43a37a966082b42ea68a3e152ab3d33c4a4cd685185422c0dcb58e53d25aaa76.
+        - name: AGENT_PUBKEY
+          value: 5c2f0d40b25dc451944faba1fabce71c710098ddda1de18d107aebfc979b98bc
+        - name: PRESTOP
+          value: '1'
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
+        resources:
+          requests:
+            cpu: 250m
+            memory: 1Gi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+        volumeMounts:
+        - name: state
+          mountPath: /state
+        - name: home
+          mountPath: /home/agent
+        - name: session
+          mountPath: /run/agent-session
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+      # The secret-broker sidecar: the session container holds no standing
+      # credential (gh and glab are broker stubs; git push asks this sidecar
+      # through git-credential-broker). Same image as the session container,
+      # broker-start entrypoint, plus the transcript leak alarm.
+      - name: broker
+        image: ghcr.io/pulp/buzz-agent-alcove-dev:v0.1.0
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/broker-start
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: BROKER_MODE
+          value: '1'
+        - name: AGENT_SLUG
+          value: alcove-dev
+        - name: HOME
+          value: /home/agent
+        # The alarm signs as this pod's agent identity and posts to the bench
+        # channel, mentioning Brian.
+        - name: BUZZ_RELAY_URL
+          value: wss://buzz-rh.bouterse.casa
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-alcove-dev
+              key: nsec
+        - name: ALARM_CHANNEL
+          value: 4e4a3cef-bca1-4324-8073-b9b28bc3d194
+        - name: ALARM_MENTION
+          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
+        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout
+        # the alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
+        - name: TRANSCRIPTS_ROOT
+          value: /state
+        - name: BROKER_TOOLS
+          value: gh,git-credential-broker,glab
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
+        # the broker to the cluster network), so an httpGet probe on the pod IP
+        # always gets connection refused and the pod never goes Ready. Probe
+        # from inside the container instead.
+        readinessProbe:
+          exec:
+            command:
+            - python3
+            - -c
+            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        - name: state
+          mountPath: /state/rh
+          readOnly: true
+        # The alarm's state (seen offsets and reported value hashes) lives on
+        # the state PVC, so a pod restart does not re-alarm on old
+        # transcripts. subPath rh is the PVC's existing top-level directory
+        # (the same tree mounted read only at /state/rh above), so the
+        # subPath exists before the pod starts; leak-alarm-state.json lands
+        # beside claude/, outside the projects glob the alarm scans.
+        - name: state
+          mountPath: /var/lib/leak-alarm
+          subPath: rh
+        - name: broker-home
+          mountPath: /home/agent
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+      - name: transcripts
+        image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        ports:
+        - name: transcripts
+          containerPort: 8090
+        - name: usage
+          containerPort: 8091
+        env:
+        - name: TRANSCRIPTS_ROOT
+          value: /state
+        - name: TRANSCRIPTS_TOKEN_FILE
+          value: /run/secrets/agent/transcripts-token
+        - name: TRANSCRIPTS_REQUIRE_TOKEN
+          value: 'true'
+        - name: USAGE_PORT
+          value: '8091'
+        - name: USAGE_TOKEN_FILE
+          value: /run/secrets/agent/usage-token
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8090
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        - name: state
+          mountPath: /state/rh
+          readOnly: true
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+        - name: maas
+          mountPath: /run/secrets/maas
+          readOnly: true
+        - name: no-sa-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+      volumes:
+      - name: no-sa-token
+        emptyDir: {}
+      - name: state
+        persistentVolumeClaim:
+          claimName: buzz-agent-alcove-dev-state
+      - name: home
+        emptyDir: {}
+      - name: broker-home
+        emptyDir: {}
+      - name: session
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Mi
+      # Required: written to Vault app-interface/pulp/stage/agents/alcove-dev
+      # by Brian's Claude 2026-12-19 (nsec, auth tag, transcripts and usage
+      # tokens, GH_TOKEN, GITLAB_TOKEN). Synced into the namespace by the
+      # app-interface Secret sync MR; the pod waits FailedMount until then.
+      - name: agent-secret
+        secret:
+          secretName: agent-alcove-dev
+          defaultMode: 0440
+      - name: maas
+        secret:
+          secretName: maas
+          defaultMode: 0440

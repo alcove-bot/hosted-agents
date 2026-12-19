@@ -64,7 +64,7 @@ spec:
             - -c
             - |
               set -eu
-              AGENTS="pulpbot auditor-rh cos-rh experiments-rh"
+              AGENTS="pulpbot auditor-rh cos-rh experiments-rh alcove-dev"
               SUFFIX="$(date -u +%y%m%d%H%M)"
               RC=0
               PODS=""        # restic pod names, for log dumping after a failure
