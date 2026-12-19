@@ -74,6 +74,16 @@ spec:
             secretKeyRef:
               name: maas
               key: token
+        # Phase 2 pair (leak-proofing, staff 05d32ac1): the nsec arrives by
+        # secretKeyRef, not a mounted Secret; the session container mounts no
+        # credential Secret at all. The auditor's tools read the public
+        # hosted-agents repo anonymously (no GITHUB_TOKEN_FILE reader), so it
+        # needs no broker sidecar either.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-auditor-rh
+              key: nsec
         - name: ANTHROPIC_MODEL
           value: rits/zai-org/glm-5-3
         - name: ANTHROPIC_DEFAULT_OPUS_MODEL
@@ -98,13 +108,6 @@ spec:
           value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
         - name: DISABLE_TELEMETRY
           value: '1'
-        # Read-only GitHub token for the hosted-agents clone in audit-approvals. The
-        # repo is public, so the mount is optional: anonymous until the Vault secret
-        # github-auditor-rh lands (an app-interface MR).
-        - name: GITHUB_TOKEN_FILE
-          value: /run/secrets/github/token
-        - name: GITHUB_USERNAME_FILE
-          value: /run/secrets/github/username
         - name: AGENT_PUBKEY
           value: e6ad8099f7affaa771f33257067baf8a354706519f166947547f782ae290e74b
         - name: PRESTOP
@@ -130,12 +133,9 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        - name: github-token
-          mountPath: /run/secrets/github
-          readOnly: true
+      # Leak-proofing (staff 05d32ac1): the session container above mounts no
+      # credential Secret; the agent-auditor-rh and github-auditor-rh Secrets
+      # stay mounted only in the transcripts sidecar below.
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
