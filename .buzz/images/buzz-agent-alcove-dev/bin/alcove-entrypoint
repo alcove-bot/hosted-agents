@@ -1,0 +1,44 @@
+#!/bin/bash
+# alcove-dev's entrypoint shim. Runs before the base agent-entrypoint to do the
+# git setup alcove-dev's session expects, then execs the base entrypoint, which
+# reads nsec and starts buzz-acp. Mirrors experiments-entrypoint minus the tools
+# alcove-dev does not hold (no Sumo, no CloudWatch, no Jira self-test, no
+# per requester credential flow: its charter names no DM token flow). Nothing
+# here prints a secret value. Under the secret-broker split the session holds no
+# standing credential at all: gh and glab are broker stubs, and git push asks
+# the sidecar through git-credential-broker.
+set -uo pipefail
+
+STATE=${AGENT_STATE_DIR:-/state}
+export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-$STATE/claude}
+export AGENT_WORKDIR=${AGENT_WORKDIR:-$STATE/work}
+export HOME=${HOME:-/home/agent}
+mkdir -p "$CLAUDE_CONFIG_DIR" "$AGENT_WORKDIR" "$HOME"
+
+# GH_TOKEN and GITLAB_TOKEN are deliberately NOT exported: the broker sidecar
+# alone reads them from the mounted Secret. glab defaults to gitlab.com when it
+# is not inside a gitlab.cee checkout; the stub pins the internal instance in
+# the sidecar, so the group bot token is only ever sent to gitlab.cee.redhat.com.
+export GITLAB_HOST="${GITLAB_HOST:-gitlab.cee.redhat.com}"
+
+# Git push credentials come from the secret-broker sidecar through
+# git-credential-broker, so no credential file is ever written into HOME:
+# the hosted-pulp group bot on gitlab.cee.redhat.com (the app-interface fork
+# path) and hosted-pulp-bot on github.com (alcove-ai/alcove pull requests,
+# merges and tag pushes; alcove-dev shares that team login). The helper answers
+# those two hosts only; any other host fails loudly.
+git config --global credential.helper /usr/local/bin/git-credential-broker
+
+# Commit identity for the work alcove-dev authors in GitHub and GitLab.
+# Exported as GIT_AUTHOR_* / GIT_COMMITTER_* so it wins over the per-agent default
+# the base entrypoint writes to global git config, and stays overridable by the
+# template. The push credential still decides which account the push shows as
+# (hosted-pulp-bot); this only names the commit author, and says plainly that
+# the author is an AI agent.
+export GIT_AUTHOR_NAME="${AGENT_GIT_NAME:-alcove-dev (AI agent)}"
+export GIT_AUTHOR_EMAIL="${AGENT_GIT_EMAIL:-hosted-pulp-bot@users.noreply.github.com}"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
+# The base entrypoint reads nsec, installs the git definition and starts buzz-acp.
+exec /usr/local/bin/agent-entrypoint "$@"
