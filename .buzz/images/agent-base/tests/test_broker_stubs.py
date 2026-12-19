@@ -56,13 +56,17 @@ class ForwardingTest(unittest.TestCase):
         self.assertIn('os.execvp("broker-client"', src, path)
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
+    def test_alcove_dev(self):
+        for name in ("gh", "glab"):
+            self.check("buzz-agent-alcove-dev", name)
+
     def test_cos_tick_reads_no_token_file(self):
         src, path = wrapper("buzz-agent-cos-rh", "cos-tick")
         self.assertNotIn("GITHUB_TOKEN_FILE", src, path)
         self.assertIn("github-api", src, path)
 
     def test_gh_stubs(self):
-        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
             src, path = wrapper(image, "gh")
             self.assertIn("BROKER_MODE", src, path)
             guard = src.index("BROKER_MODE")
@@ -76,7 +80,7 @@ class ForwardingTest(unittest.TestCase):
             self.assertIn("GH_HOST", src, path)
 
     def test_glab_stubs(self):
-        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
             src, path = wrapper(image, "glab")
             self.assertIn("BROKER_MODE", src, path)
             guard = src.index("BROKER_MODE")
@@ -120,6 +124,7 @@ class ForwardingTest(unittest.TestCase):
             ("buzz-agent-auditor-rh", "staff-entrypoint"),
             ("buzz-agent-pulpbot", "pulpbot-entrypoint"),
             ("buzz-agent-experiments-rh", "experiments-entrypoint"),
+            ("buzz-agent-alcove-dev", "alcove-entrypoint"),
         ]
         for image, name in shims:
             src, path = wrapper(image, name)

@@ -1,0 +1,63 @@
+# buzz-agent-alcove-dev: the Red Hat Alcove developer agent image for
+# OpenShift (pulp-agents-stage). It is the shared buzz-agent-base (Alpine,
+# buzz + buzz-acp + Claude Code + the secret-broker machinery + the Red Hat
+# Internal Root CA, which the base bakes so this image needs no copy of its
+# own) plus the two clients alcove-dev reaches its systems with, baked root
+# owned so the running agent (an arbitrary OpenShift UID in group 0) cannot
+# rewrite its own tools or the secret-guard hook. Charter, config, mcp.json
+# and the heartbeat note come from the git definition at
+# .buzz/agents/alcove-dev/, so a charter edit is a push, not a rebuild. Keys
+# never live in the image: nsec and auth-tag (identity minted by Brian's
+# Claude) arrive as the Secret agent-alcove-dev; GH_TOKEN (hosted-pulp-bot,
+# write on alcove-ai/alcove) and GITLAB_TOKEN (the hosted-pulp group bot,
+# app-interface fork path) mount from that same Secret and are read only
+# inside the broker sidecar. Built by hosted-agents CI to
+# ghcr.io/pulp/buzz-agent-alcove-dev.
+#
+# v0.1.0 is the first tag: launch image for the DESIGN go-live steps.
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.6@sha256:54dd03a399f1c3b180aa753b08a49faf87489f9f97f2499db4c2adff4c38a6b5
+LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
+USER root
+
+# Pinned tool versions, mirroring buzz-agent-experiments-rh on purpose so the
+# agents that talk to the same systems do not drift apart silently. CI on the
+# Alpine/musl base is the validator: if an apk version has moved off the
+# base's branch, the build fails here.
+#   - glab  gitlab.cee.redhat.com: the group bot token (app-interface fork
+#           path, the same hosted-pulp credential PulpBot and experiments-rh
+#           hold), pinned to gitlab.cee.redhat.com by the glab stub
+#   - gh    GitHub as hosted-pulp-bot, the team login every RH agent shares
+#           (alcove-ai/alcove pull requests, merges and tag pushes), pinned
+#           to github.com by the gh stub
+# No oc, aws, uv or mcp-atlassian: alcove-dev holds no OpenShift, AWS or Jira
+# access (charter), so the clients for them are not installed at all.
+ARG GLAB_VERSION=1.58.0-r5
+ARG GH_VERSION=2.72.0-r6
+
+RUN apk add --no-cache "glab=${GLAB_VERSION}" "github-cli=${GH_VERSION}" \
+ # Smoke-check each client so a broken download or a musl mismatch fails the
+ # build here rather than in the pod.
+ && glab --version \
+ && gh --version \
+ && git --version
+
+# alcove-dev's baked tools onto PATH, root owned. buzz lives in the base; these
+# are the entrypoint shim, the two broker stubs and the secret-guard hook.
+# managed-settings.json wires secret-guard into Claude Code. The Red Hat
+# Internal Root CA and its env (SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+# NODE_EXTRA_CA_CERTS) come from the base image already.
+COPY bin/ /usr/local/bin/
+COPY managed-settings.json /opt/agent/
+RUN chmod 0755 /usr/local/bin/alcove-entrypoint /usr/local/bin/gh \
+      /usr/local/bin/glab /usr/local/bin/secret-guard \
+ && chmod 0644 /opt/agent/managed-settings.json \
+ && chmod -R go-w /opt/agent \
+ # Claude Code loads enterprise-managed settings from this path; root owned and
+ # read only so the session cannot disable its own secret-guard hook.
+ && install -D -m 644 -o root -g root /opt/agent/managed-settings.json /etc/claude-code/managed-settings.json
+
+USER 1000
+WORKDIR /home/agent
+# alcove-entrypoint turns the mounted standing secrets into the git setup
+# alcove-dev's session expects, then execs the base agent-entrypoint.
+ENTRYPOINT ["/usr/local/bin/alcove-entrypoint"]
