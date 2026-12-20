@@ -58,7 +58,7 @@ MARK = "<!-- merge-bot-rh -->"
 BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
               ".github/workflows/build-buzz-*", ".github/workflows/test-buzz-*",
               ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
-              "tools/experiments/*")
+              "tools/experiments/*", "tools/agents/*")
 
 
 def log(*a):

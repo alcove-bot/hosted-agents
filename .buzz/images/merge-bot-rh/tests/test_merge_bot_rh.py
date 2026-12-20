@@ -212,7 +212,8 @@ class Decide(unittest.TestCase):
     def test_buzz_paths(self):
         for p in (".buzz/x", "deploy/buzz-agents/a.yaml", "deploy/buzz-agents.yaml", ".github/workflows/build-buzz-x.yml",
                   ".github/workflows/test-buzz-merge-bot-rh.yml", ".github/workflows/test-broker-stubs.yml",
-                  ".github/workflows/validate-experiments-state.yml", "tools/experiments/validate_state.py"):
+                  ".github/workflows/validate-experiments-state.yml", "tools/experiments/validate_state.py",
+                  "tools/agents/check-session-secrets.py"):
             self.assertTrue(m.on_buzz_path(p), p)
         for p in ("pulp_service/app/models.py", ".github/workflows/ci.yml", ".gitignore", "deploy/clowdapp.yaml"):
             self.assertFalse(m.on_buzz_path(p), p)
