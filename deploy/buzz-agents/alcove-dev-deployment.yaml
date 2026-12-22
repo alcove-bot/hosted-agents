@@ -2,11 +2,11 @@
 # like the other post-gm-rh deployments: edit this file directly; do not
 # re-render from the old template.
 #
-# Launch order (DESIGN.md go-live steps): the image tag
-# buzz-agent-alcove-dev-v0.1.0 must be built and its digest pinned in the image
-# lines below before replicas goes to 1; the pod then waits FailedMount on the
-# agent-alcove-dev Secret until the app-interface Secret sync MR lands (an
-# approver lands it), by design, like experiments-rh's launch.
+# Launch order (DESIGN.md go-ahead steps): the image tag
+# buzz-agent-alcove-dev-v0.1.0 was built and its digest pinned (v0.1.0,
+# sha256:be5bac68...), and the app-interface Secret sync MR !224629 merged
+# 2026-12-21, so the agent-alcove-dev Secret is in the namespace and replicas
+# went to 1 (2026-12-22).
 #
 # Secrets: the identity and standing credentials (nsec, auth tag, transcripts
 # and usage tokens, GH_TOKEN hosted-pulp-bot, GITLAB_TOKEN the hosted-pulp
@@ -24,9 +24,8 @@ metadata:
   annotations:
     qontract.recycle: 'true'
 spec:
-  # 0 until the image digest is pinned and the Secret sync lands; cos-rh
-  # raises it to 1 at the launch check.
-  replicas: 0
+  # 1 since 2026-12-22: image digest pinned, Secret sync landed (!224629).
+  replicas: 1
   strategy:
     type: Recreate
   selector:
