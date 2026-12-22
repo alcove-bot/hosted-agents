@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# alcove: the Alcove CLI as a broker tool, for alcove-dev's admin use on the
+# staging Bridge. The session container mounts no credential Secret, so the
+# CLI there has no token and cannot reach the Bridge as an admin; this stub
+# keeps the CLI surface unchanged while the personal API token stays in the
+# secret-broker sidecar. Without BROKER_MODE it forwards argv and stdin to
+# the sidecar (broker-client replays exit code and both streams); with
+# BROKER_MODE it is the sidecar's local path: it reads ALCOVE_URL,
+# ALCOVE_USER and ALCOVE_TOKEN from the mounted agent Secret (Vault
+# app-interface/pulp/stage/agents/alcove-dev version 3, staff 7ab6f3b7) and
+# execs the real CLI (/usr/bin/alcove, which the stub shadows on PATH) with
+# them mapped onto the env vars the CLI reads (ALCOVE_SERVER/USERNAME/
+# PASSWORD, cmd/alcove/main.go resolveServer/resolveBasicAuth). The token is
+# an apat_ personal API token: it goes as Basic auth user:token, never
+# Bearer, and only ever to ALCOVE_URL (docs/api-reference.md, verified
+# against the CLI source).
+#
+#   alcove agents list          # any alcove CLI args except the refusals below
+#
+# Guard: the stub must never hand the token to the session or to another
+# host. Refusals run before anything else in the sidecar path. login prompts
+# for and stores credentials, and config/profile read or rewrite the stored
+# credential and server settings; all four are refused so the token stays in
+# the mounted Secret and the server stays pinned. --server overrides the
+# pinned Bridge, and the CLI's only shorthand flags are -u/--username and
+# -p/--password (credentials, checked in cmd/alcove: root, agents, teams,
+# workflows) plus -f/--follow and -y/--yes, so pflag grouped shorthands
+# reaching u or p (-u evil, -fu evil, -u=evil) are all refused, and any argv
+# URL must stay on the Bridge host, so the token is only ever sent to the
+# staging Bridge.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client alcove "$@"; fi
+
+set -uo pipefail
+case "${1:-}" in
+  login|logout|config|profile) echo "alcove: refusing subcommand '$1': it exposes or replaces stored credentials (the token stays in the broker's mounted Secret)" >&2; exit 2 ;;
+  help|-h|--help|version|--version) exec /usr/bin/alcove "$@" ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    --server|--server=*|--username|--username=*|--password|--password=*)
+      echo "alcove: refusing '$a': it overrides the pinned Bridge server or credentials" >&2; exit 2 ;;
+    -[!-]*)
+      case "${a#-}" in
+        u*|p*|*u*|*p*) echo "alcove: refusing '$a': it reaches the -u/-p (credentials) shorthand in a short-flag group" >&2; exit 2 ;;
+      esac
+      ;;
+  esac
+  case "$a" in
+    *://*)
+      u="${a#*://}"; uh="${u%%/*}"; uh="${uh%%:*}"
+      case "$uh" in
+        alcove-bridge-pulp-stage.apps.rosa.hcmais01ue1.s9m2.p3.openshiftapps.com) ;;
+        *) echo "alcove: refusing $a: the token stays on the staging Bridge" >&2; exit 2 ;;
+      esac
+      ;;
+  esac
+done
+
+SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
+[ -s "$SEC/ALCOVE_TOKEN" ] && [ -s "$SEC/ALCOVE_URL" ] && [ -s "$SEC/ALCOVE_USER" ] || {
+  echo "alcove: ALCOVE_TOKEN, ALCOVE_USER or ALCOVE_URL is missing from $SEC; the Bridge admin credential is not mounted" >&2
+  exit 2
+}
+ALCOVE_SERVER="$(cat "$SEC/ALCOVE_URL")"
+ALCOVE_USERNAME="$(cat "$SEC/ALCOVE_USER")"
+ALCOVE_PASSWORD="$(cat "$SEC/ALCOVE_TOKEN")"
+export ALCOVE_SERVER ALCOVE_USERNAME ALCOVE_PASSWORD
+exec /usr/bin/alcove "$@"

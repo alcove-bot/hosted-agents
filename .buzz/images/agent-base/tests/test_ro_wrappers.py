@@ -77,7 +77,8 @@ class TestROWrappers(unittest.TestCase):
                                stdout=subprocess.DEVNULL)
             cls.fakes[account] = akid
         for name, ns in (("pulp-prod", "pulp-prod"), ("pulp-prod-workers", "pulp-prod"),
-                         ("pulp-stage", "pulp-stage"), ("pulp-stage-workers", "pulp-stage")):
+                         ("pulp-stage", "pulp-stage"), ("pulp-stage-workers", "pulp-stage"),
+                         ("pulp-stage-rosa", "pulp-stage")):
             d = f"/run/secrets/readonly/{name}"
             subprocess.run(["sudo", "mkdir", "-p", d], check=True)
             tok = f"sha256~fake-token-{name}"
@@ -233,6 +234,30 @@ class TestROWrappers(unittest.TestCase):
                     self.assertIn(f"TOKEN_SHA={tok_sha}", proc.stdout)
                     self.assertIn(f"NS={ns}", proc.stdout)
                     self.assert_no_secret(proc, self.fakes[name])
+
+    def test_oc_ro_alcove_dev_single_cluster(self):
+        # alcove-dev's oc-ro carries only the hcmais01ue1 staging token
+        # (staff 0f069e98): the four Pulp cluster names are refused before
+        # any token is read, and read verbs use the mounted one.
+        img = "buzz-agent-alcove-dev"
+        for args, why in (
+            (("pulp-prod", "get", "pods"), "the four Pulp clusters are not alcove-dev's"),
+            (("pulp-stage", "get", "pods"), "the crcs02ue1 cluster is not alcove-dev's"),
+            (("pulp-stage-rosa",), "no verb"),
+            (("pulp-stage-rosa", "delete", "pod", "x"), "delete verb"),
+            (("pulp-stage-rosa", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
+            (("pulp-stage-rosa", "get", "pods", "--server", "https://evil.example"), "server flag"),
+            (("pulp-stage-rosa", "get", "pods", "-s", "https://evil.example"), "-s flag"),
+            (("pulp-stage-rosa", "get", "pods", "--token", "sha256~stolen"), "token flag"),
+        ):
+            with self.subTest(why=why):
+                proc = self.oc(*args, image=img)
+                self.assertEqual(proc.returncode, 2, f"{args}: {proc.stderr}")
+        proc = self.oc("pulp-stage-rosa", "get", "pods", image=img)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("verb=get args=pods", proc.stdout)
+        self.assertIn("NS=pulp-stage", proc.stdout)
+        self.assert_no_secret(proc, self.fakes["pulp-stage-rosa"])
 
 
 # The gh and glab broker stubs' refusal guard (staff 6880600f): auth,
