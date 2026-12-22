@@ -9,11 +9,14 @@
 # went to 1 (2026-12-22).
 #
 # Secrets: the identity and standing credentials (nsec, auth tag, transcripts
-# and usage tokens, GH_TOKEN hosted-pulp-bot, GITLAB_TOKEN the hosted-pulp
-# group bot token) live in the one Secret agent-alcove-dev, written to Vault
-# by Brian's Claude 2026-12-19 (staff thread fdb6c70b) and synced into the
-# namespace by the app-interface MR. Nothing else is standing; the charter
-# names no per requester credential flow.
+# and usage tokens, GH_TOKEN alcove-bot, GITLAB_TOKEN the hosted-pulp group
+# bot token, and the staging Bridge admin credential ALCOVE_TOKEN plus
+# ALCOVE_USER and ALCOVE_URL since Vault version 3, 2026-12-22) live in the
+# one Secret agent-alcove-dev, written to Vault by Brian's Claude and synced
+# into the namespace by the app-interface MR. Also mounted, optional: the
+# hcmais01ue1-pulp-stage-pulp-agents-readonly read-only token
+# (openshiftServiceAccountTokens, !224826) for the oc-ro wrapper. Nothing
+# else is standing; the charter names no per requester credential flow.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,9 +52,9 @@ spec:
       terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
-        # buzz-agent-alcove-dev-v0.1.0, pinned by registry digest like the
-        # other agents (built from main a497a96, Actions run 50526556630).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3  # v0.1.0, registry digest
+        # buzz-agent-alcove-dev-v0.1.1, pinned by registry digest like the
+        # other agents (built from main 0cc7fd6, Actions run 51085737198).
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:2adac62b444662401a745488e56c6f7c9317e417aa1234bfba6dec51ed1ddfb1  # v0.1.1, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -62,7 +65,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.0
+          value: v0.1.1
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -149,7 +152,7 @@ spec:
       # through git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3  # v0.1.0, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:2adac62b444662401a745488e56c6f7c9317e417aa1234bfba6dec51ed1ddfb1  # v0.1.1, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -183,7 +186,7 @@ spec:
         - name: TRANSCRIPTS_ROOT
           value: /state
         - name: BROKER_TOOLS
-          value: gh,git-credential-broker,glab
+          value: gh,git-credential-broker,glab,alcove,oc-ro
         resources:
           requests:
             cpu: 100m
@@ -220,6 +223,13 @@ spec:
           mountPath: /home/agent
         - name: agent-secret
           mountPath: /run/secrets/agent
+          readOnly: true
+        # The hcmais01ue1 read-only ServiceAccount token, read only by the
+        # oc-ro wrapper (pulp-stage-rosa), optional until !224826's Secret
+        # sync lands in the namespace: the pod must not wait FailedMount on
+        # it the way it did on its own identity Secret at launch.
+        - name: hcmais-readonly
+          mountPath: /run/secrets/readonly/pulp-stage-rosa
           readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
@@ -292,6 +302,14 @@ spec:
       - name: agent-secret
         secret:
           secretName: agent-alcove-dev
+          defaultMode: 0440
+      # Optional on purpose: synced by the !224826 AppSRE merge, and absent
+      # until then. oc-ro fails closed with a clear message when the token is
+      # not mounted.
+      - name: hcmais-readonly
+        secret:
+          secretName: hcmais01ue1-pulp-stage-pulp-agents-readonly
+          optional: true
           defaultMode: 0440
       - name: maas
         secret:
