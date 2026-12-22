@@ -75,17 +75,35 @@ cut an x.1 after re-running the gate.
 
 ## Access it needs (asks for the approvers)
 
-- GitHub: hosted-pulp-bot needs write on alcove-ai/alcove today it has only
-  read. Write covers merge and tag push (contents:write). This is the only
-  GitHub grant needed; ghcr pushes come from GITHUB_TOKEN in Actions.
-- GitLab: reuse the existing alcove-bot / hosted-pulp app-interface fork
-  path (project 79823 -> 13582). Confirm the token it holds can branch and
-  open MRs on the fork; if not, extend that credential.
+- GitHub (updated 2026-12-22, Brian's Claude's audit): the GitHub identity
+  is alcove-bot, not hosted-pulp-bot (Vault version 2 replaced GH_TOKEN with
+  alcove-bot's own classic token, note buzz-alcove-dev). It has write (push)
+  on alcove-ai/alcove and admin there, and the "Protect main" ruleset
+  requires 0 approvals, so merge and v* tag push both work. ghcr pushes come
+  from GITHUB_TOKEN in Actions. PulpBot keeps hosted-pulp-bot; the two
+  identities are separate from Vault version 2 on.
+- GitLab (updated 2026-12-22): the promotion MR goes from the hosted-pulp
+  group fork to project 13582, not from fork project 79823 (that is
+  bmbouter's personal fork). alcove-bot is in the pulp-services role, which
+  self-services deploy-alcove.yml, so the promotion MR can /lgtm itself.
 - Vault: a Secret agent-alcove-dev minted like the other agents' (Brian's
   Claude mints; cos-rh signs the NIP-OA auth tag).
 - Registry: an image tag buzz-agent-alcove-dev-v0.1.0 pushed by whichever RH
   identity holds registry push access (same open ask as PulpBot's image
   job).
+- Staging verification: Alcove runs in pulp-stage on hcmais01ue1, and the
+  !224109 read-only tokens cover the four Pulp namespaces only. Approved
+  (Brian's Claude, 2026-12-22): a pulp-agents-readonly ServiceAccount for
+  pulp-stage.hcmais01ue1 added the same way !224109 did, mounted optional
+  into the broker with an oc-ro wrapper (get/list/watch, no secrets). The
+  app-interface MR is open via PulpBot.
+- Alcove admin on staging: an admin account "alcove-dev" on the staging
+  Bridge (hcmais01ue1) with an admin API token, landing in Vault as
+  ALCOVE_TOKEN plus ALCOVE_URL (Brian is creating it; Brian's Claude will
+  bump the version). Reached through an `alcove` CLI broker wrapper in
+  BROKER_TOOLS: the token is held by the broker sidecar, never the session
+  container. alcove-dev owns and maintains the Alcove CLI as well as the
+  server, and uses it as an admin on staging.
 - Dev environment (see below) may need cluster resources: an ask once the
   shape is decided.
 
