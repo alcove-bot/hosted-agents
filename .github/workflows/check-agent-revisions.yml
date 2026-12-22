@@ -1,0 +1,32 @@
+name: Check agent revisions
+# Fails when a deployment's AGENT_REVISION disagrees with the version in its
+# pinned image comment (staff a6040c45, 2026-12-22). No pull_request path
+# filter: a filtered-out run leaves the merge blocked on a check that never
+# ran. The job always reports; it exits 0 when nothing it covers changed.
+on:
+  pull_request:
+
+jobs:
+  check:
+    name: Check agent revisions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Did the files this check covers change?
+        id: changed
+        run: |
+          # merge-base, not the base tip: a stale merge ref must not skip or run the check by mistake.
+          base="$(git merge-base "${{ github.event.pull_request.base.sha }}" HEAD)"
+          if git diff --name-only "$base" HEAD | grep -qE \
+            '^(deploy/buzz-agents/.*-deployment\.yaml|tools/check_agent_revisions\.yml|tools/check_agent_revisions\.py|\.github/workflows/check-agent-revisions\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check
+        if: steps.changed.outputs.run == 'true'
+        run: python3 tools/check_agent_revisions.py
