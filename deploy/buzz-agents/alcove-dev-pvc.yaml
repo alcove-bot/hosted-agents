@@ -1,0 +1,15 @@
+# alcove-dev draft, prepared by cos-rh (2026-12-19). Maintained by hand
+# like the other post-gm-rh manifests: edit directly, never re-render.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: buzz-agent-alcove-dev-state
+  labels:
+    app: buzz-agent
+    agent: alcove-dev
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
