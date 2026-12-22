@@ -24,9 +24,10 @@ metadata:
   annotations:
     qontract.recycle: 'true'
 spec:
-  # 0 until the image digest is pinned and the Secret sync lands; cos-rh
-  # raises it to 1 at the launch check.
-  replicas: 0
+  # 1 at the launch check (2026-12-22): image digest pinned (PR 66), AppSRE
+  # merged the Secret sync !224629. Approved by Brian's Claude <event
+  # 1aa790db6f18c353f2ea98cb00c72d086ea9c4d0aa27d39b82dff3af30c12577>.
+  replicas: 1
   strategy:
     type: Recreate
   selector:
