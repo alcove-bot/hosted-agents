@@ -51,7 +51,7 @@ spec:
       - name: agent
         # buzz-agent-alcove-dev-v0.1.0, pinned by registry digest like the
         # other agents (built from main a497a96, Actions run 50526556630).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3  # v0.1.0, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -149,7 +149,7 @@ spec:
       # through git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:be5bac684588a46e4f52051616ee3d9c12f7aaf3fae2596423847c30aebabaa3  # v0.1.0, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
