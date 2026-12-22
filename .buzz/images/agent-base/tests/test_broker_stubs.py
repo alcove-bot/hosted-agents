@@ -57,8 +57,33 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_alcove_dev(self):
-        for name in ("gh", "glab"):
+        for name in ("gh", "glab", "alcove", "oc-ro"):
             self.check("buzz-agent-alcove-dev", name)
+
+    def test_alcove_stub_guards_and_pins_the_bridge(self):
+        src, path = wrapper("buzz-agent-alcove-dev", "alcove")
+        # Refusals run before any secret read in the sidecar path.
+        for refused in ("login|logout|config|profile", "--server|--server=*",
+                        "--username|--username=*", "--password|--password=*"):
+            self.assertIn(refused, src, path)
+        guard = src.index("BROKER_MODE")
+        self.assertLess(guard, src.index("$SEC/ALCOVE_TOKEN"), path)
+        # The token only ever reaches the staging Bridge host, as Basic auth
+        # credentials mapped onto the CLI's env vars.
+        self.assertIn("alcove-bridge-pulp-stage.apps.rosa.hcmais01ue1.s9m2.p3.openshiftapps.com", src, path)
+        self.assertIn("ALCOVE_SERVER", src, path)
+        self.assertIn("exec /usr/bin/alcove", src, path)
+
+    def test_alcove_dev_oc_ro_is_single_cluster(self):
+        # alcove-dev's oc-ro is the shared tool narrowed to the one cluster
+        # its charter names: the four Pulp namespace tokens are absent.
+        src, path = wrapper("buzz-agent-alcove-dev", "oc-ro")
+        # The only case the cluster switch accepts is pulp-stage-rosa, and
+        # the four Pulp clusters appear nowhere, not even in a comment.
+        self.assertIn("  pulp-stage-rosa)", src, path)
+        for cluster in ("pulp-prod", "pulp-prod-workers", "pulp-stage-workers",
+                        "crcp01ue1", "pulpp01ue1", "crcs02ue1", "pulps01ue1"):
+            self.assertNotIn(cluster, src, path)
 
     def test_cos_tick_reads_no_token_file(self):
         src, path = wrapper("buzz-agent-cos-rh", "cos-tick")

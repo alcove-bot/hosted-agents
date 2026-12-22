@@ -95,14 +95,16 @@ cut an x.1 after re-running the gate.
   !224109 read-only tokens cover the four Pulp namespaces only. Approved
   (Brian's Claude, 2026-12-22): a pulp-agents-readonly ServiceAccount for
   pulp-stage.hcmais01ue1 added the same way !224109 did, mounted optional
-  into the broker with an oc-ro wrapper (get/list/watch, no secrets). The
-  app-interface MR is open via PulpBot.
+  into the broker with an oc-ro wrapper (get/list/watch, no secrets; the
+  wrapper's cluster name is pulp-stage-rosa). The app-interface MR is
+  !224826 via PulpBot, folded with the Secret version bump.
 - Alcove admin on staging: an admin account "alcove-dev" on the staging
-  Bridge (hcmais01ue1) with an admin API token, landing in Vault as
-  ALCOVE_TOKEN plus ALCOVE_URL (Brian is creating it; Brian's Claude will
-  bump the version). Reached through an `alcove` CLI broker wrapper in
-  BROKER_TOOLS: the token is held by the broker sidecar, never the session
-  container. alcove-dev owns and maintains the Alcove CLI as well as the
+  Bridge (hcmais01ue1) with an admin API token, in Vault as ALCOVE_TOKEN,
+  ALCOVE_USER and ALCOVE_URL since version 3 (2026-12-22, staff 7ab6f3b7;
+  personal apat_ tokens go as Basic auth user:token, never Bearer). Reached
+  through an `alcove` CLI broker wrapper in BROKER_TOOLS: the token is held
+  by the broker sidecar, never the session container, pinned to the staging
+  Bridge. alcove-dev owns and maintains the Alcove CLI as well as the
   server, and uses it as an admin on staging.
 - Dev environment (see below) may need cluster resources: an ask once the
   shape is decided.

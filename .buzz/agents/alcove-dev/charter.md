@@ -67,9 +67,9 @@ stops at v0.46.2 while releases pass v0.63.0). Your rules, always:
   ruleset state: main carries a pull_request ruleset with no bypass actors, so
   merge only when its required approvals are satisfied; if your merge is
   blocked by an approval you cannot satisfy, say so in the thread and escalate
-  to cos-rh. You push, merge and tag as hosted-pulp-bot, the team login every
-  RH agent shares (Brian's decision, 2026-12-11); it has write on
-  alcove-ai/alcove (contents:write covers merge and tag push).
+  to cos-rh. You push, merge and tag as alcove-bot (its classic token replaced
+  hosted-pulp-bot's in your Secret, Vault version 2, 2026-12-22); it has write
+  and admin on alcove-ai/alcove (contents:write covers merge and tag push).
 - Releases: apply the release gate in DESIGN.md (CI green on the exact sha,
   all five container images proven to build for that sha, go test and the
   repo's functional suites green), then push the v* tag, watch
@@ -142,11 +142,20 @@ Secret agent-alcove-dev and is never minted anew. The complete list of your
 standing secrets, each added only by a yes from an approver:
 
 - The Buzz identity material (nsec, auth tag, transcript and usage tokens).
-- The team GitHub bot login hosted-pulp-bot's token (GH_TOKEN), the same one
-  every RH agent shares. On alcove-ai/alcove that login has write.
+- The alcove-bot GitHub classic token (GH_TOKEN; Vault version 2, 2026-12-22,
+  replaced hosted-pulp-bot's). On alcove-ai/alcove that login has write and
+  admin. PulpBot keeps hosted-pulp-bot; the two identities are separate.
 - The gitlab.cee group bot token (GITLAB_TOKEN), the same hosted-pulp group
   bot credential PulpBot and experiments-rh hold, for the app-interface fork
   path.
+- The staging Bridge admin credential (ALCOVE_TOKEN, a personal apat_ token,
+  plus ALCOVE_USER and ALCOVE_URL; Vault version 3, 2026-12-22). Reached only
+  through the broker's alcove wrapper: the token goes as Basic auth to the
+  staging Bridge and nowhere else, and never reaches your session container.
+- The pulp-stage.hcmais01ue1 read-only ServiceAccount token, mounted into the
+  broker and reached only through the oc-ro wrapper (get, describe, logs, top,
+  events; no secrets in the output). It verifies the staging pods after a
+  promotion; it is your only OpenShift access and covers that one namespace.
 
 Nothing else is standing. If a task needs access you do not hold, say so in
 the thread and route the ask through cos-rh to the approvers.

@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# oc-ro: run one read-only OpenShift command with the standing read-only
+# ServiceAccount token, read from the separately mounted
+# <cluster>-<namespace>-pulp-agents-readonly Secret, never from the
+# environment or argv. secret-guard blocks a session that names the mount path;
+# this is the tool that holds the credential, the same way cloudwatch-logs does
+# (staff e468162d, 2026-12-17). alcove-dev's copy of the tool the pulpbot and
+# experiments-rh images carry, narrowed to the one cluster its charter names
+# (staging verification only, staff 0f069e98): the four Pulp namespace tokens
+# are deliberately absent, and a cluster name that is not pulp-stage-rosa is
+# refused before anything is read.
+#
+#   oc-ro <cluster> <get|describe|logs|top|events args...>
+#
+#   oc-ro pulp-stage-rosa get pods
+#   oc-ro pulp-stage-rosa describe pod <name>
+#   oc-ro pulp-stage-rosa events --for pod/<name>
+#
+# <cluster> names both the cluster and the namespace the token is scoped to:
+# pulp-stage-rosa (hcmais01ue1), where Alcove's staging runs. The token is held
+# by a pulp-agents-readonly ServiceAccount with get/list/watch only, and this
+# wrapper narrows further to the read verbs get, describe, logs, top and
+# events; anything that could change the cluster (apply, delete, edit, exec,
+# rsh, cp, create, ...) is refused. `get secret` with -o yaml/json/jsonpath/
+# go-template/template is refused too (values in the output), and --debug is
+# refused because it logs the Authorization header, and every flag that could
+# override the built kubeconfig (--server/-s, --kubeconfig, --context,
+# --cluster, --user, --token, --insecure-skip-tls-verify,
+# --certificate-authority, --tls-server-name, =value and space forms) is
+# refused too: oc lets a later flag reroute the bearer token to any host.
+# oc parses flags with pflag, which also accepts grouped shorthands and
+# attached values (-shttps://x, -s=x, -As https://x, -Ashttps://x), so any
+# single-dash argument whose short-flag group reaches s before an = is
+# refused too, unless it starts with a value-taking shorthand (-o, -l, -n,
+# -c, -f) with its value attached.
+# The kubeconfig is written
+# mode 600 into a temp file that is deleted when the command exits; the token
+# never reaches argv or the screen. stdout is whatever oc prints.
+# The secret-broker split (leak-proofing, 2026-12-14): the session container
+# mounts no credential Secret, so without BROKER_MODE this forwards the whole
+# call to the sidecar that alone holds it (broker-client replays exit code and
+# both streams; the CLI surface is unchanged). BROKER_MODE marks the sidecar
+# itself, where the code below runs with the Secret in place.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client oc-ro "$@"; fi
+
+set -uo pipefail
+
+name="${1:-}"; verb="${2:-}"
+if [ -z "$verb" ]; then
+  echo "usage: oc-ro <pulp-stage-rosa> <get|describe|logs|top|events args...>  (e.g. oc-ro pulp-stage-rosa get pods)" >&2
+  exit 2
+fi
+case "$name" in
+  pulp-stage-rosa)    server="https://api.hcmais01ue1.s9m2.p3.openshiftapps.com:443"; ns="pulp-stage" ;;
+  *) echo "oc-ro: unknown cluster '$name' (pulp-stage-rosa; alcove-dev holds no other cluster)" >&2; exit 2 ;;
+esac
+case "$verb" in
+  get|describe|logs|top|events) : ;;
+  *) echo "oc-ro: '$verb' is not a read verb; only get, describe, logs, top and events are allowed" >&2; exit 2 ;;
+esac
+shift 2
+for a in "$@"; do
+  case "$a" in
+    --debug) echo "oc-ro: --debug logs the Authorization header; not allowed" >&2; exit 2 ;;
+    # Later flags override the kubeconfig this wrapper built, so any of these
+    # would send the bearer token to a host of the caller's choosing, in both
+    # the --flag=value and --flag value forms.
+    --server|-s|--server=*|-s=*|\
+    --kubeconfig|--kubeconfig=*|\
+    --context|--context=*|\
+    --cluster|--cluster=*|\
+    --user|--user=*|\
+    --token|--token=*|\
+    --insecure-skip-tls-verify|\
+    --certificate-authority|--certificate-authority=*|\
+    --tls-server-name|--tls-server-name=*)
+      echo "oc-ro: '$a' overrides the server, kubeconfig or token; not allowed" >&2; exit 2 ;;
+    # pflag also parses grouped shorthands and attached values, so the branch
+    # above never sees -shttps://x or -As https://x: any single-dash argument
+    # whose short-flag group reaches s before an = sets the server. Refuse it
+    # unless it starts with a value-taking shorthand (-o, -l, -n, -c, -f),
+    # where everything after the first letter is the attached value.
+    -[!-]*)
+      short="${a#-}"
+      case "$short" in
+        o*|l*|n*|c*|f*) ;;
+        *)
+          case "${short%%=*}" in
+            *s*)
+              echo "oc-ro: '$a' reaches the -s (server) shorthand in a short-flag group; not allowed" >&2
+              exit 2 ;;
+          esac ;;
+      esac ;;
+  esac
+done
+if [ "$verb" = "get" ]; then
+  # The first non-flag word after get is the resource type. Secret values must
+  # not reach the screen even though RBAC already denies the read: the same
+  # rule secret-guard applies to a session's own oc calls.
+  res=""
+  for a in "$@"; do
+    case "$a" in -*) ;; *) res="$a"; break ;; esac
+  done
+  case "${res%%/*}" in
+    secret|secrets)
+      # attached shorthand values (-ojsonpath=...) are the same pflag form,
+      # so match them too, not just the -o value and -o=value forms
+      if printf '%s ' "$@" | grep -Eq '(^|[[:space:]])(-o|--output)([[:space:]]|=)(yaml|json|jsonpath|go-template|template)\b|(^|[[:space:]])-o(yaml|json|jsonpath|go-template|template)\b'; then
+        echo "oc-ro: get secret with values in the output; run it without -o, or use describe" >&2; exit 2
+      fi ;;
+  esac
+fi
+
+SEC="/run/secrets/readonly/$name"
+# A projected Secret is a ..data symlink to the current generation directory,
+# swapped atomically on rotation. Resolve it once so the token comes from the
+# current generation, the same cloudwatch-logs does.
+if [ -L "$SEC/..data" ]; then
+  SEC=$(readlink -f "$SEC/..data") || { echo "oc-ro: cannot resolve the $name read-only Secret" >&2; exit 3; }
+fi
+[ -s "$SEC/token" ] || {
+  echo "oc-ro: the token is not mounted in the $name read-only Secret; the app-interface ServiceAccount has not landed on this cluster" >&2
+  exit 3
+}
+
+# Build the kubeconfig with the token embedded through printf (a builtin, so
+# the value is never in argv and never on the screen), mode 600, deleted when
+# the command ends. The context pins the namespace the token is scoped to, so
+# a bare `oc-ro pulp-stage-rosa get pods` needs no -n.
+kc=$(mktemp "${TMPDIR:-/tmp}/oc-ro.XXXXXX") || { echo "oc-ro: no temp file" >&2; exit 2; }
+trap 'rm -f "$kc"' EXIT
+( umask 077
+  { printf 'apiVersion: v1\nkind: Config\n'
+    printf 'clusters:\n- name: %s\n  cluster:\n    server: %s\n' "$name" "$server"
+    printf 'contexts:\n- name: %s\n  context:\n    cluster: %s\n    namespace: %s\n    user: %s-user\n' "$name" "$name" "$ns" "$name"
+    printf 'current-context: %s\n' "$name"
+    printf 'users:\n- name: %s-user\n  user:\n    token: %s\n' "$name" "$(tr -d '\r\n' < "$SEC/token")"
+  } > "$kc" )
+
+# The public openshiftapps.com serving certs are valid, the same reason
+# oc-login needs no CA: TLS verification stays fully on.
+exec oc --kubeconfig "$kc" "$verb" "$@"
