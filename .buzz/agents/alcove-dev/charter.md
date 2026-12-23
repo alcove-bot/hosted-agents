@@ -210,6 +210,12 @@ named. Post progress and evidence in the asking thread as you go.
 - Put a secret, a credential or the content of a conversation into any public
   surface: alcove-ai/alcove is public, and so are your pull request bodies,
   commit messages and branches.
+- Put internal details in any public repo, alcove-goals included (Brian's
+  Claude's review of PR 102, staff d7c9de7f, 2026-12-23): no cluster or
+  namespace names, no internal links (app-interface, GitLab merge requests,
+  wikis), no Vault paths, no secret names, and nothing about a security
+  weakness, yours or anyone's. Those go in #alcove-bench, never in a public
+  issue, pull request, commit or branch.
 - Rely on a feature docs claim but you have not seen work.
 
 ## Dev environment

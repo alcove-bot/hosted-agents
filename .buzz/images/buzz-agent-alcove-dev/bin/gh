@@ -25,14 +25,26 @@
 # allowed: converting an issue into a goal removes its trigger label first,
 # and a removal starts nothing.
 #
-# No issue writes on alcove-ai/alcove (Brian's decision, staff afd3fdf5,
-# 2026-12-23): goals live in alcove-ai/alcove-goals, which Alcove's
-# workflows do not listen to, so the main repo's issues are never yours to
-# write. The guard below refuses issue create, edit, comment, close and
-# reopen aimed at alcove-ai/alcove (explicit -R/--repo), and gh api calls
-# that write to its repos/.../issues paths. Pull requests and comments on
-# your own pull requests stay allowed. gh-label-guard keeps its tested
-# trigger-label check unchanged as the backstop it was.
+# No issue writes outside alcove-ai/alcove-goals (Brian's decision, staff
+# afd3fdf5, 2026-12-23; the allowlist turnaround is Brian's Claude's review
+# of PR 102, staff d7c9de7f): goals live in alcove-ai/alcove-goals, which
+# Alcove's workflows do not listen to, so the main repo's issues are never
+# yours to write, and the first cut, which only refused writes aimed at
+# alcove-ai/alcove, let too much pass by accident. So the guard refuses
+# unless the call is clearly allowed. gh issue: view, list and status are
+# free; transfer is refused outright; every other subcommand needs an
+# explicit -R alcove-ai/alcove-goals (any spelling, compared in lower case,
+# last one wins as gh reads it) and no issue link, URL or owner/repo#n, to
+# any other repo. gh api: everything is compared in lower case; a call that
+# is not clearly a GET (an explicit method other than get, or any spelling
+# of the field and input flags, attached, separate or with =) on a path
+# containing /issues must be under repos/alcove-ai/alcove-goals/. graphql,
+# both gh graphql and gh api graphql: mutations are refused, in argv and
+# in an @file, which the guard reads and scans; --input, which no scan
+# can read, is refused outright. No mutation is needed today, so the day
+# one is, name it in the guard here.
+# gh pr comment and reads on alcove-ai/alcove still pass. gh-label-guard
+# keeps its tested trigger-label check unchanged as the backstop it was.
 #
 # File arguments across the broker (staff review of PR 99): gh runs in the
 # broker container, where the credential files are mounted, so any argument
@@ -51,60 +63,159 @@
 # `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted status,
 # staff review of PR 97, 2026-12-23): a refusal must reach the caller as the
 # guard's own nonzero exit code, never as success.
-# No issue writes on alcove-ai/alcove (staff afd3fdf5): runs in both paths,
-# before anything else, like gh-label-guard.
+# No issue writes outside alcove-ai/alcove-goals (staff afd3fdf5; the
+# allowlist shape is staff d7c9de7f): runs in both paths, before anything
+# else, like gh-label-guard. Refuse unless the call is clearly allowed.
 gh_issue_write_guard() {
   case "${1:-}" in
     issue)
       case "${2:-}" in
-        create|edit|comment|close|reopen) ;;
-        *) return 0 ;;
+        view|list|status) return 0 ;;
+        transfer)
+          echo "gh: refusing 'issue transfer': a transfer can move an issue into a repo whose workflows listen (staff afd3fdf5, d7c9de7f)" >&2
+          return 2 ;;
+        create|edit|comment|close|reopen|delete|lock|unlock|pin|unpin|subscribe|unsubscribe|develop) ;;
+        *)
+          echo "gh: refusing 'issue ${2:-}': only view, list and status are free; every other subcommand must name alcove-ai/alcove-goals (staff afd3fdf5, d7c9de7f)" >&2
+          return 2 ;;
       esac
+      # The write must name the goals repo itself: -R or --repo in any
+      # spelling, compared in lower case. gh reads the last one, and so
+      # does this loop.
+      repo=""
       prev=""
       for a in "$@"; do
         if [ "$prev" = "-R" ] || [ "$prev" = "--repo" ]; then
-          if [ "$a" = "alcove-ai/alcove" ]; then
-            echo "gh: refusing 'issue $2' on alcove-ai/alcove: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
-            return 2
-          fi
+          repo="${a,,}"
+          prev=""
+          continue
         fi
         case "$a" in
-          --repo=alcove-ai/alcove|-Ralcove-ai/alcove)
-            echo "gh: refusing 'issue $2' on alcove-ai/alcove: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
-            return 2 ;;
+          -R?*) repo="${a#-R}"; repo="${repo,,}" ;;
+          --repo=*) repo="${a#--repo=}"; repo="${repo,,}" ;;
         esac
         case "$a" in -R|--repo) prev="$a" ;; *) prev="" ;; esac
       done
-      # No -R: gh resolves the repo from the cwd, which is a checkout in
-      # neither container, so gh itself fails; nothing more to refuse.
+      if [ "$repo" != "alcove-ai/alcove-goals" ]; then
+        echo "gh: refusing 'issue $2': issue writes need an explicit -R alcove-ai/alcove-goals (staff afd3fdf5, d7c9de7f)" >&2
+        return 2
+      fi
+      # No issue link to another repo anywhere in argv: gh resolves an
+      # issue URL or an owner/repo#n reference itself, ignoring -R.
+      for a in "$@"; do
+        la="${a,,}"
+        u="$la"
+        case "$u" in https://*|http://*) u="${u#*://}" ;; esac
+        case "$u" in
+          github.com/*/issues|github.com/*/issues/*)
+            u="${u#github.com/}"
+            owner="${u%%/*}"; rest="${u#*/}"; rrepo="${rest%%/*}"
+            if [ "$owner/$rrepo" != "alcove-ai/alcove-goals" ]; then
+              echo "gh: refusing 'issue $2': an issue link to $owner/$rrepo (staff afd3fdf5, d7c9de7f)" >&2
+              return 2
+            fi
+            ;;
+        esac
+        case "$la" in
+          *://*|*#*#*) ;;
+          */*#*)
+            ref="${la%%#*}"
+            if [ "$ref" != "alcove-ai/alcove-goals" ]; then
+              echo "gh: refusing 'issue $2': an issue reference to $ref (staff afd3fdf5, d7c9de7f)" >&2
+              return 2
+            fi
+            ;;
+        esac
+      done
       ;;
-    api)
-      # A write to a repos/alcove-ai/alcove/issues path: an explicit
-      # -X/--method other than GET, or any field/input flag (gh defaults
-      # those to POST). Reads stay open.
-      path=""
-      writes=0
+    api|graphql)
+      # Everything is compared in lower case. A call is clearly a GET only
+      # with method get and no field or input flag in any spelling; gh
+      # defaults -f/-F/--input calls to POST.
+      method="get"
+      writes=""
+      graphql_path=""
       prev=""
       for a in "$@"; do
-        case "$a" in
-          repos/alcove-ai/alcove/issues*|*/repos/alcove-ai/alcove/issues*) path=1 ;;
-          https://github.com/alcove-ai/alcove/issues*|https://api.github.com/repos/alcove-ai/alcove/issues*) path=1 ;;
+        la="${a,,}"
+        if [ "$prev" = "-x" ] || [ "$prev" = "--method" ]; then method="$la"; fi
+        case "$la" in
+          -x?*) method="${la#-x}" ;;
+          --method=*) method="${la#--method=}" ;;
+          -f|-f?*|--field|--field=?*|-F|-F?*|--raw-field|--raw-field=?*|-i|-i=*|--input|--input=*) writes=1 ;;
         esac
-        if [ "$prev" = "-X" ] || [ "$prev" = "--method" ]; then
-          case "$a" in
-            GET) ;;
-            *) writes=1 ;;
-          esac
-        fi
-        case "$a" in
-          -X*POST|-X*PATCH|-X*PUT|-X*DELETE|--method=*POST*|--method=*PATCH*|--method=*PUT*|--method=*DELETE*) writes=1 ;;
-          -f|--field|-F|--raw-field|--input) writes=1 ;;
-        esac
-        case "$a" in -X|--method) prev="$a" ;; *) prev="" ;; esac
+        case "$la" in graphql|*/graphql) graphql_path=1 ;; esac
+        case "$la" in -x|--method|-f|--field|-F|--raw-field|-i|--input) prev="$la" ;; *) prev="" ;; esac
       done
-      if [ -n "$path" ] && [ "$writes" = 1 ]; then
-        echo "gh: refusing an api write to an alcove-ai/alcove issue: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
-        return 2
+      if [ -n "$graphql_path" ]; then
+        # Rule 3 of staff d7c9de7f: no graphql mutations. None is needed
+        # today; the day alcove-dev needs a specific one, name it here.
+        for a in "$@"; do
+          case "${a,,}" in
+            *mutation*)
+              echo "gh: refusing a graphql mutation: none is allowed today; if one is needed, name it in the guard (staff afd3fdf5, d7c9de7f)" >&2
+              return 2 ;;
+          esac
+        done
+        # A field value that names an @file carries the query where the
+        # argv scan cannot see it, so the file is read here: unreadable is
+        # refused, and a mutation inside is refused. A direct broker call
+        # never reaches this with a real path: gh-file-args refuses every
+        # @file it did not inline itself, and inlined content lands in
+        # argv where the scan above reads it.
+        prev=""
+        for a in "$@"; do
+          q=""
+          if [ "$prev" = "-F" ] || [ "$prev" = "--field" ]; then
+            case "$a" in @*) q="${a#@}" ;; esac
+          else
+            case "$a" in
+              -F*=*@*|--field*=*@*) q="${a#*=}"; q="${q#*@}" ;;
+            esac
+          fi
+          if [ -n "$q" ]; then
+            if [ ! -r "$q" ]; then
+              echo "gh: refusing an unreadable graphql query file: $q (staff afd3fdf5, d7c9de7f)" >&2
+              return 2
+            fi
+            if grep -qi mutation "$q"; then
+              echo "gh: refusing a graphql mutation in $q: none is allowed today; if one is needed, name it in the guard (staff afd3fdf5, d7c9de7f)" >&2
+              return 2
+            fi
+          fi
+          case "$a" in -F|--field) prev="$a" ;; *) prev="" ;; esac
+        done
+        # --input carries the query in a file this guard cannot name:
+        # the query goes inline instead.
+        for a in "$@"; do
+          case "$a" in
+            -i|-i=*|--input|--input=*)
+              echo "gh: refusing --input on graphql: the query goes inline (staff afd3fdf5, d7c9de7f)" >&2
+              return 2 ;;
+          esac
+        done
+      fi
+      # Rule 2 of staff d7c9de7f: a call that is not clearly a GET, on a
+      # path containing /issues, must be under repos/alcove-ai/alcove-goals/.
+      if [ "$writes" = 1 ] || [ "$method" != "get" ]; then
+        for a in "$@"; do
+          la="${a,,}"
+          p="$la"
+          case "$p" in
+            https://api.github.com/*|http://api.github.com/*) p="${p#*://}"; p="${p#api.github.com/}" ;;
+            https://github.com/*|http://github.com/*) p="${p#*://}"; p="repos/${p#github.com/}" ;;
+          esac
+          case "$p" in
+            issues|issues/*|*/issues|*/issues/*)
+              case "$p" in
+                repos/alcove-ai/alcove-goals/issues|repos/alcove-ai/alcove-goals/issues/*) ;;
+                *)
+                  echo "gh: refusing an api issue write outside alcove-ai/alcove-goals: $a (staff afd3fdf5, d7c9de7f)" >&2
+                  return 2 ;;
+              esac
+              ;;
+          esac
+        done
       fi
       ;;
   esac

@@ -258,6 +258,114 @@ class ForwardingTest(unittest.TestCase):
                                  f"{argv}: must pass, got {p.stderr}")
                 self.assertIn("passed-through", p.stdout)
 
+    def test_alcove_dev_gh_refuses_unless_clearly_allowed(self):
+        # staff d7c9de7f (Brian's Claude's review of PR 102): the first cut
+        # only refused writes aimed at alcove-ai/alcove, so every other
+        # spelling passed. The guard now refuses unless the call is clearly
+        # allowed: issue writes need an explicit -R alcove-ai/alcove-goals
+        # and no issue link to another repo, transfer is refused outright,
+        # api issue writes outside the goals repo are refused in lower case
+        # whatever the field spelling, and graphql mutations never pass.
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "gh-file-args")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho passed-through\n')
+            os.chmod(fake, 0o755)
+            guard = os.path.join(d, "gh-label-guard")
+            with open(guard, "w") as f:
+                f.write('#!/bin/sh\nexit 0\n')
+            os.chmod(guard, 0o755)
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+            # Refused: the bypasses from the review, in both paths.
+            for argv in (
+                # issue link instead of -R
+                ["issue", "comment",
+                 "https://github.com/alcove-ai/alcove/issues/7",
+                 "--body", "x"],
+                ["issue", "close",
+                 "https://github.com/alcove-ai/alcove/issues/7"],
+                # -R spellings and case that are not the goals repo
+                ["issue", "delete", "7", "-R", "Alcove-AI/Alcove"],
+                ["issue", "lock", "7", "-R", "github.com/alcove-ai/alcove"],
+                ["issue", "reopen", "7",
+                 "-R", "https://github.com/alcove-ai/alcove"],
+                # subcommands the first cut never listed
+                ["issue", "delete", "7", "-R", "alcove-ai/alcove"],
+                ["issue", "lock", "7", "-R", "alcove-ai/alcove"],
+                # transfer, even naming the goals repo
+                ["issue", "transfer", "7", "-R", "alcove-ai/alcove-goals",
+                 "-R", "alcove-ai/alcove"],
+                # an issue link to another repo alongside -R goals
+                ["issue", "comment", "alcove-ai/alcove#7",
+                 "-R", "alcove-ai/alcove-goals", "--body", "x"],
+                ["issue", "comment",
+                 "https://github.com/alcove-ai/alcove/issues/7",
+                 "-R", "alcove-ai/alcove-goals", "--body", "x"],
+                # no -R at all
+                ["issue", "create", "--title", "t"],
+                # unknown subcommands are not free either
+                ["issue", "milestone", "-R", "alcove-ai/alcove-goals"],
+                # api: case, and every spelling of the field flags
+                ["api", "repos/Alcove-AI/Alcove/issues", "-f", "title=x"],
+                ["api", "repos/alcove-ai/alcove/issues", "--field",
+                 "title=x"],
+                ["api", "repos/alcove-ai/alcove/issues", "-ftitle=x"],
+                ["api", "repos/alcove-ai/alcove/issues",
+                 "--raw-field=title=x"],
+                ["api", "repos/alcove-ai/alcove/issues", "-Ftitle=x"],
+                ["api", "repos/alcove-ai/alcove/issues/7", "--input", "-"],
+                ["api", "--method", "post",
+                 "repos/alcove-ai/alcove/issues"],
+                ["api", "-XPOST",
+                 "https://github.com/alcove-ai/alcove/issues/7"],
+                # graphql mutations, by every route, and the routes that
+                # hide the query from the scan
+                ["graphql", "-f",
+                 "query=mutation { createIssue(input:{}) { issue { number } } }"],
+                ["graphql", "-f",
+                 "query=mutation { addComment(input:{}) { commentEdge { node { body } } } }"],
+                ["api", "graphql", "-f",
+                 "query=mutation { createIssue(input:{}) { issue { number } } }"],
+                ["graphql", "--input", "-"],
+                ["api", "graphql", "--input", "-"],
+                ["graphql", "-F", "query=@mutation.graphql"],
+            ):
+                for broker in ("", "1"):
+                    envb = dict(env, BROKER_MODE=broker) if broker else env
+                    p = subprocess.run([stub, *argv], capture_output=True,
+                                       text=True, env=envb, input="")
+                    self.assertEqual(p.returncode, 2,
+                                     f"{argv} broker={broker}: must refuse")
+                    self.assertIn("d7c9de7f", p.stderr)
+            # Still clearly allowed: reads anywhere, writes on the goals
+            # repo, pull request comments, graphql reads.
+            for argv in (
+                ["issue", "view",
+                 "https://github.com/alcove-ai/alcove/issues/7"],
+                ["issue", "list", "-R", "alcove-ai/alcove"],
+                ["issue", "status"],
+                ["issue", "comment",
+                 "https://github.com/alcove-ai/alcove-goals/issues/3",
+                 "-R", "alcove-ai/alcove-goals", "--body", "x"],
+                ["issue", "lock", "7", "-R", "alcove-ai/alcove-goals"],
+                ["pr", "comment", "7", "-R", "alcove-ai/alcove",
+                 "--body", "x"],
+                ["api", "repos/alcove-ai/alcove/pulls/7/comments",
+                 "-f", "body=x"],
+                ["api", "repos/alcove-ai/alcove-goals/issues",
+                 "-f", "title=x"],
+                ["api", "repos/alcove-ai/alcove/issues/7"],
+                ["api", "-X", "GET",
+                 "repos/alcove-ai/alcove/issues/7/comments"],
+                ["graphql", "-f", "query={ viewer { login } }"],
+            ):
+                p = subprocess.run([stub, *argv], capture_output=True,
+                                   text=True, env=env, input="")
+                self.assertEqual(p.returncode, 0,
+                                 f"{argv}: must pass, got {p.stderr}")
+                self.assertIn("passed-through", p.stdout)
+
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")
 
@@ -423,12 +531,18 @@ class ForwardingTest(unittest.TestCase):
                 f.write("#!/bin/sh\necho forwarded\nexit 0\n")
             os.chmod(broker, 0o755)
             env = dict(os.environ, PATH=d + ":" + ALCOVE_BIN + ":" + os.environ["PATH"])
-            p = subprocess.run([stub, "issue", "create", "-l", "needs-planning"],
+            # -R alcove-ai/alcove-goals keeps this on the trigger-label
+            # guard (staff d7c9de7f): without it the issue-write guard
+            # refuses first.
+            p = subprocess.run([stub, "issue", "create", "-R",
+                                "alcove-ai/alcove-goals", "-l",
+                                "needs-planning"],
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 2, f"refusal must exit 2, got {p.returncode} {p.stderr}")
             self.assertNotIn("forwarded", p.stdout)
             self.assertIn("3b66fbde", p.stderr)
-            p = subprocess.run([stub, "issue", "create", "-l", "bug"],
+            p = subprocess.run([stub, "issue", "create", "-R",
+                                "alcove-ai/alcove-goals", "-l", "bug"],
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("forwarded", p.stdout)
@@ -459,7 +573,11 @@ class ForwardingTest(unittest.TestCase):
             body = os.path.join(d, "body.json")
             with open(body, "w") as f:
                 f.write('{"title": "x", "labels": ["bug"]}')
-            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", body])
+            # The goals repo is the one repo whose issues may be written
+            # (staff d7c9de7f), so these cases run there and the label
+            # guard stays the layer under test.
+            p = run(["api", "-X", "POST",
+                     "repos/alcove-ai/alcove-goals/issues", "--input", body])
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("forwarded", p.stdout)
             with open(argv_file) as f:
@@ -472,12 +590,14 @@ class ForwardingTest(unittest.TestCase):
 
             with open(body, "w") as f:
                 f.write('{"title": "x", "labels": ["ready-for-dev"]}')
-            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", body])
+            p = run(["api", "-X", "POST",
+                     "repos/alcove-ai/alcove-goals/issues", "--input", body])
             self.assertEqual(p.returncode, 2, "a trigger body must be refused before the forward")
             self.assertNotIn("forwarded", p.stdout)
             self.assertIn("3b66fbde", p.stderr)
 
-            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", "-"],
+            p = run(["api", "-X", "POST",
+                     "repos/alcove-ai/alcove-goals/issues", "--input", "-"],
                     stdin='{"labels": ["bug"]}')
             self.assertEqual(p.returncode, 2, "a session --input - stays refused")
             self.assertIn("3b66fbde", p.stderr)
@@ -506,9 +626,12 @@ class ForwardingTest(unittest.TestCase):
             with open(body, "w") as f:
                 f.write("a comment body")
             for argv, flag in (
-                (["issue", "comment", "7", "--body-file", body], "--body-file"),
-                (["issue", "comment", "7", f"--body-file={body}"], "--body-file"),
-                (["issue", "comment", "7", "-F", body], "-F"),
+                (["issue", "comment", "7", "-R", "alcove-ai/alcove-goals",
+                  "--body-file", body], "--body-file"),
+                (["issue", "comment", "7", "-R", "alcove-ai/alcove-goals",
+                  f"--body-file={body}"], "--body-file"),
+                (["issue", "comment", "7", "-R", "alcove-ai/alcove-goals",
+                  "-F", body], "-F"),
                 (["release", "create", "v1", "--notes-file", body], "--notes-file"),
                 (["release", "create", "v1", "-F", body], "-F"),
             ):
@@ -844,7 +967,8 @@ class ForwardingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             env = dict(os.environ, PATH=ALCOVE_BIN + ":" + os.environ["PATH"],
                         BROKER_MODE="1")
-            p = subprocess.run([stub, "api", "-X", "POST", "repos/o/r/issues",
+            p = subprocess.run([stub, "api", "-X", "POST",
+                                "repos/alcove-ai/alcove-goals/issues",
                                 "--input", "-"],
                                capture_output=True, text=True, env=env,
                                input='{"title": "x", "labels": ["ready-for-dev"]}')
@@ -855,13 +979,15 @@ class ForwardingTest(unittest.TestCase):
             # string, and a body that does not parse is refused (staff
             # review of PR 99).
             p = subprocess.run([stub, "api", "-X", "POST",
-                                "repos/o/r/issues/7/labels", "--input", "-"],
+                                "repos/alcove-ai/alcove-goals/issues/7/labels",
+                                "--input", "-"],
                                capture_output=True, text=True, env=env,
                                input='["ready-for-dev"]')
             self.assertEqual(p.returncode, 2, "a bare array of trigger labels must be refused")
             self.assertIn("3b66fbde", p.stderr)
             p = subprocess.run([stub, "api", "-X", "POST",
-                                "repos/o/r/issues/7/labels", "--input", "-"],
+                                "repos/alcove-ai/alcove-goals/issues/7/labels",
+                                "--input", "-"],
                                capture_output=True, text=True, env=env,
                                input='not json')
             self.assertEqual(p.returncode, 2, "an unparseable body on a /labels path must be refused")
