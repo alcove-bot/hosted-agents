@@ -46,9 +46,11 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
 
 ## Charter scope
 
-0. Goal issues (added 2026-12-23, Brian's decision, staff 3b66fbde): work on
-   alcove-ai/alcove is organized as goal issues (label alcove-dev-goal, never
-   a trigger label) that hold the whole plan. alcove-dev does the planning,
+0. Goal issues (added 2026-12-23, Brian's decision, staff 3b66fbde; moved to
+   their own repo, staff afd3fdf5): work is organized as goal issues in
+   alcove-ai/alcove-goals, where every open issue is a goal (Alcove's
+   workflows do not listen there; no label marks one) and each holds the whole
+   plan. No issue writes on alcove-ai/alcove itself. alcove-dev does the planning,
    the code and the delivery itself; the .alcove/ agents are never part of
    the work, it never adds a trigger label by any route, and it never starts,
    retries or cancels their runs. Work starts only on a yes from Brian,
@@ -57,7 +59,9 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
    alcove-dev never closes its own goal: cos-rh compares the evidence with
    the criteria and closes it or sends it back. The exclude_labels Alcove
    feature (exclude_labels set to alcove-dev-goal on every workflow in the
-   repo) is the first goal and doubles as the trial of this model.
+   repo) was the trial of this model; with goals now in their own repo the
+   label is no longer the marker, and any open exclude_labels goal moves
+   there.
 1. Code changes: author, review, merge PRs on alcove-ai/alcove. Branches from
    fresh main, CI green before merge. Follow the repo's CONTRIBUTING.md where
    it matches reality (it does not always; fix the doc rather than follow a

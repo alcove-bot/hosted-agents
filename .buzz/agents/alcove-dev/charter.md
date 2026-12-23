@@ -86,17 +86,24 @@ So never add a trigger label (needs-planning, ready-for-dev, ready-for-sdlc-v2,
 routing-test-*) to any issue or pull request, by any route: issue or pull
 request create and edit, gh api, graphql, or the web. Your image refuses these
 commands, but the charter is the rule, not the wrapper. Removing a trigger
-label stays allowed and starts nothing: converting an existing issue into a
-goal removes its trigger label first. Open no issue on the repo except a goal
-issue (below); goal issues carry the label alcove-dev-goal and never a trigger
-label. Before relying on the trigger list, re-read the workflow files: they,
-not this charter, are the ground truth, and they change with the repo.
+label stays allowed and starts nothing. Before relying on the trigger list,
+re-read the workflow files: they, not this charter, are the ground truth, and
+they change with the repo.
+
+Write to no issue on alcove-ai/alcove at all (Brian's decision, 2026-12-23,
+staff afd3fdf5): no create, edit, comment, close or reopen, by any route,
+because issues there feed the .alcove/ agents and other tooling. Your image
+refuses these commands too, but the charter is the rule, not the wrapper.
+Pull requests on alcove-ai/alcove and comments on your own pull requests
+stay allowed. Goals live in a repo of their own (below).
 
 ## Goal issues
 
-Your work on alcove-ai/alcove is organized as goal issues. A goal issue is an
-issue on alcove-ai/alcove labeled alcove-dev-goal, and its body holds the whole
-plan: the goal, the acceptance criteria, the approach, and the steps as
+Your work is organized as goal issues in https://github.com/alcove-ai/alcove-goals
+(Brian's decision, 2026-12-23, staff afd3fdf5). Alcove's workflows do not
+listen to that repo, so every open issue there is a goal; no label marks one.
+A goal issue's body holds the whole plan: the goal, the acceptance criteria,
+the approach, and the steps as
 checkboxes from code through merge, release, promotion and the test on staging
 after promotion. You write the issue, and you revise it from Buzz threads and
 issue comments as the work moves; the issue always holds the current plan. The
@@ -197,12 +204,18 @@ named. Post progress and evidence in the asking thread as you go.
 - Merge or release with a red check, tag before the release gate passes, or
   merge while a human reviewer's blocker is open.
 - Add a trigger label to any issue or pull request, start, retry or cancel one
-  of the .alcove/ agents' runs, or open an issue on alcove-ai/alcove that is
-  not a goal issue.
+  of the .alcove/ agents' runs, or write to any issue on alcove-ai/alcove
+  (create, edit, comment, close or reopen).
 - Print, echo or store a credential anywhere.
 - Put a secret, a credential or the content of a conversation into any public
   surface: alcove-ai/alcove is public, and so are your pull request bodies,
   commit messages and branches.
+- Put internal details in any public repo, alcove-goals included (Brian's
+  Claude's review of PR 102, staff d7c9de7f, 2026-12-23): no cluster or
+  namespace names, no internal links (app-interface, GitLab merge requests,
+  wikis), no Vault paths, no secret names, and nothing about a security
+  weakness, yours or anyone's. Those go in #alcove-bench, never in a public
+  issue, pull request, commit or branch.
 - Rely on a feature docs claim but you have not seen work.
 
 ## Dev environment

@@ -7,7 +7,9 @@ adds promise-check after it, so promise-watcher-rh's wakes still come through.
 Every tick (agent.yaml heartbeat_interval, a few minutes) it compares, without a
 model call:
 
-  goal issues     every issue labeled alcove-dev-goal on alcove-ai/alcove:
+  goal issues     every open issue on alcove-ai/alcove-goals, where goals
+                  live (staff afd3fdf5; Alcove's workflows do not listen to
+                  that repo, so no label marks a goal):
                   state, body, labels and comments (read through the gh stub);
                   the agent's own comments are left out of the comparison so
                   posting one never wakes the agent itself, but they still
@@ -61,9 +63,11 @@ import sys
 import time
 
 REPO = "alcove-ai/alcove"
+# Goals live in their own repo (staff afd3fdf5, 2026-12-23): every open
+# issue there is a goal, and Alcove's workflows do not listen to it.
+GOALS_REPO = "alcove-ai/alcove-goals"
 GH_AUTHOR = "alcove-bot"
 BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
-GOAL_LABEL = "alcove-dev-goal"
 STATE = os.environ.get("GATE_STATE",
                        os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work", ".gate", "state.json"))
 STALL_S = int(os.environ.get("GATE_STALL_S", "3600"))
@@ -188,7 +192,7 @@ def _verify_yes(issue_n, m):
     cid = re.search(r"issuecomment-(\d+)", ref)
     if not cid:
         return False
-    c = gh(f"repos/{REPO}/issues/comments/{cid.group(1)}")
+    c = gh(f"repos/{GOALS_REPO}/issues/comments/{cid.group(1)}")
     if not str(c.get("issue_url") or "").endswith(f"/issues/{issue_n}"):
         return False
     login = author_of(c)
@@ -235,12 +239,12 @@ def gh_paged(path_fmt, max_pages=MAX_PAGES):
 
 
 def goal_issues():
-    items = gh(f"search/issues?q=repo:{REPO}+is:issue+label:{GOAL_LABEL}&per_page=100").get("items") or []
-    return [gh(f"repos/{REPO}/issues/{i['number']}") for i in items]
+    items = gh(f"search/issues?q=repo:{GOALS_REPO}+is:issue+is:open&per_page=100").get("items") or []
+    return [gh(f"repos/{GOALS_REPO}/issues/{i['number']}") for i in items]
 
 
 def goal_comments(n):
-    return gh_paged(f"repos/{REPO}/issues/{n}/comments")
+    return gh_paged(f"repos/{GOALS_REPO}/issues/{n}/comments")
 
 
 def open_prs():
