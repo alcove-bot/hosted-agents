@@ -19,8 +19,10 @@
 # by a pulp-agents-readonly ServiceAccount with get/list/watch only, and this
 # wrapper narrows further to the read verbs get, describe, logs, top and
 # events; anything that could change the cluster (apply, delete, edit, exec,
-# rsh, cp, create, ...) is refused. `get secret` with -o yaml/json/jsonpath/
-# go-template/template is refused too (values in the output), and --debug is
+# rsh, cp, create, ...) is refused. `get secret` and `get` of pods and
+# pod-template-carrying objects with -o yaml/json/jsonpath/go-template/template
+# is refused too (values in the output), describe output has its Environment
+# values redacted on the way out, and --debug is
 # refused because it logs the Authorization header, and every flag that could
 # override the built kubeconfig (--server/-s, --kubeconfig, --context,
 # --cluster, --user, --token, --insecure-skip-tls-verify,
@@ -103,11 +105,15 @@ if [ "$verb" = "get" ]; then
     case "$a" in -*) ;; *) res="$a"; break ;; esac
   done
   case "${res%%/*}" in
-    secret|secrets)
+    secret|secrets|pod|pods|po|deployment|deployments|deploy|statefulset|statefulsets|sts|daemonset|daemonsets|ds|job|jobs|cronjob|cronjobs|cj|deploymentconfig|deploymentconfigs|dc|replicaset|replicasets|rc)
+      # Secrets are refused because RBAC should be the only read path, and
+      # workload objects (pods and everything carrying a pod template)
+      # because their structured -o output embeds container Environment
+      # values raw; describe output is what the scrub below redacts.
       # attached shorthand values (-ojsonpath=...) are the same pflag form,
       # so match them too, not just the -o value and -o=value forms
       if printf '%s ' "$@" | grep -Eq '(^|[[:space:]])(-o|--output)([[:space:]]|=)(yaml|json|jsonpath|go-template|template)\b|(^|[[:space:]])-o(yaml|json|jsonpath|go-template|template)\b'; then
-        echo "oc-ro: get secret with values in the output; run it without -o, or use describe" >&2; exit 2
+        echo "oc-ro: get $res with values in the output; run it without -o, or use describe" >&2; exit 2
       fi ;;
   esac
 fi
@@ -140,4 +146,27 @@ trap 'rm -f "$kc"' EXIT
 
 # The public openshiftapps.com serving certs are valid, the same reason
 # oc-login needs no CA: TLS verification stays fully on.
+if [ "$verb" = "describe" ]; then
+  # describe prints container Environment: blocks with live values (LLM
+  # bearer tokens, service-account JSON keys, API tokens) straight into the
+  # session (alcove-dev bench c5b90c57, 2026-12-23), so redact them on the way
+  # out: every value inside an Environment block, and every ALL_CAPS key
+  # anywhere (an empty value ends a block early in oc's layout; the fallback
+  # catches the entries that follow). Over-redaction is safe;
+  # under-redaction is not.
+  # oc indents container section headers four spaces and their entries six,
+  # so a bare header at four spaces or less ends the Environment block (an
+  # env entry with an empty value keeps it), and an ALL_CAPS_UNDERSCORED key
+  # anywhere is redacted too as the layout-independent fallback.
+  set -o pipefail
+  oc --kubeconfig "$kc" describe "$@" | awk '
+    /Environment:/ { env=1; print; next }
+    env && /^[[:space:]]*$/ { env=0; print; next }
+    env && /^ {0,4}[A-Za-z][^:]*: *$/ { env=0; print; next }
+    env { if ($0 ~ /:/) sub(/:.*/, ": <redacted>"); else $0 = " <redacted>"; print; next }
+    /^ *[A-Z0-9_]*_[A-Z0-9_]*:/ { sub(/:.*/, ": <redacted>"); print; next }
+    { print }
+  '
+  exit $?
+fi
 exec oc --kubeconfig "$kc" "$verb" "$@"
