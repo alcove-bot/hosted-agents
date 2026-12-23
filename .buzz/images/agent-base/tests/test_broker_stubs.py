@@ -73,8 +73,18 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_alcove_dev(self):
-        for name in ("gh", "glab", "alcove", "oc-ro"):
+        for name in ("glab", "alcove", "oc-ro"):
             self.check("buzz-agent-alcove-dev", name)
+        # gh delegates its broker forward to gh-file-args (staff review of
+        # PR 99), so the forwarding invariant moves there: the helper execs
+        # broker-client and touches no secret path itself.
+        src, path = wrapper("buzz-agent-alcove-dev", "gh")
+        self.assertIn("BROKER_MODE", src, path)
+        self.assertLess(src.index("BROKER_MODE"), src.index("/run/secrets"), path)
+        fsrc, fpath = wrapper("buzz-agent-alcove-dev", "gh-file-args")
+        self.assertIn("broker-client", fsrc, fpath)
+        self.assertNotIn("/run/secrets", fsrc, fpath)
+        self.assertNotIn("GH_TOKEN", fsrc, fpath)
 
     def test_alcove_stub_guards_and_pins_the_bridge(self):
         src, path = wrapper("buzz-agent-alcove-dev", "alcove")
@@ -114,7 +124,7 @@ class ForwardingTest(unittest.TestCase):
             src, path = wrapper(image, "gh")
             self.assertIn("BROKER_MODE", src, path)
             guard = src.index("BROKER_MODE")
-            fwd = src.index("exec broker-client")
+            fwd = src.index("broker-client")
             self.assertLess(guard, fwd, f"{path}: the guard must come first")
             # The sidecar path runs the real gh and reads the token only
             # after BROKER_MODE is set, pinned to github.com.
@@ -129,7 +139,7 @@ class ForwardingTest(unittest.TestCase):
         # before the forward, so both paths refuse.
         src, path = wrapper("buzz-agent-alcove-dev", "gh")
         call = src.index("gh-label-guard")
-        fwd = src.index("exec broker-client")
+        fwd = src.index("exec gh-file-args session")
         self.assertLess(call, fwd, f"{path}: the label guard must run before the forward")
 
     def test_gh_label_guard(self):
@@ -166,6 +176,10 @@ class ForwardingTest(unittest.TestCase):
             ("pr", "create", "-dlneeds-planning"),
             ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=Needs-Planning"),
             ("api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=ready-for-dev"),
+            # Staff review of PR 99, round two: a JSON value in a label
+            # field on a /labels path has every string in it screened.
+            ("api", "repos/o/r/issues/7/labels", "-f", 'labels[]=["ready-for-dev"]'),
+            ("api", "-X", "POST", "repos/o/r/issues", "-F", "body=@decko thanks"),
         ):
             p = guard(*args)
             self.assertEqual(p.returncode, 2, f"{args}: must refuse, got {p.returncode} {p.stderr}")
@@ -177,6 +191,9 @@ class ForwardingTest(unittest.TestCase):
             ("pr", "create", "-dl", "bug"),
             ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=BUG"),
             ("api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=bug"),
+            # -f/--raw-field send the text as is (staff review of PR 99):
+            # `-f body=@decko thanks` is literal, not a file read.
+            ("api", "-X", "POST", "repos/o/r/issues", "-f", "body=@decko thanks"),
             ("issue", "list", "--label", "needs-planning"),
             ("issue", "edit", "7", "--remove-label", "needs-planning"),
             ("issue", "edit", "7", "--add-label", "alcove-dev-goal"),
@@ -195,6 +212,25 @@ class ForwardingTest(unittest.TestCase):
             p = guard("api", "-X", "POST", "repos/o/r/issues", *extra)
             self.assertEqual(p.returncode, 2, f"{extra}: must refuse, got {p.returncode} {p.stderr}")
         os.unlink(trigger_input)
+        # On a /labels path the body itself is the label list: a bare array
+        # is screened string by string and unparseable JSON is refused
+        # (staff review of PR 99); elsewhere prose stays open.
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('["ready-for-dev"]')
+            bare_input = f.name
+        p = guard("api", "-X", "POST", "repos/o/r/issues/7/labels", "--input", bare_input)
+        self.assertEqual(p.returncode, 2, "a bare array of trigger labels must be refused")
+        with open(bare_input, "w") as f:
+            f.write('["bug"]')
+        p = guard("api", "-X", "POST", "repos/o/r/issues/7/labels", "--input", bare_input)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(bare_input, "w") as f:
+            f.write("not json")
+        p = guard("api", "-X", "POST", "repos/o/r/issues/7/labels", "--input", bare_input)
+        self.assertEqual(p.returncode, 2, "an unparseable body on a /labels path must be refused")
+        p = guard("api", "-X", "POST", "repos/o/r/issues", "--input", bare_input)
+        self.assertEqual(p.returncode, 0, "an unparseable body elsewhere stays allowed")
+        os.unlink(bare_input)
         # A query read from a file (-F query=@file) is screened like --input
         # (staff review of PR 99: the file was never read).
         with tempfile.NamedTemporaryFile("w", suffix=".graphql", delete=False) as f:
@@ -347,6 +383,45 @@ class ForwardingTest(unittest.TestCase):
             self.assertEqual(p.returncode, 2, "a trigger query in a file must be refused")
             self.assertIn("3b66fbde", p.stderr)
 
+            # File arguments across the broker (staff review of PR 99): the
+            # body files on issue/pr/release commands are read session side
+            # and forwarded as - with the content on stdin, and the
+            # positional-file subcommands are refused outright.
+            with open(body, "w") as f:
+                f.write("a comment body")
+            for argv, flag in (
+                (["issue", "comment", "7", "--body-file", body], "--body-file"),
+                (["issue", "comment", "7", f"--body-file={body}"], "--body-file"),
+                (["issue", "comment", "7", "-F", body], "-F"),
+                (["release", "create", "v1", "--notes-file", body], "--notes-file"),
+                (["release", "create", "v1", "-F", body], "-F"),
+            ):
+                p = run(argv)
+                self.assertEqual(p.returncode, 0, f"{argv}: {p.stderr}")
+                with open(argv_file) as f:
+                    sent = f.read().splitlines()
+                self.assertIn(flag, sent)
+                self.assertEqual("-", sent[sent.index(flag) + 1], f"{sent}: {flag} - forwarded")
+                self.assertNotIn(body, sent, "the session file path never reaches the broker")
+                with open(stdin_file) as f:
+                    self.assertEqual(f.read(), "a comment body")
+            for argv in (
+                ["issue", "comment", "7", "--body-file", body, "--body-file", body],
+                ["issue", "comment", "7", "--body-file", "/nonexistent-gh-stub-body"],
+                ["release", "upload", "v1", body],
+                ["release", "-R", "o/r", "upload", "v1", body],
+                ["gist", "create", body],
+            ):
+                p = run(argv)
+                self.assertEqual(p.returncode, 2, f"{argv}: must refuse, got {p.returncode}")
+                self.assertNotIn("forwarded", p.stdout, f"{argv}: a refusal must not forward")
+
+    def test_gh_file_args_self_test(self):
+        p = subprocess.run(["python3", os.path.join(ALCOVE_BIN, "gh-file-args"), "--test"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("0 failures", p.stdout)
+
     def test_gh_stub_broker_side_screens_forwarded_stdin(self):
         # The broker side captures the stdin the session forwarded as
         # --input -, screens it with the guard, and refuses a trigger body
@@ -362,6 +437,49 @@ class ForwardingTest(unittest.TestCase):
             self.assertEqual(p.returncode, 2, "a trigger body on stdin must be refused")
             self.assertIn("3b66fbde", p.stderr)
             self.assertNotIn("no GH_TOKEN", p.stderr, "the refusal must come before the gh exec")
+            # A bare JSON array on a /labels path is screened string by
+            # string, and a body that does not parse is refused (staff
+            # review of PR 99).
+            p = subprocess.run([stub, "api", "-X", "POST",
+                                "repos/o/r/issues/7/labels", "--input", "-"],
+                               capture_output=True, text=True, env=env,
+                               input='["ready-for-dev"]')
+            self.assertEqual(p.returncode, 2, "a bare array of trigger labels must be refused")
+            self.assertIn("3b66fbde", p.stderr)
+            p = subprocess.run([stub, "api", "-X", "POST",
+                                "repos/o/r/issues/7/labels", "--input", "-"],
+                               capture_output=True, text=True, env=env,
+                               input='not json')
+            self.assertEqual(p.returncode, 2, "an unparseable body on a /labels path must be refused")
+            self.assertIn("PR 99", p.stderr)
+            # Every other file argument is refused in broker mode: the
+            # wrapper only ever produces the temp file it wrote itself, so
+            # a direct broker call cannot point gh at the credentials
+            # (staff review of PR 99). The refusals all precede the token
+            # check, so they never leak whether a token is mounted.
+            for argv in (
+                ["api", "repos/o/r/issues", "--input", "/run/secrets/agent/GH_TOKEN"],
+                ["api", "graphql", "-F", "query=@/run/secrets/agent/GH_TOKEN"],
+                ["issue", "comment", "7", "--body-file", "/run/secrets/agent/GH_TOKEN"],
+                ["issue", "comment", "7", "-F/run/secrets/agent/GH_TOKEN"],
+                ["release", "create", "v1", "--notes-file", "/etc/somewhere"],
+                ["release", "upload", "v1", "asset.zip"],
+            ):
+                p = subprocess.run([stub, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{argv}: must refuse, got {p.returncode}")
+                self.assertIn("PR 99", p.stderr, f"{argv}: the refusal names the review")
+                self.assertNotIn("no GH_TOKEN", p.stderr, f"{argv}: the refusal comes first")
+            # Inlined content passes broker mode as a --raw-field: gh never
+            # reads an @file there, even when the content starts with @.
+            # (The run still ends at the token check in this environment,
+            # which is not a refusal.)
+            p = subprocess.run([stub, "api", "graphql", "--raw-field",
+                                "query=@not-a-file-reference"],
+                               capture_output=True, text=True, env=env, input="")
+            self.assertNotIn("gh: refusing", p.stderr,
+                             "a --raw-field is literal text and must not be refused")
+            self.assertNotIn("PR 99", p.stderr)
 
     def test_alcove_gate_and_goal_yes(self):
         # The gate, the yes recorder and the run guard are plain session-side

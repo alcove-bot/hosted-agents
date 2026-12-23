@@ -20,113 +20,64 @@
 # ready-for-sdlc-v2, routing-test-*) to an issue or pull request starts the
 # matching agent, and those agents are never part of alcove-dev's work.
 # gh-label-guard refuses the add by every route (issue/pr create or edit,
-# gh api, graphql) and runs before the forward, so both the session path and
-# the sidecar path refuse. Removing a label stays allowed: converting an
-# issue into a goal removes its trigger label first, and a removal starts
-# nothing.
+# gh api, graphql) and runs before anything else in both paths, so the
+# session path and the sidecar path refuse the same. Removing a label stays
+# allowed: converting an issue into a goal removes its trigger label first,
+# and a removal starts nothing.
 #
-# --input and @file bodies across the broker (staff review of PR 99): the
-# broker container does not see the session's files (/state is mounted at
-# /state/rh there), so a file the session guard read and allowed would be
-# refused in the broker, and `--input -` is refused outright. The session
-# side therefore screens the file with the guard and forwards its content
-# on stdin as `--input -` (a @file field value is screened and its content
-# inlined into the argument), and the broker side captures that stdin to a
-# file so the guard can screen it and gh can still read it.
+# File arguments across the broker (staff review of PR 99): gh runs in the
+# broker container, where the credential files are mounted, so any argument
+# that makes gh read a file there could point it at them (--body-file,
+# --notes-file and their -F shorthand on issue, pr and release commands,
+# --input, an @file value in -F/--field, release upload assets and the
+# like). gh-file-args rewrites every file-reading argument in both paths:
+# the session side reads the file, screens it and forwards its content
+# (--input and the body files as "-" on stdin, an @file field value inlined
+# into a --raw-field, the one form gh never reads as @file); the broker
+# side captures the forwarded stdin to its own temp file and refuses every
+# other file path, so a direct broker call cannot point gh at the
+# credentials. gh release upload and gh gist create take positional file
+# paths the stdin channel cannot carry and are refused outright.
+#
 # `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted status,
 # staff review of PR 97, 2026-12-23): a refusal must reach the caller as the
 # guard's own nonzero exit code, never as success.
-tmp=""
-# inline_field: a field value that starts with @ names a file, and the broker
-# container cannot see the session's files, so the value is replaced by the
-# file's content after the guard has screened it. Shapes: key=@file,
-# -fkey=@file, --field=key=@file. Anything else is echoed unchanged.
-inline_field() {
-  local a="$1" k v k2 v2
-  case "$a" in
-    --field=*|--raw-field=*)
-      k="${a%%=*}"; v="${a#*=}"
-      case "$v" in
-        *=*)
-          k2="${v%%=*}"; v2="${v#*=}"
-          if [ "${v2:0:1}" = "@" ] && [ -n "${v2#@}" ]; then
-            v="$k2=$(cat "${v2#@}")" || exit $?
-          fi
-          ;;
-      esac
-      printf '%s' "$k=$v"
-      ;;
-    -f*=*|-F*=*|*=*)
-      k="${a%%=*}"; v="${a#*=}"
-      if [ "${v:0:1}" = "@" ] && [ -n "${v#@}" ]; then
-        v="$(cat "${v#@}")" || exit $?
-      fi
-      printf '%s' "$k=$v"
-      ;;
-    *)
-      printf '%s' "$a"
+if [ -z "${BROKER_MODE:-}" ]; then
+  # Session side: the guard reads the original arguments (the --input file
+  # and any -F/--field @file value are session files it can read), then
+  # gh-file-args rewrites the file arguments into content over stdin and
+  # execs broker-client; it never returns.
+  case "${1:-}" in
+    issue|pr|api|graphql)
+      gh-label-guard "$@" || exit $?
       ;;
   esac
-}
+  exec gh-file-args session "$@"
+fi
+
+# ---- broker side ----
+# gh-file-args captures the forwarded stdin to the temp file it names in
+# tmp, refuses every file argument that is not that temp file, and sets
+# "$@" to the rewritten argv. It prints nothing on a refusal.
+prep="$(mktemp)" || exit 2
+# `|| { rm ...; exit $?; }` would exit with rm's status, not the
+# refusal's (the same shape the staff review of PR 97 fixed), so the
+# status is captured before anything else runs.
+gh-file-args broker "$@" >"$prep"
+rc=$?
+if [ "$rc" -ne 0 ]; then rm -f "$prep"; exit "$rc"; fi
+. "$prep"
+rm -f "$prep"
 case "${1:-}" in
-  issue|pr)
+  issue|pr|api|graphql)
     gh-label-guard "$@" || exit $?
     ;;
-  api|graphql)
-    if [ -z "${BROKER_MODE:-}" ]; then
-      # Session side: screen the original arguments first (the guard reads
-      # the --input file and any @file value itself), then rewrite the call.
-      gh-label-guard "$@" || exit $?
-      argv=() file="" prev=""
-      for a in "$@"; do
-        if [ -n "$prev" ]; then
-          if [ "$prev" = "--input" ]; then
-            file="$a"; argv+=("-")
-          else
-            a="$(inline_field "$a")" || exit $?
-            argv+=("$a")
-          fi
-          prev=""
-          continue
-        fi
-        case "$a" in
-          --input) prev="--input"; argv+=("$a") ;;
-          --input=*) file="${a#--input=}"; argv+=("--input" "-") ;;
-          --field|--raw-field|-f|-F) prev="$a"; argv+=("$a") ;;
-          *=*) a="$(inline_field "$a")" || exit $?; argv+=("$a") ;;
-          *) argv+=("$a") ;;
-        esac
-      done
-      if [ -n "$file" ]; then exec broker-client gh "${argv[@]}" < "$file"; fi
-      exec broker-client gh "${argv[@]}"
-    fi
-    # Broker side: capture the forwarded stdin so the guard can screen it
-    # and gh can still read it.
-    argv=() prev=""
-    for a in "$@"; do
-      if [ "$prev" = "--input" ]; then
-        if [ "$a" = "-" ]; then
-          if [ -z "$tmp" ]; then tmp="$(mktemp)" && cat > "$tmp" || exit 2; fi
-          argv+=("$tmp")
-        else
-          argv+=("$a")
-        fi
-        prev=""
-        continue
-      fi
-      case "$a" in
-        --input) prev="--input"; argv+=("$a") ;;
-        --input=-) if [ -z "$tmp" ]; then tmp="$(mktemp)" && cat > "$tmp" || exit 2; fi
-                   argv+=("--input" "$tmp") ;;
-        *) argv+=("$a") ;;
-      esac
-    done
-    [ -z "$tmp" ] || set -- "${argv[@]}"
-    gh-label-guard "$@" || { rc=$?; [ -z "$tmp" ] || rm -f "$tmp"; exit $rc; }
+esac
+case "${1:-}" in
+  issue|pr|api|graphql)
+    gh-label-guard "$@" || exit $?
     ;;
 esac
-
-if [ -z "${BROKER_MODE:-}" ]; then exec broker-client gh "$@"; fi
 
 set -uo pipefail
 # Guard (staff 6880600f): the stub must never hand the token to the
@@ -171,8 +122,8 @@ elif [ -s "$SEC/GH_TOKEN" ]; then export GH_TOKEN="$(cat "$SEC/GH_TOKEN")"
 else echo "gh: no GH_TOKEN at $SEC/GH_TOKEN; GitHub calls have no credentials" >&2; exit 2
 fi
 export GH_HOST="${GH_HOST:-github.com}"
-if [ -n "$tmp" ]; then
-  # The broker-side capture of a forwarded --input - body: gh reads the temp
+if [ -n "${tmp:-}" ]; then
+  # The broker-side capture of a forwarded stdin body: gh reads the temp
   # file, then it is removed (no exec: nothing would run after it).
   /usr/bin/gh "$@"
   rc=$?

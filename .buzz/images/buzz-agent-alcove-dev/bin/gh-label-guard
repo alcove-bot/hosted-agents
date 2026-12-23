@@ -27,9 +27,15 @@ Routes it refuses when a trigger label would be added:
     Any field key that starts with "labels" (labels, labels[], labels[][name],
     add_labels...) is a label field, so `labels[][name]=ready-for-dev` is
     screened like `labels=ready-for-dev`, and names compare case-insensitively
-    like GitHub's labels (staff review of PR 99). A field value that starts
-    with @ names a file and is read like --input, so
-    `-F query=@file` cannot hide a trigger label in an unread query.
+    like GitHub's labels (staff review of PR 99). A -F/--field value that
+    starts with @ names a file and is read like --input, so
+    `-F query=@file` cannot hide a trigger label in an unread query;
+    -f/--raw-field send the text as is (gh's own rule: only -F/--field
+    read @file, staff review of PR 99), so `-f body=@decko thanks` is
+    literal text, never read as a file. On a /labels path the JSON body
+    itself is the label list, so every string in it is screened, a bare
+    array ["ready-for-dev"] included, and a body that does not parse is
+    refused.
   gh graphql (or gh api graphql): any query touching addLabelsToLabelable or
     carrying labelIds (createIssue/updateIssue add labels by id, which cannot
     be name-checked, so this is conservative on purpose) or naming a trigger
@@ -109,9 +115,11 @@ def read_input(path):
 
 
 def read_field(field):
-    """One -f/-F field. A value that starts with @ names a file, like gh
-    itself reads it, so it is read and screened the same way as --input
-    (staff review of PR 99: `-F query=@file` was never read)."""
+    """One -F/--field value. A value that starts with @ names a file, like
+    gh itself reads it, so it is read and screened the same way as --input
+    (staff review of PR 99: `-F query=@file` was never read). -f/--raw-field
+    never get here: they send the text as is (gh's own rule), so
+    `-f body=@decko thanks` is literal text (staff review of PR 99)."""
     key, sep, val = field.partition("=")
     if sep and val.startswith("@"):
         return key + "=" + read_input(val[1:])
@@ -228,8 +236,14 @@ def api_parse(args):
                 method = (val if eq else _next_value(args, i, flag)).upper()
                 if not eq:
                     i += 1
-            elif flag in ("--field", "--raw-field"):
+            elif flag == "--field":
                 fields.append(read_field(val) if eq else read_field(_next_value(args, i, flag)))
+                if not eq:
+                    i += 1
+            elif flag == "--raw-field":
+                # literal text: gh never reads an @file here, so the value
+                # is screened as text only (staff review of PR 99)
+                fields.append(val if eq else _next_value(args, i, flag))
                 if not eq:
                     i += 1
             elif flag in API_VALUE_LONG:
@@ -252,8 +266,15 @@ def api_parse(args):
                     if not rest:
                         i += 1
                     break
-                if c in ("f", "F"):
+                if c == "F":
                     fields.append(read_field(rest) if rest else read_field(_next_value(args, i, a)))
+                    if not rest:
+                        i += 1
+                    break
+                if c == "f":
+                    # -f/--raw-field send the text as is: only -F/--field
+                    # read @file (staff review of PR 99)
+                    fields.append(rest if rest else _next_value(args, i, a))
                     if not rest:
                         i += 1
                     break
@@ -299,16 +320,51 @@ def json_label_names(text):
     return None
 
 
-def field_label_names(fields):
+def json_all_strings(text):
+    """Every string in a JSON document (keys and values, at any depth), or
+    None when the text does not parse. On a /labels path the body itself is
+    the label list, so every string in it is a label candidate: a bare
+    array ["ready-for-dev"] was allowed through before because only a
+    dict's labels key was read (staff review of PR 99)."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    out = []
+
+    def walk(x):
+        if isinstance(x, str):
+            out.append(x)
+        elif isinstance(x, (list, tuple)):
+            for item in x:
+                walk(item)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                walk(k)
+                walk(v)
+
+    walk(doc)
+    return out
+
+
+def field_label_names(fields, json_all=False):
     """Label names from -f/-F fields. Every key that starts with "labels" is a
     label field (labels, labels[], labels[][name], add_labels...), so
     `labels[][name]=ready-for-dev` is screened like `labels=ready-for-dev`
-    (staff review of PR 99); is_trigger compares names case-insensitively."""
+    (staff review of PR 99); is_trigger compares names case-insensitively.
+    json_all (the /labels endpoint, where the value itself is the label
+    list): a value that parses as JSON has every string in it screened, so
+    `labels[]=["ready-for-dev"]` cannot hide (staff review of PR 99)."""
     names = []
     for f in fields:
         key, _, val = f.partition("=")
         key = key.strip().lower()
         if key.startswith("labels") or key in ADD_FLAGS_API:
+            if json_all:
+                got = json_all_strings(val)
+                if got is not None:
+                    names.extend(got)
+                    continue
             names.extend(p.strip() for p in val.split(","))
     return names
 
@@ -340,12 +396,16 @@ def check_api(args):
             refuse(f"api call sets trigger label '{name}' (staff 3b66fbde)")
         return 0
     # .../labels on an issue/PR path: the add-labels endpoint; DELETE removes.
+    # The body is the label list itself (a bare JSON array), so every
+    # string in it is screened and a body that does not parse is refused
+    # (staff review of PR 99: `--input` with ["ready-for-dev"] was allowed).
     if path.rstrip("/").endswith("/labels") and method != "DELETE":
-        names = field_label_names(fields)
+        names = field_label_names(fields, json_all=True)
         for t in texts:
-            got = json_label_names(t)
-            if got is not None:
-                names.extend(got)
+            got = json_all_strings(t)
+            if got is None:
+                refuse("a JSON body on a /labels path must parse (staff review of PR 99)")
+            names.extend(got)
         for name in names:
             if is_trigger(name):
                 refuse(f"api call adds trigger label '{name}' (staff 3b66fbde)")
@@ -434,6 +494,13 @@ def self_test():
         (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=ready-for-dev"], 2),
         (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=bug"], 0),
         (["api", "-X", "POST", "repos/o/r/issues", "-f", "add_labels[]=ready-for-sdlc-v2"], 2),
+        # Staff review of PR 99, round two: -f/--raw-field are literal text
+        # (only -F/--field read @file), and a JSON value in a label field on
+        # a /labels path has every string in it screened.
+        (["api", "-X", "POST", "repos/o/r/issues", "-f", "body=@decko thanks"], 0),
+        (["api", "-X", "POST", "repos/o/r/issues", "-F", "body=@decko thanks"], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", 'labels[]=["ready-for-dev"]'], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", 'labels[]=["BUG"]'], 0),
     ]
     bad = 0
     for argv, want in cases:
@@ -457,6 +524,29 @@ def self_test():
                 bad += 1
                 print(f"FAIL json {content} {extra}: want {want}, got {got}")
     os.unlink(name)
+
+    # On a /labels path the body itself is the label list, so a bare array
+    # is screened string by string and a body that does not parse is
+    # refused; elsewhere an unparseable body stays allowed (staff review
+    # of PR 99).
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write('["ready-for-dev"]')
+        arr = f.name
+    for content, path, want in (
+            ('["ready-for-dev"]', "repos/o/r/issues/7/labels", 2),
+            ('["bug"]', "repos/o/r/issues/7/labels", 0),
+            ('[{"name": "ready-for-dev"}]', "repos/o/r/issues/7/labels", 2),
+            ('{"labels": ["ready-for-dev"]}', "repos/o/r/issues/7/labels", 2),
+            ('not json', "repos/o/r/issues/7/labels", 2),
+            ('not json', "repos/o/r/issues", 0),
+            ('["ready-for-dev"]', "repos/o/r/issues", 0)):  # no labels key: prose stays open
+        with open(arr, "w") as f:
+            f.write(content)
+        got = guard(["api", "-X", "POST", path, "--input", arr])
+        if got != want:
+            bad += 1
+            print(f"FAIL /labels json {content} on {path}: want {want}, got {got}")
+    os.unlink(arr)
 
     # A query read from a file (-F query=@file) is screened like --input
     # (staff review of PR 99: the file was never read).
