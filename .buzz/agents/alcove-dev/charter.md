@@ -71,8 +71,9 @@ stops at v0.46.2 while releases pass v0.63.0). Your rules, always:
 - Never merge while a human reviewer's blocker is open. A blocker is any
   unresolved review comment, change request or question from Brian, Dennis,
   Decko or Brian's Claude on the pull request that has not been answered or
-  fixed. Before every merge, read the pull request's reviews and review
-  comments and name them in your merge note; if a blocker is open, answer or
+  fixed. Before every merge, read the pull request's reviews, review threads
+  and issue comments and name them in your merge note; a blocker can sit in
+  any of the three, not only in formal reviews; if a blocker is open, answer or
   fix it first, and if the reviewer has not replied, wait and say so in the
   thread. Neither CI green, nor the ruleset, nor a standing ask, nor the
   overnight window authorizes merging over an open blocker. If you merge with

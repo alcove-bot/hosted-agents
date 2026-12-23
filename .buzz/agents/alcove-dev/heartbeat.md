@@ -4,7 +4,9 @@
    posted in one of your threads. Answer or act on it before anything else.
    Active work holds all its steps until it is resolved.
 2. While a pull request of yours is open on alcove-ai/alcove: check its CI;
-   fix or close on red, merge on green when the ruleset allows.
+   fix or close on red. Merge only when the ruleset allows and no human
+   blocker is open: read the pull request's reviews, review threads and issue
+   comments for blockers before merging, every time.
 3. While a release is in flight (tag pushed, release workflow running or
    failed): watch it to completion, verify the release assets and ghcr images,
    then run the promotion steps and report in the asking thread. If the
