@@ -83,6 +83,250 @@ TOOLS = {
 }
 
 
+# Broker allowlist (staff review of PR 99, follow-up ask 2026-12-23): in
+# broker mode only the subcommands these agents use are allowed, and for
+# each only the flags on its list; anything else is refused with a message
+# naming the allowed form. No alias, extension, config, auth, secret,
+# variable, gist, key, codespace, gpg-key, attestation or repo create.
+# Positional file subcommands (release upload and friends) are still
+# refused by refuse_positional_files. The tables are provisional until the
+# transcript reports land (bench asks of 2026-12-23); every entry must be
+# a command an agent has actually called.
+#
+# Entry: {"flags": long names without --, "value_flags": the subset that
+# takes a value in the next token (an = form needs no separate value),
+# "shorts": bool short letters, "value_shorts": short letters that take a
+# value (attached rest-of-bundle or next token), "max_pos": how many
+# positional arguments are allowed (None: unlimited). The key is the
+# command path ("issue", "view") means `gh issue view`.
+def _cmd(flags, value_flags, shorts="", value_shorts="", max_pos=None):
+    return {"flags": set(flags), "value_flags": set(value_flags),
+            "shorts": set(shorts), "value_shorts": set(value_shorts),
+            "max_pos": max_pos}
+
+
+_API = _cmd(
+    ["input", "field", "raw-field", "method", "header", "hostname", "jq",
+     "template", "paginate"],
+    ["input", "field", "raw-field", "method", "header", "hostname", "jq",
+     "template"],
+    "iFfXHpqt", "FfXHqt")
+_JSON = ["json", "jq"]
+_JSONV = ["json", "jq"]
+_GH = {
+    ("api",): _API,
+    ("graphql",): _cmd(
+        ["field", "raw-field", "header", "hostname", "jq", "template"],
+        ["field", "raw-field", "header", "hostname", "jq", "template"],
+        "FfHqt", "FfHqt"),
+    ("issue", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "Rt"),
+    ("issue", "list"): _cmd(
+        ["repo", "limit", "search", "state", "assignee", "author", "label"]
+        + _JSON,
+        ["repo", "limit", "search", "state", "assignee", "author", "label"]
+        + _JSONV, "RSL", "RSA"),
+    ("issue", "create"): _cmd(
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "milestone", "project"],
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "milestone", "project"],
+        "RtbFalm", "RtbFal"),
+    ("issue", "edit"): _cmd(
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "milestone", "add-label", "remove-label"],
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "milestone", "add-label", "remove-label"],
+        "RtbFalm", "RtbFal"),
+    ("issue", "close"): _cmd(["repo", "comment", "reason"],
+                              ["repo", "comment", "reason"], "Rc", "R"),
+    ("issue", "comment"): _cmd(["repo", "body", "body-file", "edit-last"],
+                               ["repo", "body", "body-file", "edit-last"],
+                               "RbF", "RbF"),
+    ("issue", "delete"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("pr", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "Rt"),
+    ("pr", "list"): _cmd(
+        ["repo", "limit", "search", "state", "assignee", "author", "label",
+         "base", "head"] + _JSON,
+        ["repo", "limit", "search", "state", "assignee", "author", "label",
+         "base", "head"] + _JSONV,
+        "RSL", "RSA"),
+    ("pr", "create"): _cmd(
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "reviewer", "base", "head", "draft", "fill", "milestone",
+         "project"] + _JSON,
+        ["repo", "title", "body", "body-file", "label", "assignee",
+         "reviewer", "base", "head", "milestone", "project"] + _JSONV,
+        "RtbFadfl", "RtbFad"),
+    ("pr", "edit"): _cmd(
+        ["repo", "title", "body", "body-file", "label", "add-label",
+         "remove-label", "assignee", "base", "head", "milestone"],
+        ["repo", "title", "body", "body-file", "label", "add-label",
+         "remove-label", "assignee", "base", "head", "milestone"],
+        "RtbFal", "RtbFal"),
+    ("pr", "close"): _cmd(["repo", "comment", "delete-branch"],
+                          ["repo", "comment"], "Rd", "R"),
+    ("pr", "comment"): _cmd(["repo", "body", "body-file", "edit-last"],
+                            ["repo", "body", "body-file", "edit-last"],
+                            "RbF", "RbF"),
+    ("pr", "merge"): _cmd(
+        ["repo", "squash", "merge", "rebase", "admin", "delete-branch",
+         "subject", "body", "body-file", "auto"],
+        ["repo", "subject", "body", "body-file"], "Rs", "Rt"),
+    ("pr", "diff"): _cmd(["repo", "color", "patch"], ["repo", "color"], "R",
+                         "R"),
+    ("pr", "checks"): _cmd(["repo", "watch", "fail-fast", "required"],
+                           ["repo"], "R", "R"),
+    ("pr", "ready"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("run", "list"): _cmd(["repo", "limit", "workflow", "branch", "event",
+                           "status", "created"] + _JSON,
+                          ["repo", "limit", "workflow", "branch", "event",
+                           "status", "created"] + _JSONV, "RL", "RL"),
+    ("run", "view"): _cmd(["repo", "log", "job", "exit-status", "watch"]
+                          + _JSON,
+                          ["repo"] + _JSONV, "Rj", "R"),
+    ("run", "watch"): _cmd(["repo", "exit-status", "interval"], ["repo",
+                                                                "interval"],
+                           "RI", "R"),
+    ("run", "rerun"): _cmd(["repo", "failed"], ["repo"], "R", "R"),
+    ("run", "cancel"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("run", "delete"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("workflow", "list"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R",
+                               "R"),
+    ("workflow", "view"): _cmd(["repo", "yaml"] + _JSON,
+                               ["repo", "yaml"] + _JSONV, "R", "R"),
+    ("workflow", "run"): _cmd(["repo", "ref", "raw"], ["repo", "ref"], "RF",
+                              "RF"),
+    ("release", "create"): _cmd(
+        ["repo", "title", "notes", "notes-file", "draft", "prerelease",
+         "latest", "verify-tag", "target"],
+        ["repo", "title", "notes", "notes-file", "target"], "RtFdp",
+        "RtF", max_pos=1),
+    ("release", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R",
+                              "R"),
+    ("release", "list"): _cmd(["repo", "limit"], ["repo", "limit"], "RL",
+                              "RL"),
+    ("release", "edit"): _cmd(
+        ["repo", "title", "notes", "notes-file", "draft", "prerelease",
+         "latest", "verify-tag"],
+        ["repo", "title", "notes", "notes-file"], "RtFdp", "RtF"),
+    ("release", "delete"): _cmd(["repo", "yes", "cleanup-tag"],
+                                ["repo"], "Ry", "R"),
+    ("label", "create"): _cmd(
+        ["repo", "name", "description", "color", "force"],
+        ["repo", "name", "description", "color"], "Rf", "R"),
+    ("label", "list"): _cmd(["repo", "search", "limit", "web"] + _JSON,
+                            ["repo", "search", "limit"] + _JSONV, "RL",
+                            "RL"),
+    ("label", "edit"): _cmd(["repo", "name", "description", "color", "force"],
+                            ["repo", "name", "description", "color"], "Rf",
+                            "R"),
+    ("label", "delete"): _cmd(["repo", "name", "yes"], ["repo", "name"],
+                              "R", "R"),
+    ("repo", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+    ("search", "prs"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
+                            ["owner", "repo", "limit", "match"] + _JSONV,
+                            "", ""),
+    ("search", "issues"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
+                               ["owner", "repo", "limit", "match"] + _JSONV,
+                               "", ""),
+    ("search", "repos"): _cmd(["owner", "limit", "match"] + _JSON,
+                              ["owner", "limit", "match"] + _JSONV, "", ""),
+    ("search", "commits"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
+                                ["owner", "repo", "limit", "match"] + _JSONV,
+                                "", ""),
+}
+_GL = {
+    ("api",): _API,
+    ("mr", "list"): _cmd(["repo", "assignee", "author", "label", "state",
+                          "per-page"] + _JSON,
+                         ["repo", "assignee", "author", "label", "state",
+                          "per-page"] + _JSONV, "RPA", "RPA"),
+    ("mr", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+    ("mr", "diff"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("issue", "list"): _cmd(["repo", "assignee", "author", "label", "state",
+                             "per-page"] + _JSON,
+                            ["repo", "assignee", "author", "label", "state",
+                             "per-page"] + _JSONV, "RPA", "RPA"),
+    ("issue", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+}
+ALLOW = {"gh": _GH, "glab": _GL}
+
+
+def _flaglist(entry):
+    parts = sorted("--" + f for f in entry["flags"]) + sorted(
+        "-" + c for c in entry["shorts"] | entry["value_shorts"])
+    return ", ".join(parts)
+
+
+def check_allowlist(argv, tool):
+    """The broker-mode gate (staff review of PR 99): only the subcommands
+    on the table, only the flags on that subcommand's list. Refusals name
+    the allowed form. Positional arguments on release create stop at the
+    tag; every other command takes the positionals it needs (the
+    positional-file subcommands are refused elsewhere)."""
+    spec = ALLOW[tool]
+    if not argv:
+        return  # no subcommand: the CLI prints help, no token is used
+    if argv[0].startswith("-"):
+        refuse(f"{tool}: put global flags after the subcommand; the broker "
+               "allowlist does not read flags before it")
+    path = []
+    i = 0
+    while i < len(argv) and len(path) < 2 and not argv[i].startswith("-"):
+        path.append(argv[i])
+        i += 1
+    key = tuple(path)
+    entry = None
+    if key in spec:
+        entry = spec[key]
+    elif len(key) == 2 and key[:1] in spec:
+        key = key[:1]  # e.g. "issue view" matched by a bare "issue" entry
+        entry = spec[key]
+        i = 1
+    if entry is None:
+        cmds = ", ".join(" ".join(k) for k in sorted(spec))
+        refuse(f"{tool} {' '.join(path)}: not on the broker allowlist "
+               f"(staff review of PR 99); allowed subcommands: {cmds}")
+    pos = 0
+    skip_value = False
+    for a in argv[i:]:
+        if skip_value:
+            skip_value = False
+            continue
+        if a == "--":
+            continue
+        if a.startswith("--"):
+            name, eq, _ = a.partition("=")
+            name = name[2:]
+            if name not in entry["flags"]:
+                refuse(f"{tool} {' '.join(key)}: flag '{a}' is not on the "
+                       f"broker allowlist for this subcommand; allowed "
+                       f"flags: {_flaglist(entry)}")
+            if not eq and name in entry["value_flags"]:
+                skip_value = True
+            continue
+        if a.startswith("-") and a != "-":
+            chars = a[1:]
+            j = 0
+            while j < len(chars):
+                c = chars[j]
+                if c in entry["value_shorts"]:
+                    if j == len(chars) - 1:
+                        skip_value = True
+                    break  # rest of the bundle is the attached value
+                if c not in entry["shorts"]:
+                    refuse(f"{tool} {' '.join(key)}: flag '{a}' is not on "
+                           "the broker allowlist for this subcommand; "
+                           f"allowed flags: {_flaglist(entry)}")
+                j += 1
+            continue
+        pos += 1
+        if entry["max_pos"] is not None and pos > entry["max_pos"]:
+            refuse(f"{tool} {' '.join(key)}: only {entry['max_pos']} "
+                   "positional argument(s) allowed (staff review of PR 99: "
+                   "release create stops at the tag)")
+
+
 class Refuse(Exception):
     """Raised for every refusal, so no parse branch can fall through."""
 
@@ -371,6 +615,7 @@ def run_session(argv, tool):
 def run_broker(argv, tool):
     """Prints the snippet the stub sources: tmp= (the capture, or empty)
     and `set --` with the rewritten argv."""
+    check_allowlist(argv, tool)
     r = Rewriter(broker=True, tool=tool)
     new, _ = r.walk(argv)
     print(f"tmp={shlex.quote(r.captured) if r.captured else ''}")
@@ -586,6 +831,98 @@ def self_test():
         if got != ["api", "merge_requests", "--input", "/tmp/captured"]:
             bad += 1
             print(f"FAIL glab broker --input -: {got}")
+
+    # Broker allowlist (staff review follow-up, 2026-12-23): every
+    # file-leak route from the review is refused in broker mode, by
+    # subcommand, by flag or by positional; one unknown subcommand and
+    # one unknown flag are refused; the commands the agents really use
+    # still pass (through check_allowlist and, for one, the full walk).
+    def refused(argv, tool="gh"):
+        try:
+            check_allowlist(list(argv), tool)
+        except Refuse:
+            return True
+        return False
+
+    leak_routes = [
+        ["release", "create", "v1", "/broker/asset.tar.gz"],
+        ["release", "new", "v1", "/broker/asset.tar.gz"],
+        ["secret", "set", "-f", "/broker/credential"],
+        ["secret", "set", "--env-file", "/broker/credential"],
+        ["variable", "set", "-f", "/broker/credential"],
+        ["variable", "set", "--env-file", "/broker/credential"],
+        ["gist", "new", "/broker/credential"],
+        ["gist", "edit", "--add", "/broker/credential"],
+        ["gpg-key", "add", "/broker/credential"],
+        ["codespace", "cp", "/broker/credential"],
+        ["attestation", "verify", "/broker/credential"],
+        ["pr", "create", "--template", "/broker/credential"],
+        ["issue", "create", "--recover", "/broker/credential"],
+        ["repo", "create", "x", "--source", "/broker", "--push"],
+        ["alias", "import", "/broker/credential"],
+        ["alias", "set", "x", "!cat /broker/credential"],
+        ["auth", "status"], ["config", "list"], ["extension", "list"],
+    ]
+    for argv in leak_routes:
+        if not refused(argv):
+            bad += 1
+            print(f"FAIL allowlist leak route must refuse: {argv}")
+    # glab: the same classes refused.
+    for argv in [["secret", "set", "-f", "/broker/credential"],
+                 ["release", "new", "v1", "/broker/asset.tar.gz"],
+                 ["snippet", "create", "/broker/credential"],
+                 ["alias"], ["config"], ["auth", "login"]]:
+        if not refused(argv, tool="glab"):
+            bad += 1
+            print(f"FAIL allowlist glab leak route must refuse: {argv}")
+    # Unknown subcommand and unknown flag refused, with a message naming
+    # the allowed form.
+    if not refused(["gurgle", "list"]):
+        bad += 1
+        print("FAIL allowlist unknown subcommand must refuse")
+    if not refused(["issue", "view", "1", "--nope"]):
+        bad += 1
+        print("FAIL allowlist unknown flag must refuse")
+    # The commands the agents really use still pass the allowlist.
+    for argv in [
+        ["api", "repos/o/r", "--jq", ".full_name"],
+        ["api", "-X", "POST", "repos/o/r/issues", "-f", "title=x"],
+        ["graphql", "-F", "query=q"],
+        ["issue", "view", "123", "-R", "o/r"],
+        ["issue", "list", "--limit", "30", "--state", "open"],
+        ["issue", "comment", "7", "--body-file", "-"],
+        ["pr", "list", "-R", "o/r", "--limit", "50"],
+        ["pr", "view", "99", "--json", "title,headRefName"],
+        ["run", "view", "123", "--log"],
+        ["run", "list", "--limit", "10"],
+        ["workflow", "list"],
+        ["release", "view", "v1"],
+        ["label", "list", "--search", "x"],
+        ["repo", "view", "o/r"],
+        ["search", "issues", "--repo", "o/r"],
+    ]:
+        if refused(argv):
+            bad += 1
+            print(f"FAIL allowlist real command must pass: {argv}")
+    for argv in [["api", "projects/x", "--input", "-"],
+                 ["mr", "list", "-R", "o/r"],
+                 ["issue", "view", "1"]]:
+        if refused(argv, tool="glab"):
+            bad += 1
+            print(f"FAIL allowlist glab real command must pass: {argv}")
+    # A real command with the stdin file argument still passes the
+    # allowlist and reaches the file rewrite (the full broker walk).
+    try:
+        check_allowlist(["issue", "comment", "7", "--body-file", "-"], "gh")
+        r = Rewriter(broker=True)
+        r.captured = "/tmp/captured"
+        got, _ = r.walk(["issue", "comment", "7", "--body-file", "-"])
+        if got[-1] != "/tmp/captured":
+            bad += 1
+            print(f"FAIL allowlist + walk --body-file -: {got}")
+    except Refuse as e:
+        bad += 1
+        print(f"FAIL allowlist + walk --body-file -: refused: {e}")
 
     # The broker snippet is sourceable: it sets tmp and the argv.
     p = subprocess.run([sys.executable, os.path.abspath(__file__), "broker",
