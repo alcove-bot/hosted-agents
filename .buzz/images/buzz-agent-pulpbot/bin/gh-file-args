@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""gh-file-args: the file-argument half of the gh and glab stubs (staff
+review of PR 99, 2026-12-23, "file arguments across the broker").
+
+Both CLIs run in the broker container, where the credential files are
+mounted, so any argument that makes them read a file there could point at
+those files and post their content to GitHub or GitLab. This helper
+rewrites every file-reading argument into content the broker already has,
+and refuses the rest. The file readers, exactly as the CLIs themselves
+read them:
+
+  gh api/graphql: --input <file> and a -F/--field value starting with @
+    (only -F/--field reads @file; -f/--raw-field send the text as is,
+    which is why inlined file content is forwarded as --raw-field: gh
+    never reads an @file there, even when the content itself starts with
+    @). `--input -` means stdin.
+  issue, pr and release commands: --body-file, --notes-file and their -F
+    shorthand ("-" means stdin), on create, edit and comment alike.
+  gh release upload, gh gist create, gh ssh-key add and gh repo deploy-key
+    add take positional file paths the single stdin channel cannot carry:
+    refused outright in both modes.
+  glab api: the same shape as gh api (--input, -F/--field reads @file,
+    -f/--raw-field is literal). glab mr create and glab issue create have
+    no file-reading flag (checked against the glab 1.58 source).
+  glab release upload, glab snippet create, glab ssh-key add and glab
+    repo deploy-key add take positional file paths: refused outright,
+    except a single "-" for ssh-key add, which is the stdin channel.
+
+session mode ("gh-file-args session <gh args...>" or
+"gh-file-args glab-session <glab args...>", run in the session container):
+the named file is read here, the argument becomes "-" and the content is
+forwarded on stdin (one such argument fits stdin; a second is refused),
+then broker-client is exec'd with the rewritten argv and that stdin. A
+value that is already "-" stays: the caller's own stdin is forwarded.
+This helper never returns on success.
+
+broker mode ("gh-file-args broker <gh args...>" / "gh-file-args
+glab-broker <glab args...>", run in the sidecar): a "-" value is captured
+from stdin into the one temp file this helper writes and the argument
+points at it; every other file path is refused, because the wrapper never
+produced it, so a direct broker call cannot point the CLI at the
+credentials. Prints a snippet the stub sources: one line setting tmp
+(empty when nothing was captured), then `set --` with every argument
+shell-quoted. On a refusal nothing is printed and the exit code is 2.
+
+  gh-file-args --test    # self test, for CI
+"""
+import os
+import shlex
+import sys
+import tempfile
+
+# Per-tool tables. gh: api and graphql share the field flags; the body
+# flags of issue, pr and release commands; positional-file subcommands.
+# glab: only api reads files through flags, and its own positional-file
+# subcommands. A command family missing from VALUE_SHORTS passes unknown
+# short bundles through (the api walker handles api itself).
+TOOLS = {
+    "gh": {
+        "api_cmds": {"api", "graphql"},
+        # Long flags outside api whose value names a file ("-": stdin).
+        "body_long": {"--body-file", "--notes-file", "--input"},
+        # Short flags that take a value, per command family, so a bundled
+        # -F is told apart from -F as another flag's attached value
+        # (-bF is --body F).
+        "value_shorts": {
+            "issue": set("RtbFamprBHlT"),
+            "pr": set("RtbFamprBHlT"),
+            "release": set("RtnF"),
+        },
+        "bool_shorts": {
+            "issue": set("ewd"),
+            "pr": set("ewdf"),
+            "release": set("dp"),
+        },
+    },
+    "glab": {
+        "api_cmds": {"api"},
+        "body_long": set(),
+        "value_shorts": {},
+        "bool_shorts": {},
+    },
+}
+
+
+class Refuse(Exception):
+    """Raised for every refusal, so no parse branch can fall through."""
+
+
+def refuse(msg):
+    raise Refuse(msg)
+
+
+def next_value(argv, i, flag):
+    if i + 1 >= len(argv):
+        refuse(f"flag '{flag}' has no value")
+    return argv[i + 1]
+
+
+def read_file(path, flag):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "surrogateescape")
+    except OSError as e:
+        refuse(f"cannot read {flag} {path}: {e}")
+
+
+def positional_tokens(argv):
+    if "--" in argv:
+        k = argv.index("--")
+        return [t for t in argv[:k] if not t.startswith("-")] + argv[k + 1:]
+    return [t for t in argv if not t.startswith("-")]
+
+
+def refuse_positional_files(argv, tool):
+    """The positional-file subcommands: the single stdin channel cannot
+    carry a file list, so they are refused in both modes. Tokens after a
+    bare -- count as positionals too."""
+    toks = positional_tokens(argv)
+    cmd = argv[0] if argv else ""
+    if tool == "gh":
+        if cmd == "release" and "upload" in toks:
+            refuse("gh release upload takes positional file paths; upload "
+                   "the asset with gh api ... --input and the content "
+                   "instead (staff review of PR 99)")
+        for group, sub in (("gist", "create"), ("ssh-key", "add")):
+            if cmd == group and sub in toks:
+                extra = [t for t in toks[toks.index(sub) + 1:] if t != "-"]
+                if extra:
+                    refuse(f"gh {group} {sub} with file arguments cannot "
+                           "carry them across the broker (staff review of "
+                           "PR 99)")
+        if cmd == "repo" and "deploy-key" in toks and "add" in toks:
+            extra = toks[toks.index("add") + 1:]
+            if extra:
+                refuse("gh repo deploy-key add with a key file cannot carry "
+                       "it across the broker (staff review of PR 99)")
+    else:
+        if cmd == "release" and "upload" in toks:
+            refuse("glab release upload takes positional file paths; upload "
+                   "the asset with glab api --input and the content instead "
+                   "(staff review of PR 99)")
+        if cmd == "snippet" and "create" in toks:
+            # Zero positionals means stdin; even "-" would be a filename,
+            # so it is refused too rather than trusted as stdin.
+            k = argv.index("create") if "create" in argv else -1
+            extra = toks[toks.index("create") + 1:]
+            if extra or (k >= 0 and "-" in argv[k + 1:]):
+                refuse("glab snippet create with file arguments cannot "
+                       "carry them across the broker; pipe the content on "
+                       "stdin with no file arguments (staff review of "
+                       "PR 99)")
+        if cmd == "ssh-key" and "add" in toks:
+            # ssh-key add accepts "-" for stdin, the one positional the
+            # stdin channel can carry.
+            extra = [t for t in toks[toks.index("add") + 1:] if t != "-"]
+            if extra:
+                refuse("glab ssh-key add with a key file cannot carry it "
+                       "across the broker; pipe the key on stdin "
+                       "(staff review of PR 99)")
+        if cmd == "repo" and "deploy-key" in toks and "add" in toks:
+            extra = toks[toks.index("add") + 1:]
+            if extra:
+                refuse("glab repo deploy-key add with a key file cannot "
+                       "carry it across the broker (staff review of PR 99)")
+
+
+class Rewriter:
+    """One walk of a CLI argv. Session (broker=False): a file value becomes
+    "-", the content forwarded on stdin (stdin_file holds the path to open,
+    or None to pass the caller's stdin through). Broker (broker=True): a
+    "-" value is captured from stdin to the temp file; any other file
+    value is refused."""
+
+    def __init__(self, broker, tool="gh"):
+        self.broker = broker
+        self.tool = tool
+        self.cfg = TOOLS[tool]
+        self.out = []
+        self.stdin_file = None
+        self.captured = None
+
+    def capture(self):
+        """The forwarded stdin, saved once to the temp file gh reads."""
+        if self.captured is None:
+            with tempfile.NamedTemporaryFile(prefix="gh-file-args-",
+                                             delete=False) as f:
+                f.write(sys.stdin.buffer.read())
+                self.captured = f.name
+        return self.captured
+
+    def body_value(self, val, flag):
+        """One --input / --body-file / --notes-file / -F value outside
+        api: it names a file, or is - for stdin."""
+        if val == "-":
+            if self.broker:
+                self.out.append(self.capture())
+            else:
+                self.out.append("-")  # the caller's own stdin is forwarded
+            return
+        if self.broker:
+            refuse(f"{flag}: in broker mode {self.tool} reads only the file "
+                   "this wrapper wrote (staff review of PR 99)")
+        if self.stdin_file is not None:
+            refuse("only one file argument fits the stdin channel")
+        read_file(val, flag)  # unreadable files are refused, not sent on
+        self.stdin_file = val
+        self.out.append("-")
+
+    def field_value(self, val, flag, lead=None):
+        """One -F/--field value on api: only these read @file. The file's
+        content is inlined as a --raw-field, which gh never reads as
+        @file; -f/--raw-field values are literal and pass through. lead is
+        the bundled bool flags in front of -F, kept when the token is
+        rewritten. Emits the flag token itself, so the caller must not."""
+        key, sep, v = val.partition("=")
+        if not sep or not v.startswith("@"):
+            self.out.extend([flag, val])
+            return
+        if v == "@":
+            refuse(f"{flag} with an empty @file value")
+        if self.broker:
+            refuse(f"{flag} {val}: an @file value in broker mode would "
+                   "read a broker file (staff review of PR 99)")
+        content = read_file(v[1:], flag)
+        if lead:
+            self.out.append(lead)
+        self.out.extend(["--raw-field", f"{key}={content}"])
+
+    def walk(self, argv):
+        cmd = argv[0] if argv else ""
+        api = cmd in self.cfg["api_cmds"]
+        refuse_positional_files(argv, self.tool)
+        i, n, seen_sep = 0, len(argv), False
+        out = self.out
+        while i < n:
+            a = argv[i]
+            if a == "--":
+                seen_sep = True
+                out.append(a)
+                i += 1
+                continue
+            if seen_sep or not a.startswith("-") or a == "-":
+                out.append(a)
+                i += 1
+                continue
+            if a.startswith("--"):
+                flag, eq, val = a.partition("=")
+                if api and flag == "--input":
+                    v = val if eq else next_value(argv, i, flag)
+                    if not eq:
+                        i += 1
+                    out.append("--input")
+                    self.body_value(v, flag)
+                elif api and flag == "--field":
+                    if eq:
+                        self.field_value(val, "--field")
+                    else:
+                        v = next_value(argv, i, flag)
+                        i += 1
+                        self.field_value(v, "--field")
+                elif api and flag == "--raw-field":
+                    # literal text: gh never reads an @file here
+                    out.append(a)
+                    if not eq:
+                        out.append(next_value(argv, i, flag))
+                        i += 1
+                elif not api and flag in self.cfg["body_long"]:
+                    out.append(flag)
+                    if eq:
+                        self.body_value(val, flag)
+                    else:
+                        v = next_value(argv, i, flag)
+                        i += 1
+                        self.body_value(v, flag)
+                elif (self.tool == "glab" and not api
+                      and (flag.endswith("-file") or flag == "--input")):
+                    # glab commands outside api have no file flags in 1.58
+                    # (checked against its source); a file-shaped flag is
+                    # refused rather than trusted to be data.
+                    refuse(f"glab {cmd}: file-shaped flag '{flag}' on a "
+                           "command with no file flags (staff review of "
+                           "PR 99)")
+                else:
+                    out.append(a)
+                i += 1
+                continue
+            skip = self.walk_shorts(argv, i, a, api, cmd)
+            i += 1 + skip
+        return self.out, self.stdin_file
+
+    def walk_shorts(self, argv, i, a, api, cmd):
+        """One short-bundle token. The value shorts of each command family
+        are walked so a bundled -F is found exactly; a bundle the walker
+        cannot read is refused, never misparsed. Returns how many extra
+        argv tokens beyond a were consumed as flag values (0 or 1)."""
+        body_s, out = a[1:], self.out
+        prefix = []
+        j = 0
+        while j < len(body_s):
+            c = body_s[j]
+            rest = body_s[j + 1:]
+            tok = "-" + "".join(prefix) + c
+            lead = "-" + "".join(prefix) if prefix else None
+            if api and c == "F":
+                if rest:
+                    self.field_value(rest[1:] if rest[0] == "=" else rest, tok, lead)
+                    return 0
+                self.field_value(next_value(argv, i, a), tok, lead)
+                return 1
+            if api and c == "f":
+                if rest:
+                    out.append(a)
+                    return 0
+                out.append(tok)
+                out.append(next_value(argv, i, a))
+                return 1
+            if api and c in "XHpqt":
+                if rest:
+                    out.append(a)
+                    return 0
+                out.append(tok)
+                out.append(next_value(argv, i, a))
+                return 1
+            if api and c == "i":
+                prefix.append(c)
+                j += 1
+                continue
+            if api:
+                # Unknown api flag: the whole token passes through, and
+                # the label guard (which runs on the rewritten argv in
+                # broker mode too) refuses unknown api flags itself.
+                out.append(a)
+                return 0
+            if c == "F":
+                out.append(tok)
+                if rest:
+                    self.body_value(rest[1:] if rest[0] == "=" else rest, tok)
+                    return 0
+                self.body_value(next_value(argv, i, a), tok)
+                return 1
+            if c in self.cfg["value_shorts"].get(cmd, set()):
+                if rest:
+                    out.append(a)
+                    return 0
+                out.append(tok)
+                out.append(next_value(argv, i, a))
+                return 1
+            if c in self.cfg["bool_shorts"].get(cmd, set()):
+                prefix.append(c)
+                j += 1
+                continue
+            if cmd not in self.cfg["value_shorts"]:
+                # A command the tables do not know: only a leading -F is
+                # read as a file; anything else bundled passes through.
+                out.append(a)
+                return 0
+            refuse(f"cannot read bundled flag '{a}': use the long form "
+                   "--body-file / --raw-field (staff review of PR 99)")
+
+
+def run_session(argv, tool):
+    new, stdin_file = Rewriter(broker=False, tool=tool).walk(argv)
+    if stdin_file is not None:
+        fd = os.open(stdin_file, os.O_RDONLY)
+        os.dup2(fd, 0)
+        os.close(fd)
+    os.execvp("broker-client", ["broker-client", tool] + new)
+
+
+def run_broker(argv, tool):
+    """Prints the snippet the stub sources: tmp= (the capture, or empty)
+    and `set --` with the rewritten argv."""
+    r = Rewriter(broker=True, tool=tool)
+    new, _ = r.walk(argv)
+    print(f"tmp={shlex.quote(r.captured) if r.captured else ''}")
+    print("set -- " + " ".join(shlex.quote(x) for x in new))
+
+
+MODES = {"session": ("gh", False), "broker": ("gh", True),
+         "glab-session": ("glab", False), "glab-broker": ("glab", True)}
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        return self_test()
+    if len(sys.argv) < 3 or sys.argv[1] not in MODES:
+        print("usage: gh-file-args <session|broker|glab-session|glab-broker> "
+              "<args...>", file=sys.stderr)
+        return 2
+    tool, broker = MODES[sys.argv[1]]
+    try:
+        if broker:
+            run_broker(sys.argv[2:], tool)
+        else:
+            run_session(sys.argv[2:], tool)
+    except Refuse as e:
+        print(f"{tool}: refusing: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def self_test():
+    import subprocess
+    import tempfile
+
+    bad = 0
+
+    def check(argv, broker, want_argv, want_stdin=None, must_refuse=False):
+        nonlocal bad
+        try:
+            got_argv, got_stdin = Rewriter(broker=broker).walk(list(argv))
+        except Refuse as e:
+            if not must_refuse:
+                bad += 1
+                print(f"FAIL {argv} broker={broker}: unexpected refusal: {e}")
+            return
+        if must_refuse:
+            bad += 1
+            print(f"FAIL {argv} broker={broker}: must refuse, got {got_argv}")
+            return
+        if got_argv != want_argv:
+            bad += 1
+            print(f"FAIL {argv} broker={broker}: want {want_argv}, got {got_argv}")
+        if want_stdin is not None and got_stdin != want_stdin:
+            bad += 1
+            print(f"FAIL {argv} broker={broker}: stdin want {want_stdin}, got {got_stdin}")
+
+    with tempfile.TemporaryDirectory() as d:
+        body = os.path.join(d, "body.json")
+        with open(body, "w") as f:
+            f.write('{"title": "x"}')
+        gql = os.path.join(d, "q.graphql")
+        with open(gql, "w") as f:
+            f.write("query { viewer { login } }")
+        at = os.path.join(d, "at.txt")
+        with open(at, "w") as f:
+            f.write("@not-a-file-reference")
+
+        # Session: file arguments become - with the content on stdin.
+        check(["api", "repos/o/r/issues", "--input", body], False,
+              ["api", "repos/o/r/issues", "--input", "-"], want_stdin=body)
+        check(["api", "repos/o/r/issues", f"--input={body}"], False,
+              ["api", "repos/o/r/issues", "--input", "-"], want_stdin=body)
+        check(["api", "repos/o/r/issues", "--input", "-"], False,
+              ["api", "repos/o/r/issues", "--input", "-"], want_stdin=None)
+        # Session: an @file field value is inlined as a --raw-field, so
+        # gh never reads the content as @file, even when it starts with @.
+        gql_content = "query { viewer { login } }"
+        for extra in (["-F", "query=@" + gql], [f"--field=query=@{gql}"],
+                      ["-Fquery=@" + gql]):
+            check(["api", "graphql"] + extra, False,
+                  ["api", "graphql", "--raw-field", "query=" + gql_content])
+        check(["api", "graphql", "-F", "query=@" + at], False,
+              ["api", "graphql", "--raw-field", "query=@not-a-file-reference"])
+        # Session: -f/--raw-field are literal text, never a file read
+        # (staff review of PR 99: `-f body=@decko thanks` was refused).
+        check(["api", "-X", "POST", "repos/o/r/issues", "-f", "body=@decko thanks"], False,
+              ["api", "-X", "POST", "repos/o/r/issues", "-f", "body=@decko thanks"])
+        check(["api", "graphql", "-fquery=@decko thanks"], False,
+              ["api", "graphql", "-fquery=@decko thanks"])
+        # Session: body files on issue, pr, release and comment commands,
+        # long and short, separate, attached and bundled after bools.
+        check(["issue", "comment", "7", "--body-file", body], False,
+              ["issue", "comment", "7", "--body-file", "-"], want_stdin=body)
+        check(["issue", "comment", "7", f"--body-file={body}"], False,
+              ["issue", "comment", "7", "--body-file", "-"], want_stdin=body)
+        check(["issue", "comment", "7", "-F", body], False,
+              ["issue", "comment", "7", "-F", "-"], want_stdin=body)
+        check(["issue", "comment", "7", "-F" + body], False,
+              ["issue", "comment", "7", "-F", "-"], want_stdin=body)
+        check(["pr", "create", "-eF", body, "-t", "x"], False,
+              ["pr", "create", "-eF", "-", "-t", "x"], want_stdin=body)
+        check(["release", "create", "v1", "--notes-file", body], False,
+              ["release", "create", "v1", "--notes-file", "-"], want_stdin=body)
+        check(["release", "create", "v1", "-F", body], False,
+              ["release", "create", "v1", "-F", "-"], want_stdin=body)
+        # -bF is --body F, not a body file: it passes through untouched.
+        check(["pr", "create", "-bF", "-t", "x"], False,
+              ["pr", "create", "-bF", "-t", "x"], want_stdin=None)
+        # Session: only one file argument fits stdin.
+        check(["issue", "comment", "7", "--body-file", body, "--body-file", body],
+              False, None, must_refuse=True)
+        # Session: unreadable files are refused.
+        check(["issue", "comment", "7", "--body-file", "/nonexistent-x"], False,
+              None, must_refuse=True)
+        # Session: positional-file subcommands are refused.
+        check(["release", "upload", "v1", body], False, None, must_refuse=True)
+        check(["release", "-R", "o/r", "upload", "v1", body], False, None, must_refuse=True)
+        check(["gist", "create", body], False, None, must_refuse=True)
+        check(["gist", "create", "-"], False, ["gist", "create", "-"])
+        check(["ssh-key", "add", body], False, None, must_refuse=True)
+        check(["repo", "deploy-key", "add", body, "-t", "x"], False, None, must_refuse=True)
+
+        # Broker: a - value is captured from stdin (one capture, shared by
+        # two slots); any other file path is refused.
+        r = Rewriter(broker=True)
+        r.captured = "/tmp/captured"  # pretend the capture already happened
+        got, _ = r.walk(["api", "repos/o/r/issues", "--input", "-"])
+        if got != ["api", "repos/o/r/issues", "--input", "/tmp/captured"]:
+            bad += 1
+            print(f"FAIL broker --input -: {got}")
+        r = Rewriter(broker=True)
+        r.captured = "/tmp/captured"
+        got, _ = r.walk(["issue", "comment", "7", "--body-file", "-"])
+        if got != ["issue", "comment", "7", "--body-file", "/tmp/captured"]:
+            bad += 1
+            print(f"FAIL broker --body-file -: {got}")
+        check(["api", "repos/o/r/issues", "--input", body], True, None, must_refuse=True)
+        check(["api", "repos/o/r/issues", f"--input={body}"], True, None, must_refuse=True)
+        check(["api", "graphql", "-F", "query=@" + gql], True, None, must_refuse=True)
+        check(["api", "graphql", f"--field=query=@{gql}"], True, None, must_refuse=True)
+        check(["api", "graphql", "-Fquery=@" + gql], True, None, must_refuse=True)
+        # Broker: -f/--raw-field stay literal, so inlined content passes.
+        check(["api", "graphql", "-f", "query=@whatever"], True,
+              ["api", "graphql", "-f", "query=@whatever"])
+        check(["api", "graphql", "--raw-field=query=@whatever"], True,
+              ["api", "graphql", "--raw-field=query=@whatever"])
+        check(["issue", "comment", "7", "--body-file", body], True, None, must_refuse=True)
+        check(["issue", "comment", "7", "--body-file", "/broker-mounted/credential"],
+              True, None, must_refuse=True)
+        check(["release", "create", "v1", "-F", body], True, None, must_refuse=True)
+        check(["release", "upload", "v1", body], True, None, must_refuse=True)
+
+        # glab session: api --input and -F @file, the same shapes as gh.
+        def gcheck(argv, broker, want_argv, want_stdin=None, must_refuse=False):
+            nonlocal bad
+            try:
+                got_argv, got_stdin = Rewriter(broker=broker,
+                                               tool="glab").walk(list(argv))
+            except Refuse as e:
+                if not must_refuse:
+                    bad += 1
+                    print(f"FAIL glab {argv} broker={broker}: "
+                          f"unexpected refusal: {e}")
+                return
+            if must_refuse:
+                bad += 1
+                print(f"FAIL glab {argv} broker={broker}: must refuse")
+                return
+            if got_argv != want_argv:
+                bad += 1
+                print(f"FAIL glab {argv} broker={broker}: "
+                      f"want {want_argv}, got {got_argv}")
+            if want_stdin is not None and got_stdin != want_stdin:
+                bad += 1
+                print(f"FAIL glab {argv} broker={broker}: "
+                      f"stdin want {want_stdin}, got {got_stdin}")
+
+        gcheck(["api", "projects/service%2Fapp-interface/merge_requests",
+                "--input", body], False,
+               ["api", "projects/service%2Fapp-interface/merge_requests",
+                "--input", "-"], want_stdin=body)
+        gcheck(["api", "graphql", "-F", "query=@" + gql], False,
+               ["api", "graphql", "--raw-field", "query=" + gql_content])
+        gcheck(["api", "-f", "body=@decko thanks"], False,
+               ["api", "-f", "body=@decko thanks"])
+        # glab mr create and issue create have no file flags: a file-shaped
+        # flag on them is refused, not passed to glab in the broker.
+        gcheck(["mr", "create", "--body-file", body], False, None,
+               must_refuse=True)
+        gcheck(["issue", "create", f"--input={body}"], False, None,
+               must_refuse=True)
+        # glab positional files: refused; ssh-key add keeps "-" for stdin.
+        gcheck(["release", "upload", "v1.0", "app.tar.gz"], False, None,
+               must_refuse=True)
+        gcheck(["snippet", "create", "note.txt"], False, None,
+               must_refuse=True)
+        gcheck(["snippet", "create", "-"], False, None, must_refuse=True)
+        gcheck(["ssh-key", "add", body], False, None, must_refuse=True)
+        gcheck(["ssh-key", "add", "-"], False, ["ssh-key", "add", "-"])
+        gcheck(["repo", "deploy-key", "add", body], False, None,
+               must_refuse=True)
+        gcheck(["repo", "deploy-key", "list"], False,
+               ["repo", "deploy-key", "list"])
+        # glab broker: file values refused, - captured, raw fields pass.
+        gcheck(["api", "merge_requests", "--input", body], True, None,
+               must_refuse=True)
+        gcheck(["api", "merge_requests", "-F", "query=@" + gql], True, None,
+               must_refuse=True)
+        gcheck(["api", "merge_requests", "-f", "query=@whatever"], True,
+               ["api", "merge_requests", "-f", "query=@whatever"])
+        r = Rewriter(broker=True, tool="glab")
+        r.captured = "/tmp/captured"
+        got, _ = r.walk(["api", "merge_requests", "--input", "-"])
+        if got != ["api", "merge_requests", "--input", "/tmp/captured"]:
+            bad += 1
+            print(f"FAIL glab broker --input -: {got}")
+
+    # The broker snippet is sourceable: it sets tmp and the argv.
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "broker",
+                        "issue", "view", "1"],
+                       capture_output=True, text=True, input="")
+    if p.returncode != 0:
+        bad += 1
+        print(f"FAIL broker snippet run: {p.stderr}")
+    else:
+        lines = p.stdout.splitlines()
+        if lines[0] != "tmp=" or lines[1] != "set -- issue view 1":
+            bad += 1
+            print(f"FAIL broker snippet shape: {p.stdout!r}")
+
+    print(f"gh-file-args self test: {bad} failures")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

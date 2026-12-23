@@ -96,6 +96,36 @@ for a in "$@"; do
       esac ;;
   esac
 done
+
+# File arguments across the broker (staff review of PR 99): oc runs in the
+# broker container, where the credential files are mounted. `get -f <file>`
+# (and --filename) makes oc read a local manifest there, and its parse errors
+# echo the file's content, so -f/--filename is refused on every verb except
+# logs, where -f is follow (a boolean) and --filename does not exist. The
+# o/l/n/c lead letters keep their attached values (namespace, output, label,
+# container), the same split the -s check above uses.
+if [ "$verb" != "logs" ]; then
+  for a in "$@"; do
+    case "$a" in
+      -f|-f=*|--filename|--filename=*)
+        echo "oc-ro: '$a' reads a local file in the broker container; the read verbs take no manifest file (staff review of PR 99)" >&2; exit 2 ;;
+      -[!-]*)
+        short="${a#-}"
+        case "$short" in
+          o*|l*|n*|c*) ;;
+          *f*)
+            echo "oc-ro: '$a' reaches the -f (filename) shorthand; the read verbs take no manifest file (staff review of PR 99)" >&2; exit 2 ;;
+        esac ;;
+    esac
+  done
+else
+  for a in "$@"; do
+    case "$a" in
+      --filename|--filename=*)
+        echo "oc-ro: '$a' reads a local file in the broker container; oc logs has no --filename (staff review of PR 99)" >&2; exit 2 ;;
+    esac
+  done
+fi
 if [ "$verb" = "get" ]; then
   # The first non-flag word after get is the resource type. Secret values must
   # not reach the screen even though RBAC already denies the read: the same

@@ -304,8 +304,11 @@ class TestGhGlabGuards(unittest.TestCase):
     ENV = {**os.environ, "BROKER_MODE": "1", "AGENT_SECRET_DIR": "/nonexistent-ro"}
 
     def run_stub(self, image, tool, *args):
+        # The stubs delegate to gh-file-args in their own bin dir (staff
+        # review of PR 99), the same /usr/local/bin the image bakes.
+        env = dict(self.ENV, PATH=os.path.join(IMAGES, image, "bin") + ":" + self.ENV["PATH"])
         return subprocess.run([os.path.join(IMAGES, image, "bin", tool), *args],
-                              capture_output=True, text=True, env=self.ENV)
+                              capture_output=True, text=True, env=env)
 
     def assert_refused(self, image, tool, *args):
         with self.subTest(image=image, tool=tool, args=args):

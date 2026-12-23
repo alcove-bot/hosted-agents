@@ -14,7 +14,45 @@
 # GH_HOST stays pinned to github.com, so the hosted-pulp-bot token is only
 # ever sent to github.com. The token is read here from the file, never from
 # argv or the caller's environment.
-if [ -z "${BROKER_MODE:-}" ]; then exec broker-client gh "$@"; fi
+#
+# File arguments across the broker (staff review of PR 99): gh runs in the
+# broker container, where the credential files are mounted, so any argument
+# that makes gh read a file there could point it at them (--body-file,
+# --notes-file and their -F shorthand on issue, pr and release commands,
+# --input, an @file value in -F/--field, release upload assets and the
+# like). gh-file-args rewrites every file-reading argument in both paths:
+# the session side reads the file, screens it and forwards its content
+# (--input and the body files as "-" on stdin, an @file field value inlined
+# into a --raw-field, the one form gh never reads as @file); the broker
+# side captures the forwarded stdin to its own temp file and refuses every
+# other file path, so a direct broker call cannot point gh at the
+# credentials. gh release upload, gh gist create, gh ssh-key add and gh
+# repo deploy-key add take positional file paths the stdin channel cannot
+# carry and are refused outright.
+#
+# `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted
+# status, staff review of PR 97, 2026-12-23): a refusal must reach the
+# caller as the guard's own nonzero exit code, never as success.
+if [ -z "${BROKER_MODE:-}" ]; then
+  # Session side: gh-file-args reads the file arguments here (session
+  # files), rewrites them into content over stdin and execs broker-client;
+  # it never returns.
+  exec gh-file-args session "$@"
+fi
+
+# ---- broker side ----
+# gh-file-args captures the forwarded stdin to the temp file it names in
+# tmp, refuses every file argument that is not that temp file, and sets
+# "$@" to the rewritten argv. It prints nothing on a refusal.
+prep="$(mktemp)" || exit 2
+# `|| { rm ...; exit $?; }` would exit with rm's status, not the
+# refusal's (the same shape the staff review of PR 97 fixed), so the
+# status is captured before anything else runs.
+gh-file-args broker "$@" >"$prep"
+rc=$?
+if [ "$rc" -ne 0 ]; then rm -f "$prep"; exit "$rc"; fi
+. "$prep"
+rm -f "$prep"
 
 set -uo pipefail
 # Guard (staff 6880600f): the stub must never hand the token to the
@@ -59,4 +97,12 @@ elif [ -s "$SEC/GH_TOKEN" ]; then export GH_TOKEN="$(cat "$SEC/GH_TOKEN")"
 else echo "gh: no GH_TOKEN at $SEC/GH_TOKEN; GitHub calls have no credentials" >&2; exit 2
 fi
 export GH_HOST="${GH_HOST:-github.com}"
+if [ -n "${tmp:-}" ]; then
+  # The broker-side capture of a forwarded stdin body: gh reads the temp
+  # file, then it is removed (no exec: nothing would run after it).
+  /usr/bin/gh "$@"
+  rc=$?
+  rm -f "$tmp"
+  exit $rc
+fi
 exec /usr/bin/gh "$@"

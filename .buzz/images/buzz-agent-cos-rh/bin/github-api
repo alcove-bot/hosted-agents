@@ -11,9 +11,23 @@
 # /repos/pulp/hosted-agents/pulls). The token from GITHUB_TOKEN_FILE is sent as
 # `Authorization: Bearer`. Everything after PATH is passed to curl, so a request body
 # comes through curl's own args (--data @file or -d '...'), never stdin, since stdin
-# carries the credential config. Extra args are screened first: -v/--verbose/--trace*/
-# --url/-K/--config/--netrc are rejected, since they would dump the Authorization
-# header, send the token to another host, or read curl options from a file.
+# carries the credential config.
+#
+# Extra args are screened with an allowlist, the same shape pulp-api uses: only the
+# data flags (-d/--data, --data-ascii, --data-binary, --data-raw, --json), -H/--header
+# and the silent booleans (-s, -S, -f and their bundles) are accepted, and everything
+# else is refused. That closes curl's whole file-argument class (staff review of PR
+# 99, "file arguments across the broker"): curl runs in the broker container, where
+# the credential files are mounted, so a flag that reads or writes a file there
+# (-F/--form, -T/--upload-file, --cert, --cacert, -b/--cookie, -o/--output, -K and
+# the like) could point at them, and none of them can slip through unlisted.
+#
+# A --data/--data-ascii/--data-binary value that names a file (@file) is read in the
+# SESSION container and inlined as --data-raw, the one data flag curl never reads as
+# @file (trailing newlines are dropped, which curl's own -d does to file contents
+# too, and GitHub's JSON bodies do not need). In broker mode an @file value is
+# refused outright: the only files there are the credentials, and the wrapper
+# forwarded the content already.
 #
 # Examples:
 #   github-api GET /repos/pulp/hosted-agents/pulls?state=open | jq -r '.[].number'
@@ -24,28 +38,78 @@
 # call to the sidecar that alone holds it (broker-client replays exit code and
 # both streams; the CLI surface is unchanged). BROKER_MODE marks the sidecar
 # itself, where the code below runs with the Secret in place.
-if [ -z "${BROKER_MODE:-}" ]; then exec broker-client github-api "$@"; fi
 
 set -euo pipefail
+
+[ $# -ge 2 ] || { echo "usage: github-api <METHOD> <PATH> [curl args...]" >&2; exit 2; }
+method=$1 path=$2; shift 2
+
+# Screen the extra curl args into a rebuilt list. Runs in both containers:
+# the session side also converts @file data values to inline content, the
+# broker side refuses them (the wrapper forwarded the content already).
+newargs=()
+die() { echo "github-api: $1" >&2; exit 2; }
+data_val() {  # $1 = the value, $2 = the flag name for messages
+  case "$1" in
+    @|@-) die "'$2' with '@' or '@-' would read stdin, which carries the credential config" ;;
+    @*)
+      [ -z "${BROKER_MODE:-}" ] || die "'$2' with an @file value in broker mode would read a broker file (staff review of PR 99)"
+      f="${1#@}"
+      [ -r "$f" ] || die "cannot read $2 $f"
+      # $(< ...) drops trailing newlines, the same trimming curl's own
+      # --data applies to file contents.
+      newargs+=(--data-raw "$(cat "$f")") ;;
+    *)
+      # A literal value on a flag that does not read @file is safe as is.
+      newargs+=("--data-raw" "$1") ;;
+  esac
+}
+while [ $# -gt 0 ]; do
+  a="$1"
+  case "$a" in
+    # Data flags, separate-value form.
+    -d|--data|--data-ascii|--data-binary)
+      [ $# -ge 2 ] || die "'$a' needs a value"
+      data_val "$2" "$a"; shift 2 ;;
+    # Data flags, attached or = form (-d@file, -d'{"a":1}', --data=@f, ...).
+    -d?*|--data=?*|--data-ascii=?*|--data-binary=?*)
+      case "$a" in -d*) v="${a#-d}" ;; *) v="${a#*=}" ;; esac
+      data_val "$v" "$a"; shift ;;
+    # --data-raw never reads @file: pass through untouched.
+    --data-raw) [ $# -ge 2 ] || die "'$a' needs a value"; newargs+=("$a" "$2"); shift 2 ;;
+    --data-raw=*) newargs+=("$a"); shift ;;
+    # --json implies the json content type; only its @file form reads a file.
+    --json) [ $# -ge 2 ] || die "'$a' needs a value"
+      case "$2" in
+        @*) die "'$a' with an @file value: use --data @$2 -H 'Content-Type: application/json' instead" ;;
+        *) newargs+=("$a" "$2") ;;
+      esac; shift 2 ;;
+    --json=*)
+      case "${a#--json=}" in
+        @*) die "'$a' with an @file value: use --data and a content-type header instead" ;;
+        *) newargs+=("$a") ;;
+      esac; shift ;;
+    # Headers and silent booleans.
+    -H|--header) [ $# -ge 2 ] || die "'$a' needs a value"; newargs+=("$a" "$2"); shift 2 ;;
+    --header=*) newargs+=("$a"); shift ;;
+    -s|-S|-f|--silent|--show-error|--fail) newargs+=("$a"); shift ;;
+    -[sSf][sSf]|-[sSf][sSf][sSf]) newargs+=("$a"); shift ;;
+    *)
+      # Everything else, including every file-reading and file-writing curl
+      # flag, is refused rather than judged harmless: an allowlist, not a
+      # denylist, so a new flag cannot slip through unlisted.
+      die "refusing curl arg '$a' (allowed: -d/--data* and --json, -H, -s -S -f)" ;;
+  esac
+done
+
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client github-api "$method" "$path" "${newargs[@]}"; fi
+
+# ---- broker side ----
 # The host is fixed here, not taken from the environment, so the token can only ever
 # go to GitHub.
 base=https://api.github.com
 tokfile=${GITHUB_TOKEN_FILE:-/run/secrets/github/token}
 [ -s "$tokfile" ] || { echo "github-api: no token at $tokfile" >&2; exit 2; }
-[ $# -ge 2 ] || { echo "usage: github-api <METHOD> <PATH> [curl args...]" >&2; exit 2; }
-method=$1 path=$2; shift 2
-# Screen the extra curl args before any call runs: these would leak the token (print
-# the Authorization header) or redirect it to another host or a config file.
-for arg in "$@"; do
-  case $arg in
-    --verbose|--trace|--trace-*|--trace=*|--url|--url=*|--config|--config=*|--libcurl*|--netrc*)
-      echo "github-api: refusing curl arg $arg" >&2; exit 2 ;;
-    --*) ;;
-    # Short options can be bundled (-sv, -Kfile): refuse any containing v or K.
-    -*v*|-*K*)
-      echo "github-api: refusing curl arg $arg" >&2; exit 2 ;;
-  esac
-done
 case $path in
   /*) url="$base$path" ;;
   *)  url="$base/$path" ;;
@@ -57,4 +121,4 @@ auth() { printf '%s = "%s"\n' "$1" "$2"; }
   auth header "Accept: application/vnd.github+json"
   auth header "X-GitHub-Api-Version: 2022-11-28"
   auth header "User-Agent: cos-rh"
-} | exec curl -sS -K - -X "$method" "$url" "$@"
+} | exec curl -sS -K - -X "$method" "$url" "${newargs[@]}"

@@ -55,9 +55,18 @@ class ForwardingTest(unittest.TestCase):
 
     def test_pulpbot(self):
         for name in ("sumo-search", "cloudwatch-logs", "pulp-api", "gabi-query",
-                     "reach-selftest", "rds-pi", "oc-ro", "gh", "glitchtip"):
+                     "reach-selftest", "rds-pi", "oc-ro", "glitchtip"):
             self.check("buzz-agent-pulpbot", name)
         self.check("buzz-agent-pulpbot", "jira-mcp", stdio=True)
+        # gh and glab delegate their broker forward to gh-file-args (staff
+        # review of PR 99), so their forwarding invariant moves there.
+        for name in ("gh", "glab"):
+            src, path = wrapper("buzz-agent-pulpbot", name)
+            self.assertIn("BROKER_MODE", src, path)
+            self.assertLess(src.index("BROKER_MODE"), src.index("/run/secrets"), path)
+        fsrc, fpath = wrapper("buzz-agent-pulpbot", "gh-file-args")
+        self.assertIn("broker-client", fsrc, fpath)
+        self.assertNotIn("/run/secrets", fsrc, fpath)
         # jira-selftest is python; its guard execs broker-client too.
         src, path = wrapper("buzz-agent-pulpbot", "jira-selftest")
         self.assertIn('os.execvp("broker-client"', src, path)
@@ -65,16 +74,27 @@ class ForwardingTest(unittest.TestCase):
 
     def test_experiments_rh(self):
         for name in ("sumo-search", "cloudwatch-logs", "clearance-watch",
-                     "rds-pi", "oc-ro", "gh"):
+                     "rds-pi", "oc-ro"):
             self.check("buzz-agent-experiments-rh", name)
         self.check("buzz-agent-experiments-rh", "jira-mcp", stdio=True)
+        for name in ("gh", "glab"):
+            src, path = wrapper("buzz-agent-experiments-rh", name)
+            self.assertIn("BROKER_MODE", src, path)
+            self.assertLess(src.index("BROKER_MODE"), src.index("/run/secrets"), path)
+        fsrc, fpath = wrapper("buzz-agent-experiments-rh", "gh-file-args")
+        self.assertIn("broker-client", fsrc, fpath)
+        self.assertNotIn("/run/secrets", fsrc, fpath)
         src, path = wrapper("buzz-agent-experiments-rh", "jira-selftest")
         self.assertIn('os.execvp("broker-client"', src, path)
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_alcove_dev(self):
-        for name in ("glab", "alcove", "oc-ro"):
+        for name in ("alcove", "oc-ro"):
             self.check("buzz-agent-alcove-dev", name)
+        # glab delegates its broker forward to gh-file-args, the same as gh.
+        src, path = wrapper("buzz-agent-alcove-dev", "glab")
+        self.assertIn("BROKER_MODE", src, path)
+        self.assertLess(src.index("BROKER_MODE"), src.index("/run/secrets"), path)
         # gh delegates its broker forward to gh-file-args (staff review of
         # PR 99), so the forwarding invariant moves there: the helper execs
         # broker-client and touches no secret path itself.
@@ -124,7 +144,9 @@ class ForwardingTest(unittest.TestCase):
             src, path = wrapper(image, "gh")
             self.assertIn("BROKER_MODE", src, path)
             guard = src.index("BROKER_MODE")
-            fwd = src.index("broker-client")
+            # The forward is delegated to gh-file-args (staff review of
+            # PR 99), which execs broker-client itself.
+            fwd = src.index("exec gh-file-args session")
             self.assertLess(guard, fwd, f"{path}: the guard must come first")
             # The sidecar path runs the real gh and reads the token only
             # after BROKER_MODE is set, pinned to github.com.
@@ -132,6 +154,10 @@ class ForwardingTest(unittest.TestCase):
             self.assertLess(guard, src.index("/usr/bin/gh"), path)
             self.assertLess(fwd, src.index("$SEC/GH_TOKEN"), path)
             self.assertIn("GH_HOST", src, path)
+        # The stubs of the two non-alcove images are the same file.
+        a, _ = wrapper("buzz-agent-pulpbot", "gh")
+        b, _ = wrapper("buzz-agent-experiments-rh", "gh")
+        self.assertEqual(a, b, "the pulpbot and experiments-rh gh stubs must not drift")
 
     def test_alcove_dev_gh_refuses_trigger_labels_before_the_forward(self):
         # staff 3b66fbde: adding a trigger label starts a .alcove/ agent, and
@@ -417,10 +443,148 @@ class ForwardingTest(unittest.TestCase):
                 self.assertNotIn("forwarded", p.stdout, f"{argv}: a refusal must not forward")
 
     def test_gh_file_args_self_test(self):
+        # The helper is one file carried by three images; run the self test
+        # once and hold the copies identical so they cannot drift.
         p = subprocess.run(["python3", os.path.join(ALCOVE_BIN, "gh-file-args"), "--test"],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("0 failures", p.stdout)
+        ref = open(os.path.join(ALCOVE_BIN, "gh-file-args")).read()
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            with open(os.path.join(IMAGES, image, "bin", "gh-file-args")) as f:
+                self.assertEqual(f.read(), ref,
+                                 f"{image}/bin/gh-file-args must match the alcove-dev copy")
+
+    def test_pulpbot_gh_and_glab_stub_file_args(self):
+        # The pulpbot and experiments-rh gh and glab stubs now share the
+        # alcove-dev file-argument machinery (staff review of PR 99): the
+        # session side reads the file and forwards its content, the broker
+        # side refuses every file argument. Exercised on the pulpbot copy;
+        # the drift tests above hold the others equal.
+        for tool in ("gh", "glab"):
+            stub = os.path.join(IMAGES, "buzz-agent-pulpbot", "bin", tool)
+            with tempfile.TemporaryDirectory() as d:
+                body = os.path.join(d, "body.json")
+                with open(body, "w") as f:
+                    f.write('{"title": "x"}')
+                argv_file = os.path.join(d, "argv.log")
+                stdin_file = os.path.join(d, "stdin.log")
+                broker = os.path.join(d, "broker-client")
+                with open(broker, "w") as f:
+                    f.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_LOG"\ncat > "$STDIN_LOG"\n'
+                            'echo forwarded\nexit 0\n')
+                os.chmod(broker, 0o755)
+                env = dict(os.environ,
+                           PATH=d + ":" + os.path.dirname(stub) + ":" + os.environ["PATH"],
+                           ARGV_LOG=argv_file, STDIN_LOG=stdin_file)
+                p = subprocess.run([stub, "api", "x", "--input", body],
+                                   capture_output=True, text=True, env=env, input="")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("forwarded", p.stdout)
+                argv = open(argv_file).read().splitlines()
+                self.assertIn("--input", argv)
+                self.assertEqual(argv[argv.index("--input") + 1], "-")
+                self.assertEqual(open(stdin_file).read().strip(), '{"title": "x"}')
+                # Broker mode refuses every file argument the wrapper did
+                # not write itself, before the token is ever read.
+                envb = dict(env, BROKER_MODE="1")
+                body_cmds = ([["issue", "comment", "7", "--body-file", body]] if tool == "gh"
+                             else [["mr", "create", "--body-file", body]])
+                for argv_ in (
+                    [["api", "x", "--input", body],
+                     ["api", "graphql", "-F", "query=@" + body],
+                     ["release", "upload", "v1", "asset.zip"]] + body_cmds
+                ):
+                    p = subprocess.run([stub, *argv_], capture_output=True, text=True,
+                                       env=envb, input="")
+                    self.assertEqual(p.returncode, 2, f"{tool} {argv_}: must refuse")
+                    self.assertIn("PR 99", p.stderr, f"{tool} {argv_}: names the review")
+                    token_name = "GH_TOKEN" if tool == "gh" else "GITLAB_TOKEN"
+                    self.assertNotIn(token_name, p.stderr, f"{tool} {argv_}: refusal comes first")
+
+    def test_aws_and_oc_ro_wrappers_refuse_broker_file_args(self):
+        # File arguments across the broker (staff review of PR 99): these
+        # wrappers run their client in the broker container, where the
+        # credential files are mounted, so a flag that makes it read a file
+        # there is refused before the credential is ever read.
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            env = dict(os.environ, BROKER_MODE="1")
+            oc = os.path.join(IMAGES, image, "bin", "oc-ro")
+            for argv in (
+                ["pulp-prod", "get", "-f", "/tmp/x.yaml"],
+                ["pulp-prod", "get", "--filename", "/tmp/x.yaml"],
+                ["pulp-prod", "logs", "--filename", "x"],
+            ):
+                p = subprocess.run([oc, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+                self.assertIn("PR 99", p.stderr, f"{image} {argv}: names the review")
+            # logs -f is follow, a boolean, and stays open (the run below
+            # stops at the missing token, which is not a refusal).
+            p = subprocess.run([oc, "pulp-prod", "logs", "-f", "pod/x"],
+                               capture_output=True, text=True, env=env, input="")
+            self.assertNotIn("PR 99", p.stderr, "logs -f is follow, not a filename")
+            cw = os.path.join(IMAGES, image, "bin", "cloudwatch-logs")
+            for argv in (
+                ["describe-log-groups", "--cli-input-json", "file:///x"],
+                ["describe-log-groups", "--cli-input-json=file:///x"],
+            ):
+                p = subprocess.run([cw, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+                self.assertIn("PR 99", p.stderr, f"{image} {argv}: names the review")
+            for argv in (
+                ["describe-log-groups", "--endpoint-url", "https://x"],
+                ["describe-log-groups", "--profile", "x"],
+            ):
+                p = subprocess.run([cw, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+            rds = os.path.join(IMAGES, image, "bin", "rds-pi")
+            p = subprocess.run([rds, "prod", "rds", "describe-db-instances",
+                                "--cli-input-json", "file:///x"],
+                               capture_output=True, text=True, env=env, input="")
+            self.assertEqual(p.returncode, 2, "rds-pi --cli-input-json must refuse")
+            self.assertIn("PR 99", p.stderr)
+
+    def test_github_api_screens_curl_file_args(self):
+        # github-api passes extra args to curl in the broker container, so
+        # its allowlist closes curl's file-argument class (staff review of
+        # PR 99): a --data @file is inlined in the session and refused in
+        # the broker, and every other file-reading flag never reaches curl.
+        stub = os.path.join(IMAGES, "buzz-agent-cos-rh", "bin", "github-api")
+        with tempfile.TemporaryDirectory() as d:
+            body = os.path.join(d, "pr.json")
+            with open(body, "w") as f:
+                f.write('{"title": "x"}\n')
+            broker = os.path.join(d, "broker-client")
+            with open(broker, "w") as f:
+                f.write('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            os.chmod(broker, 0o755)
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+            p = subprocess.run([stub, "POST", "/repos/pulp/x/pulls", "--data", "@" + body],
+                               capture_output=True, text=True, env=env, input="")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("--data-raw", p.stdout.splitlines())
+            self.assertIn('{"title": "x"}', p.stdout)
+            self.assertNotIn("@" + body, p.stdout)
+            for extra in (
+                ["-F", "f=@/run/secrets/github/token"],
+                ["-T", "/run/secrets/github/token"],
+                ["-o", "/run/secrets/github/token"],
+                ["--cacert", "/x"],
+                ["-b", "/x"],
+                ["--data", "@-"],
+            ):
+                p = subprocess.run([stub, "POST", "/x", *extra],
+                                   capture_output=True, text=True, env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{extra}: must refuse")
+                self.assertNotIn("/run/secrets", p.stdout + p.stderr)
+            envb = dict(env, BROKER_MODE="1")
+            p = subprocess.run([stub, "POST", "/x", "--data", "@" + body],
+                               capture_output=True, text=True, env=envb, input="")
+            self.assertEqual(p.returncode, 2, "broker mode must refuse an @file value")
+            self.assertIn("PR 99", p.stderr)
 
     def test_gh_stub_broker_side_screens_forwarded_stdin(self):
         # The broker side captures the stdin the session forwarded as
@@ -500,17 +664,26 @@ class ForwardingTest(unittest.TestCase):
 
 
     def test_glab_stubs(self):
+        a = None
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
             src, path = wrapper(image, "glab")
+            if a is None:
+                a = src
+            else:
+                self.assertEqual(a, src, "the glab stubs must not drift between images")
             self.assertIn("BROKER_MODE", src, path)
             guard = src.index("BROKER_MODE")
-            fwd = src.index("exec broker-client")
+            # The forward is delegated to gh-file-args (staff review of
+            # PR 99), which execs broker-client itself.
+            fwd = src.index("exec gh-file-args glab-session")
             self.assertLess(guard, fwd, f"{path}: the guard must come first")
             # The sidecar path runs the real glab, not the stub, and reads the
             # token only after BROKER_MODE is set.
             self.assertIn("exec /usr/bin/glab", src, path)
             self.assertLess(guard, src.index("/usr/bin/glab"), path)
             self.assertLess(fwd, src.index("$SEC/GITLAB_TOKEN"), path)
+            fsrc, fpath = wrapper(image, "gh-file-args")
+            self.assertIn("glab-broker", fsrc, fpath)
 
     def test_broker_start_exports_auth_tag(self):
         with open(os.path.join(IMAGES, "agent-base", "broker-start")) as f:
