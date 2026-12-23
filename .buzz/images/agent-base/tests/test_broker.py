@@ -99,6 +99,24 @@ class ExecTest(unittest.TestCase):
             self.call("cat", ["-n"] * 300)
         self.assertEqual(ctx.exception.code, 413)
 
+    def test_exec_runs_in_empty_broker_private_dir(self):
+        # gh, glab and git resolve a repo and its .git/config from the
+        # working directory (staff review of PR 100, second round): every
+        # exec must start in the server's empty 0700 work dir, not the
+        # directory the server itself was started in, so a .git/config
+        # planted there (if one ever could be) changes nothing.
+        self.server.stop()
+        self.server = ServerThread(tools=("pwd",))
+        self.server.start()
+        client_mod.PORT = self.server.port
+        r = self.call("pwd", [])
+        self.assertEqual(r["exit"], 0)
+        d = base64.b64decode(r["stdout"]).decode().strip()
+        self.assertNotEqual(d, os.getcwd(), "tools must not run in the server's own cwd")
+        self.assertNotEqual(d, os.environ.get("HOME", ""), "tools must not run in HOME")
+        self.assertEqual(os.listdir(d), [], "the tool work dir must be empty")
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, "only the broker UID can enter the work dir")
+
     def test_client_env_not_inherited(self):
         # The wrapper runs with the server's environment, never the caller's:
         # this request "exports" nothing (there is no env field at all), and a
@@ -172,6 +190,56 @@ class SpawnTest(unittest.TestCase):
                 break
         self.assertIn((1, b""), frames)
         self.assertIn((3, (0).to_bytes(4, "big")), frames)
+        conn.close()
+
+    def test_spawn_runs_in_the_same_empty_work_dir(self):
+        # The same cwd rule for spawned stdio tools (jira-mcp and friends):
+        # the process starts in the server's empty work dir, not the
+        # server's own cwd (staff review of PR 100, second round).
+        self.server.stop()
+        self.server = ServerThread(tools=("pwd",))
+        self.server.start()
+        client_mod.PORT = self.server.port
+        body = json.dumps({"tool": "pwd"}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.port}/spawn", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as resp:
+            port = json.loads(resp.read())["port"]
+
+        import socket
+        conn = socket.create_connection(("127.0.0.1", port))
+
+        def recv_exact(n):
+            buf = b""
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                self.assertTrue(chunk)
+                buf += chunk
+            return buf
+
+        # stdin EOF first: pwd never reads stdin, and the relay sends its
+        # exit frame only after it. The frame order between the pwd line
+        # and the stream EOFs is the relay threads' scheduling, not a
+        # contract, so collect frames until the exit frame and check the
+        # pwd line wherever it arrives.
+        conn.sendall(bytes([0]) + (0).to_bytes(4, "big"))
+        frames = []
+        d = None
+        while True:
+            h = recv_exact(5)
+            ch, ln = h[0], int.from_bytes(h[1:], "big")
+            payload = recv_exact(ln) if ln else b""
+            frames.append((ch, payload))
+            if ch == 1 and ln and d is None:
+                d = payload.decode().strip()
+            if ch == 3:
+                break
+        self.assertIsNotNone(d, "pwd's stdout line must arrive before the exit frame")
+        self.assertNotEqual(d, os.getcwd(), "spawned tools must not run in the server's own cwd")
+        self.assertEqual(os.listdir(d), [], "the spawn work dir must be empty")
+        self.assertIn((1, b""), frames, "pwd's stdout EOF frame must arrive")
+        self.assertEqual(frames[-1][0], 3, "the exit frame is last")
         conn.close()
 
     def test_spawn_not_allowlisted(self):

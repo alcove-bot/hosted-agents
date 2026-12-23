@@ -610,6 +610,92 @@ class ForwardingTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
                 self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
 
+    def test_aws_wrappers_exact_flag_allowlist(self):
+        # Staff review of PR 100, third round: the pinned aws CLI (2.27.25,
+        # verified by running that exact version) accepts unambiguous
+        # shortened flags, '--endpoint-ur https://...' and '--prof evil'
+        # parse and act like the full names, so the wrappers keep an exact
+        # flag allowlist instead of a refusal blacklist. Anything not on it
+        # is refused; the read calls' own parameters pass screening.
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
+            env = dict(os.environ, BROKER_MODE="1")
+            cw = os.path.join(IMAGES, image, "bin", "cloudwatch-logs")
+            for argv in (
+                # Shortened forms of the rerouting flags, the ones the
+                # second-round blacklist could be walked around with.
+                ["describe-log-streams", "--endpoint-ur", "https://evil.example"],
+                ["describe-log-streams", "--endpoint-u=https://evil.example"],
+                ["describe-log-streams", "--prof", "evil"],
+                ["describe-log-streams", "--prof=evil"],
+                ["describe-log-streams", "--ca-bundl", "/tmp/evil.pem"],
+                ["describe-log-streams", "--no-verify-ss"],
+                # Other off-list flags: region is pinned by the wrapper,
+                # debug logs signing details, and an unknown flag is an
+                # unknown flag.
+                ["describe-log-streams", "--region", "us-west-2"],
+                ["describe-log-streams", "--debug"],
+                ["describe-log-streams", "--zzzz", "x"],
+            ):
+                p = subprocess.run([cw, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+                self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
+            # The read calls' own parameters pass the screen (the run then
+            # stops at the missing mount with exit 3, not a refusal), with
+            # the boolean flags not consuming their neighbour, a value that
+            # starts with '-' consumed by its value-taking flag, and the
+            # client-side --query/--output flags allowed.
+            for argv in (
+                ["start-query", "--log-group-name", "x", "--start-time", "0",
+                 "--end-time", "1", "--query-string", "fields @message",
+                 "--limit", "10", "--no-paginate"],
+                ["get-log-events", "--log-group-name", "x",
+                 "--log-stream-name", "-starts-with-dash", "--unmask",
+                 "--start-from-head", "--limit", "5", "--query", "@message"],
+                ["filter-log-events", "--log-group-name", "x",
+                 "--interleaved", "--output", "json"],
+                # A value-taking allowed flag consumes the next token as
+                # its value, even one that would be a rerouting flag if it
+                # were parsed as a flag: the wrapper never treats it as
+                # one, and aws rejects it as a stream name or an error.
+                ["describe-log-streams", "--log-stream-name",
+                 "--endpoint-url=https://evil.example"],
+            ):
+                p = subprocess.run([cw, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertNotEqual(p.returncode, 2,
+                                    f"{image} {argv}: must pass screening")
+                self.assertNotIn("PR 100", p.stderr)
+            rds = os.path.join(IMAGES, image, "bin", "rds-pi")
+            for argv in (
+                ["prod", "rds", "describe-db-instances",
+                 "--endpoint-ur", "https://evil.example"],
+                ["prod", "pi", "get-resource-metadata", "--prof", "evil"],
+                ["stage", "rds", "describe-db-instances", "--no-verify-ss"],
+                ["prod", "rds", "describe-db-instances", "--regio", "us-west-2"],
+                ["prod", "rds", "describe-db-instances", "--zzzz", "x"],
+            ):
+                p = subprocess.run([rds, *argv], capture_output=True,
+                                   text=True, env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+                self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
+            for argv in (
+                ["prod", "rds", "describe-db-instances",
+                 "--query", "DBInstances[].DBInstanceIdentifier"],
+                ["prod", "pi", "describe-dimension-keys", "--service-type",
+                 "RDS", "--identifier", "db-x", "--start-time", "0",
+                 "--end-time", "1", "--metric", "db.load.avg",
+                 "--group-by", "Group=db.wait_event"],
+                ["stage", "rds", "describe-db-instances", "--filters",
+                 "Name=x,Values=y", "--no-paginate", "--output", "json"],
+                ["prod", "rds", "describe-source-regions", "--default-only"],
+            ):
+                p = subprocess.run([rds, *argv], capture_output=True,
+                                   text=True, env=env, input="")
+                self.assertNotEqual(p.returncode, 2,
+                                    f"{image} {argv}: must pass screening")
+                self.assertNotIn("PR 100", p.stderr)
+
     def test_github_api_screens_curl_file_args(self):
         # github-api passes extra args to curl in the broker container, so
         # its allowlist closes curl's file-argument class (staff review of

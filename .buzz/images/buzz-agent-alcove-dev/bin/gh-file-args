@@ -249,7 +249,10 @@ _GH = {
 # api --config dropped per 6e04f412, the four broken invocations dropped
 # per aec27346; unions with experiments-rh's and alcove-dev's reports).
 # glab auth and config stay off the table: the review says no auth, and a
-# token install belongs to the broker, not to a glab call.
+# token install belongs to the broker, not to a glab call. mr checkout is
+# off the table too (staff review of PR 100, second round): it has no use
+# in the broker, and it runs git against the ambient directory, so it is
+# refused like any unknown subcommand.
 _GL = {
     ("api",): _cmd(
         ["input", "field", "fields", "raw-field", "method", "header",
@@ -274,7 +277,6 @@ _GL = {
                          "Rm"),
     ("mr", "diff"): _cmd(["repo"], ["repo"], "R", "R"),
     ("mr", "diffs"): _cmd(["repo", "raw"], ["repo"], "R", "R"),
-    ("mr", "checkout"): _cmd([], [], "", ""),
     ("mr", "rebase"): _cmd(["repo"], ["repo"], "R", "R"),
     ("mr", "update"): _cmd(["repo", "description"], ["repo", "description"],
                            "R", "R"),
