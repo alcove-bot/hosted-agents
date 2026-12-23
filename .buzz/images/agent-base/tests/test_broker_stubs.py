@@ -9,6 +9,7 @@
 # gh-label-guard bypasses, the alcove run guard, the whole alcove-gate twice
 # against stubbed gh, glab, oc-ro and buzz, and goal-yes's yes checks
 # (staff review of PR 97, 2026-12-23). Nothing here reads a secret.
+import atexit
 import importlib.machinery
 import importlib.util
 import hashlib
@@ -23,6 +24,30 @@ import unittest
 import unittest.mock
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ALCOVE_BIN = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin")
+
+# The bin/ scripts run by these tests are 100644 in git; the Containerfiles
+# chmod 0755 them into /usr/local/bin at build time, so the tests do the same
+# here: each image's bin/ is copied into a temp tree, every file chmod 0755,
+# and everything below runs from that copy, matching the built image (staff
+# review of PR 100, fourth round).
+IMAGES_SRC = IMAGES
+EXEC_ROOT = tempfile.mkdtemp(prefix="broker-stub-bin-")
+for _image in ("agent-base", "buzz-agent-alcove-dev", "buzz-agent-auditor-rh",
+               "buzz-agent-cos-rh", "buzz-agent-experiments-rh", "buzz-agent-pulpbot"):
+    if _image == "agent-base":
+        os.makedirs(os.path.join(EXEC_ROOT, _image))
+        for _name in ("broker-start", "git-credential-broker"):
+            shutil.copy(os.path.join(IMAGES_SRC, _image, _name),
+                        os.path.join(EXEC_ROOT, _image, _name))
+        continue
+    shutil.copytree(os.path.join(IMAGES_SRC, _image, "bin"),
+                    os.path.join(EXEC_ROOT, _image, "bin"))
+    for _dir, _, _files in os.walk(os.path.join(EXEC_ROOT, _image, "bin")):
+        for _name in _files:
+            os.chmod(os.path.join(_dir, _name), 0o755)
+atexit.register(shutil.rmtree, EXEC_ROOT, ignore_errors=True)
+IMAGES = EXEC_ROOT
 ALCOVE_BIN = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin")
 
 
