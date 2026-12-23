@@ -41,6 +41,15 @@ for a in "$@"; do
   esac
 done
 echo "verb=${pos[0]} args=${pos[*]:1}"
+if [ "${pos[0]}" = "describe" ]; then
+  echo "    Environment:"
+  echo "      LLM_BEARER:       fake-llm-bearer-token-987"
+  echo "      EMPTY_VAL:"
+  echo "      lower_late:       leak-me-lowercase"
+  echo "      multi word continuation of the value"
+  echo "    Mounts:"
+  echo "      gitlab_token: raw-remaining-value-555"
+fi
 if [ -n "$kc" ] && [ -s "$kc" ]; then
   echo "KUBECONFIG=read"
   tok=$(sed -n 's/^ *token: //p' "$kc")
@@ -171,6 +180,10 @@ class TestROWrappers(unittest.TestCase):
                 (("pulp-prod", "get", "pods", "--debug"), "debug flag"),
                 (("pulp-prod", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
                 (("pulp-prod", "get", "secrets", "-o=json"), "get secrets -o json"),
+                (("pulp-prod", "get", "pods", "-o", "yaml"), "get pods -o yaml (pod env values)"),
+                (("pulp-prod", "get", "pods", "-o=json"), "get pods -o json"),
+                (("pulp-prod", "get", "deployment", "x", "-o", "jsonpath={.spec}"), "get deployment -o jsonpath"),
+                (("pulp-prod", "get", "pods", "--output", "yaml"), "get pods --output yaml"),
                 (("pulp-prod", "get", "secret", "x", "-ojsonpath={.data}"), "get secret -ojsonpath attached"),
                 (("pulp-prod", "get", "secret/x", "--output", "jsonpath={.data}"), "get secret jsonpath"),
                 (("pulp-prod", "get", "pods", "--server", "https://evil.example"), "server flag"),
@@ -210,12 +223,14 @@ class TestROWrappers(unittest.TestCase):
         self.assertIn("NS=pulp-prod", proc.stdout)
 
     def test_oc_ro_value_taking_shorthands_still_pass(self):
-        # pflag attached values that do not touch the server flag.
+        # pflag attached values that do not touch the server flag. pods is a
+        # workload object, so its -o forms are refused above; namespaces
+        # carries no env values.
         for args in (
-            ("pulp-prod", "get", "pods", "-ojsonpath={.status}"),
+            ("pulp-prod", "get", "namespaces", "-ojsonpath={.status}"),
             ("pulp-prod", "get", "pods", "-lapp=x"),
             ("pulp-prod", "get", "pods", "-l", "app=x"),
-            ("pulp-prod", "get", "pods", "-npulp-prod", "-ojsonpath={.status}"),
+            ("pulp-prod", "get", "namespaces", "-npulp-prod", "-ojsonpath={.status}"),
         ):
             with self.subTest(args=args):
                 proc = self.oc(*args)
@@ -235,6 +250,21 @@ class TestROWrappers(unittest.TestCase):
                     self.assertIn(f"NS={ns}", proc.stdout)
                     self.assert_no_secret(proc, self.fakes[name])
 
+    def test_oc_ro_describe_redacts_env_values(self):
+        # describe output carries container Environment values; the wrapper
+        # redacts them on the way out (alcove-dev bench c5b90c57, 2026-12-23).
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
+            with self.subTest(image=image):
+                cluster = "pulp-stage-rosa" if image == "buzz-agent-alcove-dev" else "pulp-prod"
+                proc = self.oc(cluster, "describe", "pod", "x", image=image)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("verb=describe args=pod x", proc.stdout)
+                self.assertIn("LLM_BEARER: <redacted>", proc.stdout)
+                self.assertIn("lower_late: <redacted>", proc.stdout)
+                self.assertIn("gitlab_token: raw-remaining-value-555", proc.stdout)
+                self.assert_no_secret(proc, "fake-llm-bearer-token-987", "multi word continuation",
+                                       "leak-me-lowercase")
+
     def test_oc_ro_alcove_dev_single_cluster(self):
         # alcove-dev's oc-ro carries only the hcmais01ue1 staging token
         # (staff 0f069e98): the four Pulp cluster names are refused before
@@ -246,6 +276,7 @@ class TestROWrappers(unittest.TestCase):
             (("pulp-stage-rosa",), "no verb"),
             (("pulp-stage-rosa", "delete", "pod", "x"), "delete verb"),
             (("pulp-stage-rosa", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
+            (("pulp-stage-rosa", "get", "pods", "-o", "yaml"), "get pods -o yaml (pod env values)"),
             (("pulp-stage-rosa", "get", "pods", "--server", "https://evil.example"), "server flag"),
             (("pulp-stage-rosa", "get", "pods", "-s", "https://evil.example"), "-s flag"),
             (("pulp-stage-rosa", "get", "pods", "--token", "sha256~stolen"), "token flag"),
