@@ -75,13 +75,15 @@ shift 3
 for a in "$@"; do
   case "$a" in
     --debug) echo "rds-pi: --debug logs request signing details; not allowed" >&2; exit 2 ;;
-    # File arguments across the broker (staff review of PR 99): aws runs in
-    # the broker container, where the credential files are mounted, so an
-    # argument that makes it read a file there could point it at them.
-    # --cli-input-json reads a params file in place of the flags; these
-    # read-only calls take their parameters as flags, so it is no loss.
-    --cli-input-json|--cli-input-json=*)
-      echo "rds-pi: '$a' reads a file; pass the parameters as flags instead (staff review of PR 99)" >&2; exit 2 ;;
+    # File arguments across the broker (staff review of PR 99, tightened in
+    # PR 100): aws runs in the broker container, where the credential files
+    # are mounted, so an argument that makes it read a file there could
+    # point it at them. Every --cli-input-* flag reads a params file in
+    # place of the flags, and any value starting with file:// or fileb://
+    # makes the aws CLI read that file; these read-only calls take their
+    # parameters as inline flags, so none of it is a loss.
+    --cli-input-*)
+      echo "rds-pi: '$a' reads a file; pass the parameters as flags instead (staff review of PR 100)" >&2; exit 2 ;;
     # A custom endpoint or profile receives signed requests carrying the
     # access key ID, and --ca-bundle/--no-verify-ssl would let that endpoint
     # impersonate the real one; all in both --flag=value and --flag value
@@ -91,6 +93,15 @@ for a in "$@"; do
     --ca-bundle|--ca-bundle=*|\
     --no-verify-ssl)
       echo "rds-pi: '$a' reroutes the signed request or its TLS trust; not allowed" >&2; exit 2 ;;
+  esac
+  # The aws CLI reads a file for any parameter value that starts with
+  # file:// or fileb:// (--identifier file://<secret>, --cli-input-yaml
+  # file://..., the shorthand Values@=file://...), and an API error can
+  # print the value back. Refuse any argument containing either prefix,
+  # whatever flag carries it (staff review of PR 100).
+  case "$a" in
+    *file://*|*fileb://*)
+      echo "rds-pi: '$a' makes aws read a broker file; pass the value inline instead (staff review of PR 100)" >&2; exit 2 ;;
   esac
 done
 

@@ -210,6 +210,18 @@ class TestROWrappers(unittest.TestCase):
                 (("pulp-prod", "get", "pods", "--certificate-authority=/tmp/evil.pem"), "ca= flag"),
                 (("pulp-prod", "get", "pods", "--tls-server-name", "evil.example"), "tls-server-name flag"),
                 (("pulp-prod", "get", "pods", "--tls-server-name=evil.example"), "tls-server-name= flag"),
+                # staff d3064931: the corrected per-verb table; anything not
+                # on it is refused, transcript use or not.
+                (("pulp-prod", "describe", "pod", "x", "--show-events"), "describe --show-events off the table"),
+                (("pulp-prod", "logs", "pod", "x", "--limit-bytes", "1024"), "logs --limit-bytes off the table"),
+                (("pulp-prod", "events", "--watch"), "events --watch off the table"),
+                (("pulp-prod", "get", "pods", "-o", "custom-columns-file=x"), "custom-columns-file output"),
+                (("pulp-prod", "get", "pods", "-o", "go-template-file=x"), "go-template-file output"),
+                (("pulp-prod", "get", "pods", "--template", "x"), "--template flag"),
+                (("pulp-prod", "get", "pods", "-k", "x"), "-k kustomize"),
+                (("pulp-prod", "get", "pods", "-n", "kube-system"), "-n outside the fixed namespace"),
+                (("pulp-prod", "get", "pods", "-npulp-stage"), "-n a different fixed namespace"),
+                (("pulp-prod", "get", "pods", "--namespace", "default"), "--namespace outside the fixed namespace"),
             ):
                 with self.subTest(image=image, why=why):
                     proc = self.oc(*args, image=image)
@@ -231,6 +243,23 @@ class TestROWrappers(unittest.TestCase):
             ("pulp-prod", "get", "pods", "-lapp=x"),
             ("pulp-prod", "get", "pods", "-l", "app=x"),
             ("pulp-prod", "get", "namespaces", "-npulp-prod", "-ojsonpath={.status}"),
+        ):
+            with self.subTest(args=args):
+                proc = self.oc(*args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_oc_ro_incident_flag_set_allowed(self):
+        # staff d3064931: keep the incident flag set broader than the
+        # transcripts. pods is a workload object, so its structured -o forms
+        # stay refused; the inline formats pass for namespaces.
+        for args in (
+            ("pulp-prod", "get", "pods", "--no-headers", "--limit", "5", "--show-labels"),
+            ("pulp-prod", "get", "namespaces", "--field-selector", "metadata.name=pulp-prod", "--sort-by", "{.metadata.name}", "-o", "custom-columns=NAME:.metadata.name"),
+            ("pulp-prod", "describe", "pods", "-l", "app=x", "--no-headers"),
+            ("pulp-prod", "logs", "pod", "x", "-f", "--tail", "100", "--since", "1h", "--since-time", "2026-12-23T00:00:00Z", "-c", "app", "-p", "--timestamps", "--all-containers"),
+            ("pulp-prod", "top", "pods", "--containers", "--sort-by", "memory", "-A"),
+            ("pulp-prod", "events", "--for", "pod/x", "--types", "Warning", "-A"),
+            ("pulp-prod", "get", "pods", "-n", "pulp-prod"),
         ):
             with self.subTest(args=args):
                 proc = self.oc(*args)

@@ -503,10 +503,14 @@ class ForwardingTest(unittest.TestCase):
                     self.assertNotIn(token_name, p.stderr, f"{tool} {argv_}: refusal comes first")
 
     def test_aws_and_oc_ro_wrappers_refuse_broker_file_args(self):
-        # File arguments across the broker (staff review of PR 99): these
-        # wrappers run their client in the broker container, where the
-        # credential files are mounted, so a flag that makes it read a file
-        # there is refused before the credential is ever read.
+        # File arguments across the broker (staff review of PR 99, the gaps
+        # closed in PR 100): these wrappers run their client in the broker
+        # container, where the credential files are mounted, so a flag that
+        # makes it read a file there is refused before the credential is
+        # ever read. oc-ro is a per-verb flag allowlist now, so -f/--filename
+        # and every other file-reading or token-rerouting flag is refused by
+        # not being on the list; the aws wrappers refuse every --cli-input-*
+        # and any argument carrying a file:// or fileb:// value.
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh"):
             env = dict(os.environ, BROKER_MODE="1")
             oc = os.path.join(IMAGES, image, "bin", "oc-ro")
@@ -514,25 +518,75 @@ class ForwardingTest(unittest.TestCase):
                 ["pulp-prod", "get", "-f", "/tmp/x.yaml"],
                 ["pulp-prod", "get", "--filename", "/tmp/x.yaml"],
                 ["pulp-prod", "logs", "--filename", "x"],
+                # PR 100: the output formats and flags that read broker
+                # files, checked on types outside the pod env-value rule.
+                ["pulp-prod", "get", "routes",
+                 "-o", "custom-columns-file=/run/secrets/readonly/pulp-prod/token"],
+                ["pulp-prod", "get", "routes",
+                 "-ocustom-columns-file=/run/secrets/readonly/pulp-prod/token"],
+                ["pulp-prod", "get", "routes", "-o", "templatefile",
+                 "--template", "/run/secrets/readonly/pulp-prod/token"],
+                ["pulp-prod", "get", "routes", "-o", "go-template-file=x"],
+                ["pulp-prod", "get", "routes", "-o", "jsonpath-file=x"],
+                ["pulp-prod", "get", "routes", "-o", "template",
+                 "--template", "/run/secrets/readonly/pulp-prod/token"],
+                ["pulp-prod", "get", "routes", "-k",
+                 "/run/secrets/readonly"],
+                ["pulp-prod", "get", "routes", "--kustomize",
+                 "/run/secrets/readonly"],
+                ["pulp-prod", "get", "routes",
+                 "--client-key", "/run/secrets/readonly/pulp-prod/token"],
+                ["pulp-prod", "get", "routes", "--debug"],
             ):
                 p = subprocess.run([oc, *argv], capture_output=True, text=True,
                                    env=env, input="")
                 self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
-                self.assertIn("PR 99", p.stderr, f"{image} {argv}: names the review")
+                self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
+            # What the agents use still passes: the screening runs before
+            # the token read, which fails here (no mount) with exit 3.
+            for argv in (
+                ["pulp-prod", "get", "routes", "-o", "wide"],
+                ["pulp-prod", "get", "routes", "-ojsonpath={.items}"],
+                ["pulp-prod", "get", "routes", "-o", "name"],
+                ["pulp-prod", "get", "routes",
+                 "-o", "custom-columns=HOST:.spec.host"],
+                ["pulp-prod", "get", "routes", "-o", "go-template=x"],
+                ["pulp-prod", "get", "pods", "-l", "app=x", "-n", "pulp-prod"],
+                ["pulp-prod", "get", "pods", "-A", "--no-headers"],
+                ["pulp-prod", "describe", "pod", "x", "-l", "app=x",
+                 "--no-headers"],
+                ["pulp-prod", "logs", "pod/x", "-c", "api", "--tail", "20"],
+                ["pulp-prod", "top", "pods", "--containers"],
+                ["pulp-prod", "events", "--for", "pod/x"],
+            ):
+                p = subprocess.run([oc, *argv], capture_output=True, text=True,
+                                   env=env, input="")
+                self.assertNotEqual(p.returncode, 2,
+                                    f"{image} {argv}: must pass screening")
+                self.assertNotIn("PR 100", p.stderr)
             # logs -f is follow, a boolean, and stays open (the run below
             # stops at the missing token, which is not a refusal).
             p = subprocess.run([oc, "pulp-prod", "logs", "-f", "pod/x"],
                                capture_output=True, text=True, env=env, input="")
-            self.assertNotIn("PR 99", p.stderr, "logs -f is follow, not a filename")
+            self.assertNotIn("PR 100", p.stderr, "logs -f is follow, not a filename")
             cw = os.path.join(IMAGES, image, "bin", "cloudwatch-logs")
             for argv in (
                 ["describe-log-groups", "--cli-input-json", "file:///x"],
                 ["describe-log-groups", "--cli-input-json=file:///x"],
+                # PR 100: the whole --cli-input-* family and any file://
+                # value, in every position and form.
+                ["describe-log-groups", "--cli-input-yaml", "file:///x"],
+                ["describe-log-groups", "--cli-input-yaml=file:///x"],
+                ["filter-log-events", "--log-group-name", "file:///run/secrets/cloudwatch-logs/aws_access_key_id"],
+                ["filter-log-events", "--filter-pattern=file:///run/secrets/cloudwatch-logs/aws_secret_access_key"],
+                ["filter-log-events", "--filter-pattern", "fileb:///run/secrets/cloudwatch-logs/aws_access_key_id"],
+                ["filter-log-events", "--log-group-name", "x",
+                 "--log-stream-names", "Values@=file:///run/secrets"],
             ):
                 p = subprocess.run([cw, *argv], capture_output=True, text=True,
                                    env=env, input="")
                 self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
-                self.assertIn("PR 99", p.stderr, f"{image} {argv}: names the review")
+                self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
             for argv in (
                 ["describe-log-groups", "--endpoint-url", "https://x"],
                 ["describe-log-groups", "--profile", "x"],
@@ -541,11 +595,20 @@ class ForwardingTest(unittest.TestCase):
                                    env=env, input="")
                 self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
             rds = os.path.join(IMAGES, image, "bin", "rds-pi")
-            p = subprocess.run([rds, "prod", "rds", "describe-db-instances",
-                                "--cli-input-json", "file:///x"],
-                               capture_output=True, text=True, env=env, input="")
-            self.assertEqual(p.returncode, 2, "rds-pi --cli-input-json must refuse")
-            self.assertIn("PR 99", p.stderr)
+            for argv in (
+                ["prod", "rds", "describe-db-instances",
+                 "--cli-input-json", "file:///x"],
+                ["prod", "rds", "describe-db-instances",
+                 "--cli-input-yaml=file:///x"],
+                ["prod", "rds", "describe-db-instances",
+                 "--identifier", "file:///run/secrets/performance-insights-prod/aws_access_key_id"],
+                ["prod", "pi", "list-available-resource-metrics",
+                 "--metric-types", "Values@=fileb:///run/secrets"],
+            ):
+                p = subprocess.run([rds, *argv], capture_output=True,
+                                   text=True, env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{image} {argv}: must refuse")
+                self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
 
     def test_github_api_screens_curl_file_args(self):
         # github-api passes extra args to curl in the broker container, so

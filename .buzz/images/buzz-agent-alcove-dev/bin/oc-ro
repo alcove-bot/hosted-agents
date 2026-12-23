@@ -23,18 +23,19 @@
 # events; anything that could change the cluster (apply, delete, edit, exec,
 # rsh, cp, create, ...) is refused. `get secret` and `get` of pods and
 # pod-template-carrying objects with -o yaml/json/jsonpath/go-template/template
-# is refused too (values in the output), describe output has its Environment
-# values redacted on the way out, and --debug is
-# refused because it logs the Authorization header, and every flag that could
-# override the built kubeconfig (--server/-s, --kubeconfig, --context,
-# --cluster, --user, --token, --insecure-skip-tls-verify,
-# --certificate-authority, --tls-server-name, =value and space forms) is
-# refused too: oc lets a later flag reroute the bearer token to any host.
-# oc parses flags with pflag, which also accepts grouped shorthands and
-# attached values (-shttps://x, -s=x, -As https://x, -Ashttps://x), so any
-# single-dash argument whose short-flag group reaches s before an = is
-# refused too, unless it starts with a value-taking shorthand (-o, -l, -n,
-# -c, -f) with its value attached.
+# is refused too (values in the output), and describe output has its
+# Environment values redacted on the way out.
+# Flags are an allowlist (staff review of PR 100), not a denylist: oc runs
+# in the broker container, where the credential files are mounted, and its
+# flag surface includes many that read local files (-k/--kustomize,
+# --client-key, the *-file output formats, --template) or reroute the
+# bearer token (--server/-s, --kubeconfig, --context, --cluster, --user,
+# --token, --certificate-authority, --tls-server-name, --debug). Each verb
+# allows only its incident flag set (see the table in the code), broader than
+# the transcripts but exhaustive per staff d3064931; anything
+# else is refused in every pflag form, grouped shorthands and attached
+# values included. The -o value is itself allowlisted: only the inline
+# formats, so the file-reading ones are refused for every resource type.
 # The kubeconfig is written
 # mode 600 into a temp file that is deleted when the command exits; the token
 # never reaches argv or the screen. stdout is whatever oc prints.
@@ -61,70 +62,110 @@ case "$verb" in
   *) echo "oc-ro: '$verb' is not a read verb; only get, describe, logs, top and events are allowed" >&2; exit 2 ;;
 esac
 shift 2
-for a in "$@"; do
+# Flag allowlist (staff review of PR 100, corrected in staff d3064931): oc
+# runs in the broker container, where the credential files are mounted, so a
+# flag that reads a local file there (-k/--kustomize, --client-key, the
+# *-file output formats custom-columns-file/go-template-file/jsonpath-file,
+# --template) or one that reroutes the token (--server/-s, --kubeconfig,
+# --context, --cluster, --user, --token, --certificate-authority,
+# --tls-server-name, --insecure-skip-tls-verify, --debug) must never reach
+# it. Refusing them one by one leaves the next unlisted flag open, so
+# instead each verb allows only what an incident needs, deliberately broader
+# than what the transcripts show (staff d3064931):
+#   all verbs: -l/--selector, -n (only the fixed namespace), --no-headers,
+#              --limit; -A only where it was already allowed
+#   get:      -o -l -n -A --no-headers --limit --show-labels --sort-by
+#             --field-selector
+#   describe: -l -n --no-headers --limit
+#   logs:     -f -p -c -l -n --no-headers --limit --since --since-time
+#             --tail --timestamps --all-containers
+#   top:      -l -n -A --no-headers --limit --containers --sort-by
+#   events:   -l -n -A --no-headers --limit --for --types
+# Anything else is refused in every pflag form: --flag value, --flag=value,
+# and short groups, where a value-taking shorthand consumes the rest of the
+# bundle (after an =) as its value. The -o value has its own allowlist: the
+# file-reading and template formats are refused for every resource type,
+# not only the value-carrying ones the block below already covers. A -n
+# value outside the fixed namespace is refused too.
+case "$verb" in
+  get)      LONG="output selector namespace all-namespaces no-headers limit show-labels sort-by field-selector"
+            SHORTV="o l n"; SHORTB="A" ;;
+  describe) LONG="selector namespace no-headers limit"; SHORTV="l n"; SHORTB="" ;;
+  logs)     LONG="selector namespace no-headers limit container since since-time tail timestamps previous all-containers"
+            SHORTV="c l n"; SHORTB="f p" ;;
+  top)      LONG="selector namespace all-namespaces no-headers limit containers sort-by"
+            SHORTV="l n"; SHORTB="A" ;;
+  events)   LONG="selector namespace all-namespaces no-headers limit for types"
+            SHORTV="l n"; SHORTB="A" ;;
+esac
+# Long flags whose value is a separate argument when no = is present.
+LONGVAL="output selector namespace sort-by field-selector container since since-time tail limit for types"
+
+oc_die() { echo "oc-ro: $1 (staff review of PR 100)" >&2; exit 2; }
+long_ok()   { case " $LONG "    in *" $1 "*) return 0 ;; esac; return 1; }
+long_val()  { case " $LONGVAL " in *" $1 "*) return 0 ;; esac; return 1; }
+shortv_ok() { case " $SHORTV "  in *" $1 "*) return 0 ;; esac; return 1; }
+shortb_ok() { case " $SHORTB "  in *" $1 "*) return 0 ;; esac; return 1; }
+
+# The -o value allowlist: inline formats only. custom-columns-file,
+# go-template-file, jsonpath-file, template and templatefile read a local
+# file (their own =value, or the --template flag beside them), so they are
+# refused for every type; yaml and json stay for the types the value rule
+# below does not refuse them for.
+out_ok() {
+  case "$1" in
+    ""|wide|name|json|yaml|custom-columns=*|jsonpath=*|go-template=*) return 0 ;;
+    *) oc_die "-o '$1' is not an allowed output format; only wide, name, custom-columns=, jsonpath=, go-template=, json and yaml are" ;;
+  esac
+}
+
+args=("$@")
+n=${#args[@]}
+i=0
+while [ "$i" -lt "$n" ]; do
+  a="${args[$i]}"; i=$((i+1))
   case "$a" in
-    --debug) echo "oc-ro: --debug logs the Authorization header; not allowed" >&2; exit 2 ;;
-    # Later flags override the kubeconfig this wrapper built, so any of these
-    # would send the bearer token to a host of the caller's choosing, in both
-    # the --flag=value and --flag value forms.
-    --server|-s|--server=*|-s=*|\
-    --kubeconfig|--kubeconfig=*|\
-    --context|--context=*|\
-    --cluster|--cluster=*|\
-    --user|--user=*|\
-    --token|--token=*|\
-    --insecure-skip-tls-verify|\
-    --certificate-authority|--certificate-authority=*|\
-    --tls-server-name|--tls-server-name=*)
-      echo "oc-ro: '$a' overrides the server, kubeconfig or token; not allowed" >&2; exit 2 ;;
-    # pflag also parses grouped shorthands and attached values, so the branch
-    # above never sees -shttps://x or -As https://x: any single-dash argument
-    # whose short-flag group reaches s before an = sets the server. Refuse it
-    # unless it starts with a value-taking shorthand (-o, -l, -n, -c, -f),
-    # where everything after the first letter is the attached value.
-    -[!-]*)
-      short="${a#-}"
-      case "$short" in
-        o*|l*|n*|c*|f*) ;;
-        *)
-          case "${short%%=*}" in
-            *s*)
-              echo "oc-ro: '$a' reaches the -s (server) shorthand in a short-flag group; not allowed" >&2
-              exit 2 ;;
-          esac ;;
-      esac ;;
+    --*)
+      flag="${a%%=*}"; flag="${flag#--}"
+      long_ok "$flag" || oc_die "flag '$a' is not on the oc-ro allowlist for '$verb'"
+      if [ "$flag" = "output" ]; then
+        case "$a" in
+          *=*) out_ok "${a#*=}" ;;
+          *) [ "$i" -lt "$n" ] || oc_die "--output needs a value"; out_ok "${args[$i]}"; i=$((i+1)) ;;
+        esac
+      elif [ "$flag" = "namespace" ]; then
+        case "$a" in
+          *=*) [ "${a#*=}" = "$ns" ] || oc_die "-n '${a#*=}' is outside the fixed namespace '$ns'" ;;
+          *) [ "$i" -lt "$n" ] || oc_die "--namespace needs a value"; [ "${args[$i]}" = "$ns" ] || oc_die "-n '${args[$i]}' is outside the fixed namespace '$ns'"; i=$((i+1)) ;;
+        esac
+      elif long_val "$flag"; then
+        # Value in the next argument when no = is present.
+        case "$a" in *=*) ;; *) i=$((i+1)) ;; esac
+      fi ;;
+    -?*)
+      chars="${a#-}"
+      j=0
+      cl=${#chars}
+      while [ "$j" -lt "$cl" ]; do
+        c="${chars:$j:1}"
+        if shortv_ok "$c"; then
+          # Value-taking shorthand: the rest of the bundle (after an =) is
+          # the value, else the next argument.
+          rest="${chars:$((j+1))}"; rest="${rest#=}"
+          if [ -n "$rest" ]; then val="$rest"
+          else [ "$i" -lt "$n" ] || oc_die "flag '$a' needs a value"; val="${args[$i]}"; i=$((i+1)); fi
+          [ "$c" = "o" ] && out_ok "$val"
+          [ "$c" = "n" ] && { [ "$val" = "$ns" ] || oc_die "-n '$val' is outside the fixed namespace '$ns'"; }
+          break
+        elif shortb_ok "$c"; then
+          j=$((j+1))
+        else
+          oc_die "flag '$a' is not on the oc-ro allowlist for '$verb'"
+        fi
+      done ;;
   esac
 done
 
-# File arguments across the broker (staff review of PR 99): oc runs in the
-# broker container, where the credential files are mounted. `get -f <file>`
-# (and --filename) makes oc read a local manifest there, and its parse errors
-# echo the file's content, so -f/--filename is refused on every verb except
-# logs, where -f is follow (a boolean) and --filename does not exist. The
-# o/l/n/c lead letters keep their attached values (namespace, output, label,
-# container), the same split the -s check above uses.
-if [ "$verb" != "logs" ]; then
-  for a in "$@"; do
-    case "$a" in
-      -f|-f=*|--filename|--filename=*)
-        echo "oc-ro: '$a' reads a local file in the broker container; the read verbs take no manifest file (staff review of PR 99)" >&2; exit 2 ;;
-      -[!-]*)
-        short="${a#-}"
-        case "$short" in
-          o*|l*|n*|c*) ;;
-          *f*)
-            echo "oc-ro: '$a' reaches the -f (filename) shorthand; the read verbs take no manifest file (staff review of PR 99)" >&2; exit 2 ;;
-        esac ;;
-    esac
-  done
-else
-  for a in "$@"; do
-    case "$a" in
-      --filename|--filename=*)
-        echo "oc-ro: '$a' reads a local file in the broker container; oc logs has no --filename (staff review of PR 99)" >&2; exit 2 ;;
-    esac
-  done
-fi
 if [ "$verb" = "get" ]; then
   # The first non-flag word after get is the resource type. Secret values must
   # not reach the screen even though RBAC already denies the read: the same

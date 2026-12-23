@@ -54,17 +54,20 @@ case "${1:-}" in
   *) echo "cloudwatch-logs: '$1' is not a read-only CloudWatch Logs subcommand" >&2; exit 2 ;;
 esac
 
-# File arguments across the broker (staff review of PR 99): aws runs in the
-# broker container, where the credential files are mounted, so an argument
-# that makes it read a file there could point it at them. --cli-input-json
-# reads a params file in place of the flags, and the rerouting flags are
-# refused for the same reasons as in rds-pi, which this now matches.
-# Read-only CloudWatch Logs calls take their parameters as flags, so none of
-# these is ever a loss.
+# File arguments across the broker (staff review of PR 99, tightened in PR
+# 100): aws runs in the broker container, where the credential files are
+# mounted, so an argument that makes it read a file there could point it at
+# them. Every --cli-input-* flag reads a params file in place of the flags,
+# any value starting with file:// or fileb:// makes the aws CLI read that
+# file, and the rerouting flags are refused for the same reasons as in
+# rds-pi, which this matches. Read-only CloudWatch Logs calls take their
+# parameters as inline flags, so none of this is ever a loss.
 for a in "$@"; do
   case "$a" in
-    --cli-input-json|--cli-input-json=*)
-      echo "cloudwatch-logs: '$a' reads a file; pass the parameters as flags instead (staff review of PR 99)" >&2; exit 2 ;;
+    # Every --cli-input-* flag reads a params file in place of the flags
+    # (json today, yaml the same way), so the glob refuses the whole family.
+    --cli-input-*)
+      echo "cloudwatch-logs: '$a' reads a file; pass the parameters as flags instead (staff review of PR 100)" >&2; exit 2 ;;
     --debug) echo "cloudwatch-logs: --debug logs request signing details; not allowed" >&2; exit 2 ;;
     # A custom endpoint or profile receives signed requests carrying the
     # access key ID, and --ca-bundle/--no-verify-ssl would let that endpoint
@@ -75,6 +78,16 @@ for a in "$@"; do
     --ca-bundle|--ca-bundle=*|\
     --no-verify-ssl)
       echo "cloudwatch-logs: '$a' reroutes the signed request or its TLS trust; not allowed" >&2; exit 2 ;;
+  esac
+  # The aws CLI reads a file for any parameter value that starts with file://
+  # or fileb:// (--log-group-name file://<secret>,
+  # --filter-pattern=file://<secret>, --cli-input-yaml file://..., the
+  # shorthand Values@=file://...), and an API error can print the value back.
+  # Refuse any argument containing either prefix, whatever flag carries it
+  # (staff review of PR 100).
+  case "$a" in
+    *file://*|*fileb://*)
+      echo "cloudwatch-logs: '$a' makes aws read a broker file; pass the value inline instead (staff review of PR 100)" >&2; exit 2 ;;
   esac
 done
 

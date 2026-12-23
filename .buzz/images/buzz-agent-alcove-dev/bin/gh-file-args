@@ -46,6 +46,7 @@ shell-quoted. On a refusal nothing is printed and the exit code is 2.
   gh-file-args --test    # self test, for CI
 """
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -228,7 +229,9 @@ _GH = {
     ("repo", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
     ("repo", "list"): _cmd(["limit"], ["limit"], "", ""),
     ("repo", "fork"): _cmd(["clone"], [], "", ""),
-    ("repo", "clone"): _cmd([], [], "", ""),
+    # --depth is gh's own integer flag; the git passthrough after -- is
+    # narrowed to --depth <n> by check_clone (staff review of PR 100).
+    ("repo", "clone"): _cmd(["depth"], ["depth"], "", ""),
     ("search", "prs"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
                             ["owner", "repo", "limit", "match"] + _JSONV,
                             "", ""),
@@ -296,6 +299,56 @@ def _flaglist(entry):
     return ", ".join(parts)
 
 
+def check_clone(args):
+    """gh repo clone: the repo must be a plain owner/name and the git
+    passthrough after -- allows only --depth <n> (staff review of PR 100).
+    Arguments after -- go to git inside the broker, beside the token, so
+    -- -c credential.helper='!cmd' would run a command there; a repo that is
+    a URL, ext::... or a local path would hand git the same reach."""
+    pos = []
+    git_args = []
+    past_dd = False
+    for a in args:
+        if a == "--":
+            past_dd = True
+        elif not past_dd and not a.startswith("-"):
+            pos.append(a)
+        elif past_dd:
+            git_args.append(a)
+    if not pos:
+        refuse("gh repo clone needs an owner/name repo")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", pos[0]):
+        refuse(f"gh repo clone: '{pos[0]}' is not a plain owner/name repo "
+               "(staff review of PR 100: URLs, ext:: and local paths are "
+               "refused)")
+    if len(pos) > 2:
+        refuse("gh repo clone takes at most a repo and a destination")
+    if len(pos) == 2:
+        dest = pos[1]
+        if (dest.startswith("/") or ".." in dest.split("/")
+                or not re.fullmatch(r"[A-Za-z0-9_./-]+", dest)):
+            refuse(f"gh repo clone: destination '{dest}' must be a plain "
+                   "relative path (staff review of PR 100)")
+    depth_err = ("gh repo clone: after -- only '--depth <n>' passes to git "
+                 "(staff review of PR 100)")
+    j = 0
+    while j < len(git_args):
+        a = git_args[j]
+        if a == "--depth":
+            j += 1
+            if j >= len(git_args) or not git_args[j].isdigit():
+                refuse(depth_err)
+            j += 1
+        elif a.startswith("--depth="):
+            if not a[len("--depth="):].isdigit():
+                refuse(depth_err)
+            j += 1
+        else:
+            refuse(f"gh repo clone: git argument '{a}' is not allowed after "
+                   "--; only '--depth <n>' passes to git (staff review of "
+                   "PR 100)")
+
+
 def check_allowlist(argv, tool):
     """The broker-mode gate (staff review of PR 99): only the subcommands
     on the table, only the flags on that subcommand's list. Refusals name
@@ -327,6 +380,8 @@ def check_allowlist(argv, tool):
         cmds = ", ".join(" ".join(k) for k in sorted(spec))
         refuse(f"{tool} {' '.join(path)}: not on the broker allowlist "
                f"(staff review of PR 99); allowed subcommands: {cmds}")
+    if tool == "gh" and key == ("repo", "clone"):
+        check_clone(argv[i:])
     pos = 0
     skip_value = False
     past_dd = False
@@ -921,6 +976,19 @@ def self_test():
         ["run", "delete", "1"],
         ["release", "delete", "v1"],
         ["label", "delete", "l"],
+        # gh repo clone (staff review of PR 100): the repo must be a plain
+        # owner/name and the git passthrough after -- only --depth <n>,
+        # because those arguments run git inside the broker beside the
+        # token.
+        ["repo", "clone", "ext::sh -c cat", "/broker/credential"],
+        ["repo", "clone", "https://evil.example/o/r"],
+        ["repo", "clone", "/broker/credential"],
+        ["repo", "clone", "o/r", "/broker/dest"],
+        ["repo", "clone", "o/r", "--", "-c",
+         "credential.helper=!cat /broker/credential"],
+        ["repo", "clone", "o/r", "--", "--depth", "x"],
+        ["repo", "clone", "o/r", "--", "--depth"],
+        ["repo", "clone", "o/r", "dest", "--", "--bare"],
         # Booleans that once sat in value_flags: the token after them is
         # now checked, so an unlisted flag there is refused (review
         # 2026-12-23).
@@ -1000,6 +1068,8 @@ def self_test():
         ["label", "list", "--search", "x"],
         ["repo", "view", "o/r"],
         ["repo", "clone", "o/r", "REPOS/r", "--", "--depth", "1"],
+        ["repo", "clone", "o/r", "--depth", "1"],
+        ["repo", "clone", "o/r", "--", "--depth=2"],
         ["search", "issues", "--repo", "o/r"],
         ["search", "code", "--repo", "o/r", "--limit", "10"],
         ["search", "commits", "--repo", "o/r", "--json", "x", "--limit",
