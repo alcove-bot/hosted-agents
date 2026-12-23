@@ -11,14 +11,25 @@ model call:
                   state, body, labels and comments (read through the gh stub);
                   the agent's own comments are left out of the comparison so
                   posting one never wakes the agent itself, but they still
-                  count as yes records, because goal-yes posts them
+                  count as yes records, because goal-yes posts them.
+                  updated_at is left out of the fingerprint too (GitHub
+                  bumps it when alcove-bot comments); it is used only for
+                  the stall check
   open PRs        pull requests authored by alcove-bot: head sha, check runs,
                   per-reviewer review states, issue comments and review
                   comments (the agent's own comments and reviews left out)
   release runs    the newest run of release.yml
   promotion MRs   every app-interface MR linked from a goal issue's body or
-                  comments (merge_requests/<n>, read through the glab stub)
-  staging pods    pod names and container images (oc-ro)
+                  comments (merge_requests/<n>, read through the glab stub):
+                  state, merge status and notes from anyone other than
+                  alcove-bot, the gitlab.cee group bot the agent acts as
+                  (updated_at is left out: the bot's own notes move it, and
+                  they are not a change worth waking for)
+  staging pods    only the bridge and hail pods' container images and ready
+                  state (oc-ro). Alcove starts alcove-task-<id> pods for its
+                  scheduled jobs every few minutes, so the rest are noise;
+                  pod names are left out, so a restart under a new name with
+                  the same image and readiness stays quiet
   approver posts  new messages from Brian, Dennis, Decko or Brian's Claude in
                   #alcove-bench (a mention already wakes the agent event
                   driven, so those are skipped here)
@@ -280,19 +291,48 @@ def mr_numbers(goals, comments_by_issue):
     return sorted(out)
 
 
+def glab_paged(path_fmt, max_pages=MAX_PAGES):
+    out = []
+    for page in range(1, max_pages + 1):
+        batch = json.loads(run(["glab", "api",
+                                f"{path_fmt}?per_page={PER_PAGE}&page={page}"]))
+        out.extend(batch)
+        if len(batch) < PER_PAGE:
+            break
+    return out
+
+
 def mr(n):
+    """State, merge status and notes from anyone other than alcove-bot, the
+    gitlab.cee group bot the agent acts as. updated_at is left out: the bot's
+    own notes move it, and they are not a change worth waking for (staff
+    review of PR 99)."""
     doc = json.loads(run(["glab", "api", f"projects/13582/merge_requests/{n}"]))
-    return {"state": doc.get("state"), "updated_at": doc.get("updated_at"),
-            "status": doc.get("detailed_merge_status") or doc.get("merge_status")}
+    notes = glab_paged(f"projects/13582/merge_requests/{n}/notes")
+    return {"state": doc.get("state"),
+            "status": doc.get("detailed_merge_status") or doc.get("merge_status"),
+            "notes": sorted(f"{x['id']}:{sha(x.get('body') or '')}" for x in notes
+                            if str(((x.get("author") or {}).get("username")) or "").lower() != "alcove-bot")}
+
+
+WATCH_PODS = re.compile(r"(bridge|hail)", re.IGNORECASE)
 
 
 def pods():
+    """Only the bridge and hail pods, and only their container images and
+    ready state. Alcove starts alcove-task-<id> pods for its scheduled jobs
+    every few minutes, so every other pod is noise, and pod names are left
+    out, so a restart under a new name with the same image and readiness
+    stays quiet (staff review of PR 99)."""
     doc = json.loads(run(["oc-ro", "get", "pods", "-o", "json"]))
     out = []
     for p in doc.get("items") or []:
-        out.append([p["metadata"]["name"],
-                    [c.get("image", "") for c in p["spec"].get("containers", [])],
-                    p.get("status", {}).get("phase")])
+        if not WATCH_PODS.search(p["metadata"]["name"]):
+            continue
+        statuses = p.get("status", {}).get("containerStatuses") or []
+        for i, c in enumerate(p["spec"].get("containers", [])):
+            s = statuses[i] if i < len(statuses) else {}
+            out.append([c.get("image", ""), bool(s.get("ready"))])
     return sorted(out)
 
 
@@ -328,12 +368,14 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             # The agent's own comments are skipped, or it wakes itself.
             "comments": {str(c["id"]): sha(c.get("body") or "") for c in comments
                          if author_of(c) != GH_AUTHOR},
-            "updated_at": g.get("updated_at"),
+            # updated_at is left out (GitHub bumps it when alcove-bot
+            # comments, so it would wake the agent on its own posts); it is
+            # only used for the stall check below (staff review of PR 99).
         }
         was = oldg.get(n)
         if was != fp:
             if was is not None:
-                brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look; updated {g.get('updated_at')}).")
+                brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look).")
             oldg[n] = fp
         rec = approved(g, comments, old)
         if rec:
@@ -411,7 +453,7 @@ def tick(now=None):
     try:
         p = pods()
         if state.get("pods") is not None and state.get("pods") != p:  # the first look only records
-            brief.append("Staging pods changed (names, images or phases differ from the last look).")
+            brief.append("Staging pods changed (a bridge or hail pod's image or readiness differ from the last look).")
         state["pods"] = p
     except Exception as e:
         failed(state, "staging pods", e, now, brief)
@@ -478,6 +520,11 @@ def self_test():
     check("mr comment lookup is by string key", mr_numbers([{"number": 1, "body": ""}],
                                                           {"1": [{"body": "x merge_requests/9 y"}]}), ["9"])
     check("iso", _iso("2026-12-23T16:00:00Z") > 0, True)
+    # Only the bridge and hail pods are watched; alcove-task-<id> job pods
+    # are noise (staff review of PR 99).
+    check("pod filter bridge", bool(WATCH_PODS.search("alcove-bridge-abc")), True)
+    check("pod filter hail", bool(WATCH_PODS.search("hail-xyz-1234")), True)
+    check("pod filter task pod", bool(WATCH_PODS.search("alcove-task-42")), False)
     check("iso bad", _iso("nope"), 0)
     check("iso empty", _iso(None), 0)
 

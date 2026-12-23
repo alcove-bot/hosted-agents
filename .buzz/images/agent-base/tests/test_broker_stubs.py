@@ -160,6 +160,12 @@ class ForwardingTest(unittest.TestCase):
             ("api", "repos/o/r/issues", "--input", "-"),
             ("api", "repos/o/r/issues", "--input=-"),
             ("api", "repos/o/r/issues", "--input", "/nonexistent-label-guard-input.json"),
+            # Bundled short flags, case-sensitive names and labels[][name]
+            # were forwarded unchecked (staff review of PR 99).
+            ("pr", "create", "-dl", "needs-planning"),
+            ("pr", "create", "-dlneeds-planning"),
+            ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=Needs-Planning"),
+            ("api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=ready-for-dev"),
         ):
             p = guard(*args)
             self.assertEqual(p.returncode, 2, f"{args}: must refuse, got {p.returncode} {p.stderr}")
@@ -168,6 +174,9 @@ class ForwardingTest(unittest.TestCase):
         for args in (
             ("issue", "create", "--label", "bug"),
             ("issue", "-R", "o/r", "create", "--label", "bug"),
+            ("pr", "create", "-dl", "bug"),
+            ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=BUG"),
+            ("api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=bug"),
             ("issue", "list", "--label", "needs-planning"),
             ("issue", "edit", "7", "--remove-label", "needs-planning"),
             ("issue", "edit", "7", "--add-label", "alcove-dev-goal"),
@@ -186,6 +195,22 @@ class ForwardingTest(unittest.TestCase):
             p = guard("api", "-X", "POST", "repos/o/r/issues", *extra)
             self.assertEqual(p.returncode, 2, f"{extra}: must refuse, got {p.returncode} {p.stderr}")
         os.unlink(trigger_input)
+        # A query read from a file (-F query=@file) is screened like --input
+        # (staff review of PR 99: the file was never read).
+        with tempfile.NamedTemporaryFile("w", suffix=".graphql", delete=False) as f:
+            f.write("query { addLabelsToLabelable(input:{}) { clientMutationId } }")
+            gql_input = f.name
+        for extra in (["-F", "query=@" + gql_input], ["-Fquery=@" + gql_input]):
+            p = guard("api", "graphql", *extra)
+            self.assertEqual(p.returncode, 2, f"{extra}: must refuse, got {p.returncode} {p.stderr}")
+        with open(gql_input, "w") as f:
+            f.write("query { viewer { login } }")
+        for extra in (["-F", "query=@" + gql_input], ["--field=query=@" + gql_input]):
+            p = guard("api", "graphql", *extra)
+            self.assertEqual(p.returncode, 0, f"{extra}: must allow, got {p.returncode} {p.stderr}")
+        os.unlink(gql_input)
+        p = guard("api", "graphql", "-F", "query=@/nonexistent-query.graphql")
+        self.assertEqual(p.returncode, 2, "an unread @file value is refused")
         self.assertEqual(guard("--test").returncode, 0, "the built-in self test passes")
 
     def test_alcove_stub_refuses_run_control(self):
@@ -255,6 +280,88 @@ class ForwardingTest(unittest.TestCase):
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("forwarded", p.stdout)
+
+    def test_gh_stub_screens_input_file_and_forwards_it_on_stdin(self):
+        # Staff review of PR 99: the broker container cannot see the
+        # session's files, so the session side screens a --input file with
+        # the guard and forwards its content on stdin as `--input -`; a
+        # @file field value is screened and its content inlined. A trigger
+        # body never forwards, and a literal `--input -` stays refused in
+        # the session (the guard cannot screen the caller's stdin there).
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            broker = os.path.join(d, "broker-client")
+            argv_file = os.path.join(d, "argv.log")
+            stdin_file = os.path.join(d, "stdin.log")
+            with open(broker, "w") as f:
+                f.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_LOG"\ncat > "$STDIN_LOG"\n'
+                        'echo forwarded\nexit 0\n')
+            os.chmod(broker, 0o755)
+            env = dict(os.environ, PATH=d + ":" + ALCOVE_BIN + ":" + os.environ["PATH"],
+                        ARGV_LOG=argv_file, STDIN_LOG=stdin_file)
+
+            def run(argv, stdin=None):
+                return subprocess.run([stub, *argv], capture_output=True, text=True,
+                                      env=env, input=stdin)
+
+            body = os.path.join(d, "body.json")
+            with open(body, "w") as f:
+                f.write('{"title": "x", "labels": ["bug"]}')
+            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", body])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("forwarded", p.stdout)
+            with open(argv_file) as f:
+                sent = f.read().splitlines()
+            self.assertIn("--input", sent)
+            self.assertIn("-", sent[sent.index("--input") + 1], f"{sent}: --input - forwarded")
+            self.assertNotIn(body, sent, "the session file path never reaches the broker")
+            with open(stdin_file) as f:
+                self.assertEqual(f.read(), '{"title": "x", "labels": ["bug"]}')
+
+            with open(body, "w") as f:
+                f.write('{"title": "x", "labels": ["ready-for-dev"]}')
+            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", body])
+            self.assertEqual(p.returncode, 2, "a trigger body must be refused before the forward")
+            self.assertNotIn("forwarded", p.stdout)
+            self.assertIn("3b66fbde", p.stderr)
+
+            p = run(["api", "-X", "POST", "repos/o/r/issues", "--input", "-"],
+                    stdin='{"labels": ["bug"]}')
+            self.assertEqual(p.returncode, 2, "a session --input - stays refused")
+            self.assertIn("3b66fbde", p.stderr)
+            self.assertNotIn("forwarded", p.stdout)
+
+            query = os.path.join(d, "query.graphql")
+            with open(query, "w") as f:
+                f.write("query { viewer { login } }")
+            p = run(["api", "graphql", "-F", "query=@" + query])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(argv_file) as f:
+                sent = f.read().splitlines()
+            self.assertIn("query=query { viewer { login }", " ".join(sent))
+            self.assertNotIn("@" + query, " ".join(sent))
+
+            with open(query, "w") as f:
+                f.write("query { addLabelsToLabelable(input:{}) { clientMutationId } }")
+            p = run(["api", "graphql", "-F", "query=@" + query])
+            self.assertEqual(p.returncode, 2, "a trigger query in a file must be refused")
+            self.assertIn("3b66fbde", p.stderr)
+
+    def test_gh_stub_broker_side_screens_forwarded_stdin(self):
+        # The broker side captures the stdin the session forwarded as
+        # --input -, screens it with the guard, and refuses a trigger body
+        # before gh ever runs (staff review of PR 99).
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, PATH=ALCOVE_BIN + ":" + os.environ["PATH"],
+                        BROKER_MODE="1")
+            p = subprocess.run([stub, "api", "-X", "POST", "repos/o/r/issues",
+                                "--input", "-"],
+                               capture_output=True, text=True, env=env,
+                               input='{"title": "x", "labels": ["ready-for-dev"]}')
+            self.assertEqual(p.returncode, 2, "a trigger body on stdin must be refused")
+            self.assertIn("3b66fbde", p.stderr)
+            self.assertNotIn("no GH_TOKEN", p.stderr, "the refusal must come before the gh exec")
 
     def test_alcove_gate_and_goal_yes(self):
         # The gate, the yes recorder and the run guard are plain session-side
@@ -389,6 +496,7 @@ MANIFEST_ROUTES = [
     [r"^gh api search/issues\?q=.*is:pr", "prs_search.json"],
     [r"^gh api search/issues", "goals_search.json"],
     [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
+    [r"^glab api projects/\d+/merge_requests/(\d+)/notes", "mr_{0}_notes.json"],
     [r"^glab api projects/\d+/merge_requests/(\d+)$", "mr_{0}.json"],
     [r"^oc-ro get pods", "pods.json"],
     [r"^buzz messages get", "buzz_events.json"],
@@ -526,9 +634,14 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("release_runs.json", {"workflow_runs": [
             {"id": 11, "status": "completed", "conclusion": "success", "head_sha": "b" * 40}]})
         self.src.write("mr_31.json", {"state": "opened", "updated_at": iso, "detailed_merge_status": "can_be_merged"})
+        # The bot's own note never wakes the agent; only other people's do.
+        self.src.write("mr_31_notes.json", [
+            {"id": 1, "author": {"username": "alcove-bot"}, "body": "rebase done"}])
         self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-dev-1"}, "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Running"}}]})
+            {"metadata": {"name": "alcove-bridge-1"},
+             "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Running",
+                        "containerStatuses": [{"image": "img:1", "ready": True}]}}]})
         # Older than the gate's first one-hour lookback, so run 1 is quiet.
         self.src.write("buzz_events.json", [
             {"id": "old", "pubkey": APPROVER_HEX["brian"], "created_at": self.T0 - 7200,
@@ -566,10 +679,14 @@ class AlcoveGateRunTest(unittest.TestCase):
                          "updated_at": iso})
         self.src.write("issue_1_comments.json", comments)
         one_line("Goal issue #1 changed")
-        # ...but the agent's own comment never wakes the agent.
+        # ...but the agent's own comment never wakes the agent, even though
+        # it also moves the issue's updated_at (staff review of PR 99).
         comments.append({"id": 999, "user": {"login": "alcove-bot"}, "body": "progress",
                          "updated_at": iso})
         self.src.write("issue_1_comments.json", comments)
+        issue = self.src.read("issue_1.json")
+        issue["updated_at"] = iso
+        self.src.write("issue_1.json", issue)
         self.step()
         self.assertEqual(self.run_gate(), [], "an alcove-bot comment must not wake the agent")
         # Goal body wording change (criteria untouched, approval survives).
@@ -598,11 +715,54 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("mr_31.json", {"state": "merged", "updated_at": iso,
                                       "detailed_merge_status": "merged"})
         one_line("Promotion MR !31 changed")
-        # Staging pods change.
+        # ...but its updated_at moving alone (a bot note or a CI touch) never
+        # wakes the agent (staff review of PR 99).
+        self.src.write("mr_31.json", {"state": "merged", "updated_at": "2027-01-01T00:00:00Z",
+                                      "detailed_merge_status": "merged"})
+        self.step()
+        self.assertEqual(self.run_gate(), [], "an MR touch with no human change must not wake the agent")
+        self.src.write("mr_31.json", {"state": "merged", "updated_at": iso,
+                                      "detailed_merge_status": "merged"})
+        # ...and neither does another bot note (staff review of PR 99).
+        self.src.write("mr_31_notes.json", [
+            {"id": 1, "author": {"username": "alcove-bot"}, "body": "rebase done"},
+            {"id": 2, "author": {"username": "alcove-bot"}, "body": "and again"}])
+        self.step()
+        self.assertEqual(self.run_gate(), [], "a bot note must not wake the agent")
+        # ...but a human note does.
+        self.src.write("mr_31_notes.json", [
+            {"id": 1, "author": {"username": "alcove-bot"}, "body": "rebase done"},
+            {"id": 3, "author": {"username": "brians-claude"}, "body": "please also bump the tag"}])
+        one_line("Promotion MR !31 changed")
+        # Staging pods change (a bridge pod stops being ready).
         self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-dev-1"}, "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Succeeded"}}]})
+            {"metadata": {"name": "alcove-bridge-1"},
+             "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Running",
+                        "containerStatuses": [{"image": "img:1", "ready": False}]}}]})
         one_line("Staging pods changed")
+        # ...but an alcove-task-<id> job pod appearing is noise, never a wake
+        # (staff review of PR 99).
+        self.src.write("pods.json", {"items": [
+            {"metadata": {"name": "alcove-bridge-1"},
+             "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Running",
+                        "containerStatuses": [{"image": "img:1", "ready": False}]}},
+            {"metadata": {"name": "alcove-task-42"},
+             "spec": {"containers": [{"image": "task:1"}]},
+             "status": {"phase": "Succeeded",
+                        "containerStatuses": [{"image": "task:1", "ready": False}]}}]})
+        self.step()
+        self.assertEqual(self.run_gate(), [], "a job pod appearing must not wake the agent")
+        # ...and a bridge pod restarting under a new name with the same image
+        # and readiness is not a change either.
+        self.src.write("pods.json", {"items": [
+            {"metadata": {"name": "alcove-bridge-2"},
+             "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Running",
+                        "containerStatuses": [{"image": "img:1", "ready": False}]}}]})
+        self.step()
+        self.assertEqual(self.run_gate(), [], "a pod rename with no image or readiness change must not wake the agent")
         # A new approver post in #alcove-bench.
         events = self.src.read("buzz_events.json")
         events.append({"id": "new", "pubkey": APPROVER_HEX["decko"], "created_at": self.t,

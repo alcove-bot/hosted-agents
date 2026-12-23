@@ -24,6 +24,12 @@ Routes it refuses when a trigger label would be added:
     labels=... pair, bundled short forms, or a JSON body from --input=file)
     carries a trigger name; the add-labels endpoint .../labels; PUT/POST on
     .../labels/<name>. --input - (stdin) is refused: the guard cannot read it.
+    Any field key that starts with "labels" (labels, labels[], labels[][name],
+    add_labels...) is a label field, so `labels[][name]=ready-for-dev` is
+    screened like `labels=ready-for-dev`, and names compare case-insensitively
+    like GitHub's labels (staff review of PR 99). A field value that starts
+    with @ names a file and is read like --input, so
+    `-F query=@file` cannot hide a trigger label in an unread query.
   gh graphql (or gh api graphql): any query touching addLabelsToLabelable or
     carrying labelIds (createIssue/updateIssue add labels by id, which cannot
     be name-checked, so this is conservative on purpose) or naming a trigger
@@ -91,7 +97,8 @@ def fail(msg):
 
 
 def read_input(path):
-    """--input must name a readable file; anything else is refused."""
+    """--input (and any @file field value) must name a readable file; anything
+    else is refused."""
     if path == "-":
         refuse("--input - reads stdin, which the guard cannot screen (staff 3b66fbde)")
     try:
@@ -99,6 +106,16 @@ def read_input(path):
             return f.read()
     except OSError as e:
         refuse(f"cannot read --input {path}: {e} (staff 3b66fbde)")
+
+
+def read_field(field):
+    """One -f/-F field. A value that starts with @ names a file, like gh
+    itself reads it, so it is read and screened the same way as --input
+    (staff review of PR 99: `-F query=@file` was never read)."""
+    key, sep, val = field.partition("=")
+    if sep and val.startswith("@"):
+        return key + "=" + read_input(val[1:])
+    return field
 
 
 def _issue_pr_scan(args, strict):
@@ -128,19 +145,31 @@ def _issue_pr_scan(args, strict):
             i += 1
             continue
         if a.startswith("-") and len(a) > 1:
+            # Short flags bundle (`-dl needs-planning` is --draft plus -l,
+            # staff review of PR 99), so every character is walked until a
+            # flag that takes a value: its rest (or the next token) is the
+            # value and the token is done.
             body = a[1:]
-            c = body[0]
-            if c == "l":  # -l or -lNAME
-                if len(body) > 1:
-                    candidates.extend(p.strip() for p in body[1:].split(","))
-                else:
-                    prev = "l"
-            elif c in ISSUE_PR_VALUE_SHORT and len(body) == 1:
-                prev = c  # value in the next token
-            elif c in ISSUE_PR_VALUE_SHORT or c in ISSUE_PR_BOOL_SHORT:
-                pass  # value attached (-Rfoo/bar), or a boolean shorthand
-            elif strict:
-                refuse(f"unrecognized flag '{a}' on a create/edit command (staff 3b66fbde)")
+            j = 0
+            while j < len(body):
+                c = body[j]
+                rest = body[j + 1:]
+                if c == "l":  # -l or -lNAME
+                    if rest:
+                        candidates.extend(p.strip() for p in rest.split(","))
+                    else:
+                        prev = "l"
+                    break
+                if c in ISSUE_PR_VALUE_SHORT:
+                    if not rest:
+                        prev = c  # value in the next token
+                    break  # value attached (-Rfoo/bar) ends the token
+                if c in ISSUE_PR_BOOL_SHORT:
+                    j += 1
+                    continue
+                if strict:
+                    refuse(f"unrecognized flag '{a}' on a create/edit command (staff 3b66fbde)")
+                break
             i += 1
             continue
         # A plain token: a flag value, the subcommand, or a positional.
@@ -200,7 +229,7 @@ def api_parse(args):
                 if not eq:
                     i += 1
             elif flag in ("--field", "--raw-field"):
-                fields.append(val if eq else _next_value(args, i, flag))
+                fields.append(read_field(val) if eq else read_field(_next_value(args, i, flag)))
                 if not eq:
                     i += 1
             elif flag in API_VALUE_LONG:
@@ -224,7 +253,7 @@ def api_parse(args):
                         i += 1
                     break
                 if c in ("f", "F"):
-                    fields.append(rest or _next_value(args, i, a))
+                    fields.append(read_field(rest) if rest else read_field(_next_value(args, i, a)))
                     if not rest:
                         i += 1
                     break
@@ -270,6 +299,20 @@ def json_label_names(text):
     return None
 
 
+def field_label_names(fields):
+    """Label names from -f/-F fields. Every key that starts with "labels" is a
+    label field (labels, labels[], labels[][name], add_labels...), so
+    `labels[][name]=ready-for-dev` is screened like `labels=ready-for-dev`
+    (staff review of PR 99); is_trigger compares names case-insensitively."""
+    names = []
+    for f in fields:
+        key, _, val = f.partition("=")
+        key = key.strip().lower()
+        if key.startswith("labels") or key in ADD_FLAGS_API:
+            names.extend(p.strip() for p in val.split(","))
+    return names
+
+
 def check_api(args):
     path, method, fields, texts = api_parse(args)
     if not path:
@@ -298,21 +341,19 @@ def check_api(args):
         return 0
     # .../labels on an issue/PR path: the add-labels endpoint; DELETE removes.
     if path.rstrip("/").endswith("/labels") and method != "DELETE":
-        blob = " ".join(fields) + " " + " ".join(texts)
-        for name in TRIGGER_EXACT:
-            if name in blob:
+        names = field_label_names(fields)
+        for t in texts:
+            got = json_label_names(t)
+            if got is not None:
+                names.extend(got)
+        for name in names:
+            if is_trigger(name):
                 refuse(f"api call adds trigger label '{name}' (staff 3b66fbde)")
-        if "routing-test-" in blob:
-            refuse("api call adds a routing-test-* trigger label (staff 3b66fbde)")
         return 0
     # An issues/PR create or edit: screen the labels context only, so a body
     # that merely mentions a label name in prose is not refused.
     if any(s in path for s in ("/issues", "/pulls")) and method in WRITE_METHODS:
-        names = []
-        for f in fields:
-            key, _, val = f.partition("=")
-            if key.strip().lower() in ADD_FLAGS_API:
-                names.extend(p.strip() for p in val.split(","))
+        names = field_label_names(fields)
         for t in texts:
             got = json_label_names(t)
             if got is not None:
@@ -383,6 +424,16 @@ def self_test():
         (["issue", "create", "--label", "--add-label", "needs-planning"], 2),
         (["issue", "create", "--weird-flag", "x", "-l", "bug"], 2),
         (["api", "-z", "repos/o/r/issues/7"], 2),
+        # Staff review of PR 99.
+        (["pr", "create", "-dl", "needs-planning"], 2),        # -d bundled in front of -l
+        (["pr", "create", "-dlneeds-planning"], 2),
+        (["pr", "create", "-dl", "bug"], 0),
+        (["pr", "create", "-ld", "needs-planning"], 0),        # -l takes "d"; the rest is positional
+        (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=Needs-Planning"], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=BUG"], 0),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=ready-for-dev"], 2),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=bug"], 0),
+        (["api", "-X", "POST", "repos/o/r/issues", "-f", "add_labels[]=ready-for-sdlc-v2"], 2),
     ]
     bad = 0
     for argv, want in cases:
@@ -406,6 +457,30 @@ def self_test():
                 bad += 1
                 print(f"FAIL json {content} {extra}: want {want}, got {got}")
     os.unlink(name)
+
+    # A query read from a file (-F query=@file) is screened like --input
+    # (staff review of PR 99: the file was never read).
+    with tempfile.NamedTemporaryFile("w", suffix=".graphql", delete=False) as f:
+        f.write("query { addLabelsToLabelable(input:{}) { clientMutationId } }")
+        gql = f.name
+    for extra in (["-F", "query=@" + gql], ["-Fquery=@" + gql],
+                  ["--field", "query=@" + gql], ["--field=query=@" + gql]):
+        got = guard(["api", "graphql"] + extra)
+        if got != 2:
+            bad += 1
+            print(f"FAIL graphql @file {extra}: want 2, got {got}")
+    with open(gql, "w") as f:
+        f.write("query { viewer { login } }")
+    for extra in (["-F", "query=@" + gql], ["--raw-field=query=@" + gql]):
+        got = guard(["api", "graphql"] + extra)
+        if got != 0:
+            bad += 1
+            print(f"FAIL graphql @file allowed {extra}: want 0, got {got}")
+    got = guard(["api", "graphql", "-F", "query=@/nonexistent-query.graphql"])
+    if got != 2:
+        bad += 1
+        print(f"FAIL graphql @missing file: want 2, got {got}")
+    os.unlink(gql)
 
     print(f"gh-label-guard self test: {len(cases) + 6} cases, {bad} failures")
     return 1 if bad else 0
