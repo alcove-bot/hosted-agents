@@ -193,6 +193,71 @@ class ForwardingTest(unittest.TestCase):
         fwd = src.index("exec gh-file-args session")
         self.assertLess(call, fwd, f"{path}: the label guard must run before the forward")
 
+    def test_alcove_dev_gh_refuses_issue_writes_on_main_repo(self):
+        # staff afd3fdf5: goals live in alcove-ai/alcove-goals, so no issue
+        # writes on alcove-ai/alcove at all. The guard runs before the
+        # forward in the session path and before the token in the broker
+        # path, so both refuse; reads, goal-repo writes and pull request
+        # comments still pass.
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "gh-file-args")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho passed-through\n')
+            os.chmod(fake, 0o755)
+            guard = os.path.join(d, "gh-label-guard")
+            with open(guard, "w") as f:
+                f.write('#!/bin/sh\nexit 0\n')
+            os.chmod(guard, 0o755)
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+            for argv in (
+                ["issue", "create", "-R", "alcove-ai/alcove", "--title", "t"],
+                ["issue", "create", "--repo=alcove-ai/alcove", "--title", "t"],
+                ["issue", "edit", "7", "-R", "alcove-ai/alcove"],
+                ["issue", "comment", "7", "--repo", "alcove-ai/alcove",
+                 "--body", "x"],
+                ["issue", "close", "7", "-R", "alcove-ai/alcove"],
+                ["issue", "reopen", "7", "-R", "alcove-ai/alcove"],
+                ["api", "-X", "POST", "repos/alcove-ai/alcove/issues",
+                 "-f", "title=x"],
+                ["api", "repos/alcove-ai/alcove/issues", "-f", "title=x"],
+                ["api", "-X", "PATCH", "repos/alcove-ai/alcove/issues/7",
+                 "-f", "state=closed"],
+                ["api", "-X", "POST",
+                 "repos/alcove-ai/alcove/issues/7/comments", "-f", "body=x"],
+                ["api", "--method", "PUT", "repos/alcove-ai/alcove/issues/7"],
+                ["api", "-XPOST",
+                 "https://api.github.com/repos/alcove-ai/alcove/issues"],
+            ):
+                for broker in ("", "1"):
+                    envb = dict(env, BROKER_MODE=broker) if broker else env
+                    p = subprocess.run([stub, *argv], capture_output=True,
+                                       text=True, env=envb, input="")
+                    self.assertEqual(p.returncode, 2,
+                                     f"{argv} broker={broker}: must refuse")
+                    self.assertIn("afd3fdf5", p.stderr)
+            # Reads on the main repo, writes on the goals repo, and pull
+            # request comments stay open (session path: the fake helper
+            # answers, so the stub must not refuse).
+            for argv in (
+                ["issue", "view", "7", "-R", "alcove-ai/alcove"],
+                ["issue", "list", "--repo", "alcove-ai/alcove"],
+                ["issue", "create", "-R", "alcove-ai/alcove-goals",
+                 "--title", "t"],
+                ["issue", "comment", "7", "--repo", "alcove-ai/alcove-goals",
+                 "--body", "x"],
+                ["pr", "comment", "7", "-R", "alcove-ai/alcove",
+                 "--body", "x"],
+                ["api", "repos/alcove-ai/alcove/issues/7"],
+                ["api", "-X", "GET",
+                 "repos/alcove-ai/alcove/issues/7/comments"],
+            ):
+                p = subprocess.run([stub, *argv], capture_output=True,
+                                   text=True, env=env, input="")
+                self.assertEqual(p.returncode, 0,
+                                 f"{argv}: must pass, got {p.stderr}")
+                self.assertIn("passed-through", p.stdout)
+
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")
 

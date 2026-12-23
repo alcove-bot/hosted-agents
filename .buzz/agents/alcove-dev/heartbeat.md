@@ -1,7 +1,8 @@
 # Heartbeat (woken by the gate)
 
 The gate (bin/alcove-gate in the image) runs every few minutes with no model
-call. It compares goal issues and their comments, the checks and reviews of
+call. It compares the open goal issues of alcove-ai/alcove-goals and their
+comments, the checks and reviews of
 your open pull requests, release runs, the promotion MR and the staging pods
 with the last state it saw, and it wakes you only when something changed, when
 an approved goal still has open steps and nothing has moved for an hour, or

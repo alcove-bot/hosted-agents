@@ -15,8 +15,9 @@ no yes of its own. This tool does the recording a person can trust:
   yes (recorded as such, evidence kept in the link);
   it checks the yes is about this goal: the comment must belong to this
   issue, and a Buzz event must name it (issue number or issues/<n> link);
-  it refuses an issue without the alcove-dev-goal label, and one that still
-  carries a trigger label (remove it first; removal starts nothing);
+  it works on an issue in alcove-ai/alcove-goals, where every open issue is
+  a goal (staff afd3fdf5), and refuses one that still carries a trigger
+  label (remove it first; removal starts nothing);
   it hashes the acceptance criteria section of the issue body (## Acceptance
   criteria to the next heading) and writes the record as an issue comment:
 
@@ -37,9 +38,8 @@ import subprocess
 import sys
 import time
 
-REPO = "alcove-ai/alcove"
+REPO = "alcove-ai/alcove-goals"
 BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
-GOAL_LABEL = "alcove-dev-goal"
 TRIGGER_EXACT = ("needs-planning", "ready-for-dev", "ready-for-sdlc-v2")
 # GitHub logins of the three approvers. Decko's login is decko (the org chart
 # is the truth); ddebrito is only his Red Hat username and a different GitHub
@@ -184,8 +184,6 @@ def main(argv):
 
     issue = json.loads(run(["gh", "api", f"repos/{REPO}/issues/{issue_n}"]))
     names = [l["name"].lower() for l in issue.get("labels") or []]
-    if GOAL_LABEL not in names:
-        return die(f"issue #{issue_n} does not carry {GOAL_LABEL}; only a goal issue can take a yes")
     trigger = next((n for n in names if n in TRIGGER_EXACT or n.startswith("routing-test-")), None)
     if trigger:
         return die(f"issue #{issue_n} still carries trigger label '{trigger}'; remove it first (removal starts nothing)")

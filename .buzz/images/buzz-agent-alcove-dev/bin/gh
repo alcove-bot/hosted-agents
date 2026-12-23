@@ -25,6 +25,15 @@
 # allowed: converting an issue into a goal removes its trigger label first,
 # and a removal starts nothing.
 #
+# No issue writes on alcove-ai/alcove (Brian's decision, staff afd3fdf5,
+# 2026-12-23): goals live in alcove-ai/alcove-goals, which Alcove's
+# workflows do not listen to, so the main repo's issues are never yours to
+# write. The guard below refuses issue create, edit, comment, close and
+# reopen aimed at alcove-ai/alcove (explicit -R/--repo), and gh api calls
+# that write to its repos/.../issues paths. Pull requests and comments on
+# your own pull requests stay allowed. gh-label-guard keeps its tested
+# trigger-label check unchanged as the backstop it was.
+#
 # File arguments across the broker (staff review of PR 99): gh runs in the
 # broker container, where the credential files are mounted, so any argument
 # that makes gh read a file there could point it at them (--body-file,
@@ -42,11 +51,72 @@
 # `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted status,
 # staff review of PR 97, 2026-12-23): a refusal must reach the caller as the
 # guard's own nonzero exit code, never as success.
+# No issue writes on alcove-ai/alcove (staff afd3fdf5): runs in both paths,
+# before anything else, like gh-label-guard.
+gh_issue_write_guard() {
+  case "${1:-}" in
+    issue)
+      case "${2:-}" in
+        create|edit|comment|close|reopen) ;;
+        *) return 0 ;;
+      esac
+      prev=""
+      for a in "$@"; do
+        if [ "$prev" = "-R" ] || [ "$prev" = "--repo" ]; then
+          if [ "$a" = "alcove-ai/alcove" ]; then
+            echo "gh: refusing 'issue $2' on alcove-ai/alcove: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
+            return 2
+          fi
+        fi
+        case "$a" in
+          --repo=alcove-ai/alcove|-Ralcove-ai/alcove)
+            echo "gh: refusing 'issue $2' on alcove-ai/alcove: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
+            return 2 ;;
+        esac
+        case "$a" in -R|--repo) prev="$a" ;; *) prev="" ;; esac
+      done
+      # No -R: gh resolves the repo from the cwd, which is a checkout in
+      # neither container, so gh itself fails; nothing more to refuse.
+      ;;
+    api)
+      # A write to a repos/alcove-ai/alcove/issues path: an explicit
+      # -X/--method other than GET, or any field/input flag (gh defaults
+      # those to POST). Reads stay open.
+      path=""
+      writes=0
+      prev=""
+      for a in "$@"; do
+        case "$a" in
+          repos/alcove-ai/alcove/issues*|*/repos/alcove-ai/alcove/issues*) path=1 ;;
+          https://github.com/alcove-ai/alcove/issues*|https://api.github.com/repos/alcove-ai/alcove/issues*) path=1 ;;
+        esac
+        if [ "$prev" = "-X" ] || [ "$prev" = "--method" ]; then
+          case "$a" in
+            GET) ;;
+            *) writes=1 ;;
+          esac
+        fi
+        case "$a" in
+          -X*POST|-X*PATCH|-X*PUT|-X*DELETE|--method=*POST*|--method=*PATCH*|--method=*PUT*|--method=*DELETE*) writes=1 ;;
+          -f|--field|-F|--raw-field|--input) writes=1 ;;
+        esac
+        case "$a" in -X|--method) prev="$a" ;; *) prev="" ;; esac
+      done
+      if [ -n "$path" ] && [ "$writes" = 1 ]; then
+        echo "gh: refusing an api write to an alcove-ai/alcove issue: no issue writes there; goals live in alcove-ai/alcove-goals (staff afd3fdf5)" >&2
+        return 2
+      fi
+      ;;
+  esac
+  return 0
+}
+
 if [ -z "${BROKER_MODE:-}" ]; then
   # Session side: the guard reads the original arguments (the --input file
   # and any -F/--field @file value are session files it can read), then
   # gh-file-args rewrites the file arguments into content over stdin and
   # execs broker-client; it never returns.
+  gh_issue_write_guard "$@" || exit $?
   case "${1:-}" in
     issue|pr|api|graphql)
       gh-label-guard "$@" || exit $?
@@ -68,11 +138,7 @@ rc=$?
 if [ "$rc" -ne 0 ]; then rm -f "$prep"; exit "$rc"; fi
 . "$prep"
 rm -f "$prep"
-case "${1:-}" in
-  issue|pr|api|graphql)
-    gh-label-guard "$@" || exit $?
-    ;;
-esac
+gh_issue_write_guard "$@" || exit $?
 case "${1:-}" in
   issue|pr|api|graphql)
     gh-label-guard "$@" || exit $?
