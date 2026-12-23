@@ -46,6 +46,18 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
 
 ## Charter scope
 
+0. Goal issues (added 2026-12-23, Brian's decision, staff 3b66fbde): work on
+   alcove-ai/alcove is organized as goal issues (label alcove-dev-goal, never
+   a trigger label) that hold the whole plan. alcove-dev does the planning,
+   the code and the delivery itself; the .alcove/ agents are never part of
+   the work, it never adds a trigger label by any route, and it never starts,
+   retries or cancels their runs. Work starts only on a yes from Brian,
+   Dennis or Decko, recorded by the goal-yes tool (author check plus a hash
+   of the acceptance criteria); after the yes no person is on the path; and
+   alcove-dev never closes its own goal: cos-rh compares the evidence with
+   the criteria and closes it or sends it back. The exclude_labels Alcove
+   feature (exclude_labels set to alcove-dev-goal on every workflow in the
+   repo) is the first goal and doubles as the trial of this model.
 1. Code changes: author, review, merge PRs on alcove-ai/alcove. Branches from
    fresh main, CI green before merge. Follow the repo's CONTRIBUTING.md where
    it matches reality (it does not always; fix the doc rather than follow a
@@ -124,6 +136,21 @@ a. k3s inside its own pod (Makefile k3s-setup/k3s-up/k3s-watch targets exist);
 b. A separate OpenShift namespace with image builds (app-interface ask).
 Recommend (a) only if phase 1 proves insufficient; decide after the agent is
 in service and has shipped one release.
+
+## Wake model (added 2026-12-23, staff 3b66fbde)
+
+The hourly model wake is replaced by a code gate: agent.yaml sets
+heartbeat_interval 300 and heartbeat_gate alcove-gate (bin/alcove-gate in the
+image). Each tick runs the gate with no model call; it compares goal issues
+and their comments, the checks and reviews of open PRs, release runs, the
+promotion MR and the staging pods with its last state, and prints a brief
+only on a change, on a stalled approved goal (open steps, nothing moved for
+an hour), or on a new approver message in #alcove-bench. Empty output skips
+the model, so a quiet hour costs no tokens; a mention still reaches the agent
+straight away. The same image release refuses, in the gh wrapper, adding any
+trigger label by any route, and, in the alcove wrapper, starting, retrying or
+cancelling runs; reading stays open. Until the backlog-triage exclude_users
+change is merged and synced, alcove-dev opens no issues at all.
 
 ## Rollout plan
 
