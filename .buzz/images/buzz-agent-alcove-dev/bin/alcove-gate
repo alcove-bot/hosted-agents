@@ -8,21 +8,28 @@ Every tick (agent.yaml heartbeat_interval, a few minutes) it compares, without a
 model call:
 
   goal issues     every issue labeled alcove-dev-goal on alcove-ai/alcove:
-                  state, body, labels and comments (read through the gh stub)
-  open PRs        pull requests authored by alcove-bot: head sha, check runs
-                  and per-reviewer review states
+                  state, body, labels and comments (read through the gh stub);
+                  the agent's own comments are left out of the comparison so
+                  posting one never wakes the agent itself, but they still
+                  count as yes records, because goal-yes posts them
+  open PRs        pull requests authored by alcove-bot: head sha, check runs,
+                  per-reviewer review states, issue comments and review
+                  comments (the agent's own comments and reviews left out)
   release runs    the newest run of release.yml
-  promotion MRs   every app-interface MR linked from a goal issue
-                  (merge_requests/<n> in its body or comments, read through
-                  the glab stub)
+  promotion MRs   every app-interface MR linked from a goal issue's body or
+                  comments (merge_requests/<n>, read through the glab stub)
   staging pods    pod names and container images (oc-ro)
   approver posts  new messages from Brian, Dennis, Decko or Brian's Claude in
                   #alcove-bench (a mention already wakes the agent event
                   driven, so those are skipped here)
 
-with the last state it saw (GATE_STATE, json on the state volume). A change
-prints one brief line per source, and the model wakes to look at it. An
-approved goal (a goal-yes record whose criteria hash matches the current body)
+with the last state it saw (GATE_STATE, json on the state volume). The first
+look at a source only records; a change after that prints one brief line per
+source, and the model wakes to look at it. An approved goal (a goal-yes record
+posted by alcove-bot whose criteria hash matches the current body, whose
+linked yes the gate verifies itself: the comment's author is one of the three
+GitHub logins, or the Buzz event is BIP340-signed by one of the three's
+pubkeys or Brian's Claude passing on Brian's yes, and it is about that goal)
 that still has open checkboxes and has not moved for STALL_S also wakes. A
 failing source prints a brief line at most once an hour, and never stops the
 rest. Exits 0 always.
@@ -33,6 +40,8 @@ rest. Exits 0 always.
 """
 import calendar
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -48,6 +57,8 @@ STATE = os.environ.get("GATE_STATE",
                        os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work", ".gate", "state.json"))
 STALL_S = int(os.environ.get("GATE_STALL_S", "3600"))
 FAILED_REWAKE_S = 3600
+PER_PAGE = 100
+MAX_PAGES = 10
 # The yes on a goal comes from one of the three; Brian's Claude may pass on
 # Brian's yes (staff 3b66fbde), so its key is watched here too.
 APPROVERS = {
@@ -57,10 +68,20 @@ APPROVERS = {
     "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db": "Brian's Claude",
 }
 CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
-YES_LINE = re.compile(r"^goal-yes: by=(\S+) author=(\S+) criteria_sha256=([0-9a-f]{64}) yes=(\S+) at=(\S+)",
+# by= is a full name and may contain spaces, so it ends at the author= marker
+# (staff review of PR 97: the old \S+ never matched a real record).
+YES_LINE = re.compile(r"^goal-yes: by=(.+?) author=(\S+) criteria_sha256=([0-9a-f]{64}) yes=(\S+) at=(\S+)",
                       re.MULTILINE)
 OPEN_STEP = re.compile(r"^- \[ \]", re.MULTILINE)
 MR_LINK = re.compile(r"merge_requests/(\d+)")
+
+# goal-yes is the yes-recording contract this gate verifies against, so load
+# it as a module: same criteria hash, same BIP340 verify, same approver logins.
+_here = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("goal_yes", os.path.join(_here, "goal-yes"))
+_spec = importlib.util.spec_from_loader("goal_yes", _loader)
+goal_yes = importlib.util.module_from_spec(_spec)
+_loader.exec_module(goal_yes)
 
 
 def run(cmd, timeout=60):
@@ -89,17 +110,78 @@ def criteria_hash(body):
     return sha(rest[:nxt.start()] if nxt else rest)
 
 
-def approved(issue, comments):
-    """The newest goal-yes record whose criteria hash matches the body, or
-    None. A criteria change invalidates the recorded yes: the goal needs a new
-    one before work counts as approved."""
+def author_of(c):
+    return ((c or {}).get("user") or {}).get("login") or ""
+
+
+def matched_record(issue, comments):
+    """The newest goal-yes record comment written by alcove-bot (the only
+    identity allowed to post a record) whose criteria hash matches the body,
+    or None. A criteria change or a record from any other commenter means the
+    goal has no approved record."""
     want = criteria_hash(issue.get("body") or "")
     rec = None
     for c in comments:
+        if author_of(c) != GH_AUTHOR:
+            continue
         m = YES_LINE.search(c.get("body") or "")
         if m and m.group(3) == want:
             rec = m
     return rec
+
+
+def approved(issue, comments, state):
+    """A matched record only counts when the gate verifies its linked yes
+    itself (see verify_yes)."""
+    rec = matched_record(issue, comments)
+    if rec is None:
+        return None
+    return rec if verify_yes(str(issue["number"]), rec, state) else None
+
+
+def verify_yes(issue_n, m, state):
+    """Re-check the linked yes itself (staff review of PR 97): a record
+    comment is only words until the thing it points at is verified again.
+    Verified links are cached in the state, so a steady tick does not
+    re-fetch them."""
+    key = f"{issue_n}:{m.group(2)}:{m.group(4)}"
+    cache = state.setdefault("yes_ok", {})
+    if len(cache) > 200:
+        cache.clear()
+    if cache.get(key):
+        return True
+    try:
+        ok = _verify_yes(issue_n, m)
+    except Exception:
+        return False  # a yes that cannot be checked does not count
+    if ok:
+        cache[key] = True
+    return ok
+
+
+def _verify_yes(issue_n, m):
+    who, author, ref = m.group(1), m.group(2), m.group(4)
+    if ref.startswith("buzz:"):
+        _, _, eid = ref[len("buzz:"):].partition("/")
+        evs = json.loads(run(["buzz", "messages", "get", "--channel", BENCH,
+                              "--since", "0", "--limit", "1000"]))
+        for e in evs if isinstance(evs, list) else []:
+            if e.get("id") == eid:
+                if not goal_yes.verify_event(e):
+                    return False
+                pk = str(e.get("pubkey") or "").lower()
+                if pk not in APPROVERS or author != pk[:8]:
+                    return False
+                return goal_yes.mentions_issue(str(e.get("content") or ""), issue_n)
+        return False
+    cid = re.search(r"issuecomment-(\d+)", ref)
+    if not cid:
+        return False
+    c = gh(f"repos/{REPO}/issues/comments/{cid.group(1)}")
+    if not str(c.get("issue_url") or "").endswith(f"/issues/{issue_n}"):
+        return False
+    login = author_of(c)
+    return login in goal_yes.APPROVER_LOGINS and author == login
 
 
 def load_state():
@@ -129,13 +211,25 @@ def failed(state, what, e, now, brief):
         brief.append(f"Gate check failed ({what}): {type(e).__name__}. The gate cannot see that source until it reads again; look at why.")
 
 
+def gh_paged(path_fmt, max_pages=MAX_PAGES):
+    """Every page, not just the first 100 (staff review of PR 97): a yes on a
+    long issue must not get lost."""
+    out = []
+    for page in range(1, max_pages + 1):
+        batch = gh(f"{path_fmt}?per_page={PER_PAGE}&page={page}")
+        out.extend(batch)
+        if len(batch) < PER_PAGE:
+            break
+    return out
+
+
 def goal_issues():
     items = gh(f"search/issues?q=repo:{REPO}+is:issue+label:{GOAL_LABEL}&per_page=100").get("items") or []
     return [gh(f"repos/{REPO}/issues/{i['number']}") for i in items]
 
 
 def goal_comments(n):
-    return gh(f"repos/{REPO}/issues/{n}/comments?per_page=100")
+    return gh_paged(f"repos/{REPO}/issues/{n}/comments")
 
 
 def open_prs():
@@ -147,15 +241,24 @@ def open_prs():
         pr = gh(f"repos/{REPO}/pulls/{n}")
         sha_head = pr["head"]["sha"]
         checks = gh(f"repos/{REPO}/commits/{sha_head}/check-runs").get("check_runs") or []
-        reviews = gh(f"repos/{REPO}/pulls/{n}/reviews?per_page=100")
+        reviews = gh_paged(f"repos/{REPO}/pulls/{n}/reviews")
         latest = {}
         for r in reviews:
-            latest[r["user"]["login"]] = r["state"]
+            if (r.get("user") or {}).get("login") != GH_AUTHOR:  # own reviews never wake the agent
+                latest[r["user"]["login"]] = r["state"]
+        # Issue comments and review comments are where human blockers live
+        # (Decko's blockers on 797 were exactly there), so both are watched;
+        # the agent's own comments are left out.
+        issue_comments = gh_paged(f"repos/{REPO}/issues/{n}/comments")
+        review_comments = gh_paged(f"repos/{REPO}/pulls/{n}/comments")
         out.append({
             "number": n,
             "head": sha_head,
-            "checks": sorted((c["name"], c["status"], c["conclusion"] or "") for c in checks),
-            "reviews": sorted(latest.items()),
+            "checks": sorted([[c["name"], c["status"], c["conclusion"] or ""] for c in checks]),
+            "reviews": sorted(list(x) for x in latest.items()),
+            "comments": sorted(f"{c['id']}:{sha(c.get('body') or '')}"
+                               for c in issue_comments + review_comments
+                               if author_of(c) != GH_AUTHOR),
             "title": pr["title"],
         })
     return out
@@ -171,7 +274,7 @@ def mr_numbers(goals, comments_by_issue):
     for g in goals:
         for m in MR_LINK.finditer((g.get("body") or "")):
             out.add(m.group(1))
-        for c in comments_by_issue.get(g["number"], []):
+        for c in comments_by_issue.get(str(g["number"]), []):
             for m in MR_LINK.finditer((c.get("body") or "")):
                 out.add(m.group(1))
     return sorted(out)
@@ -187,9 +290,9 @@ def pods():
     doc = json.loads(run(["oc-ro", "get", "pods", "-o", "json"]))
     out = []
     for p in doc.get("items") or []:
-        out.append((p["metadata"]["name"],
-                     tuple(c.get("image", "") for c in p["spec"].get("containers", [])),
-                     p.get("status", {}).get("phase")))
+        out.append([p["metadata"]["name"],
+                    [c.get("image", "") for c in p["spec"].get("containers", [])],
+                    p.get("status", {}).get("phase")])
     return sorted(out)
 
 
@@ -217,12 +320,14 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
     for g in goals:
         n = str(g["number"])
         seen.add(n)
-        comments = comments_by_issue.setdefault(n, goal_comments(n))
+        comments = comments_by_issue.setdefault(n, goal_comments(g["number"]))
         fp = {
             "state": g.get("state"),
             "body": sha(g.get("body") or ""),
             "labels": sorted(l["name"] for l in g.get("labels") or []),
-            "comments": {str(c["id"]): sha(c.get("body") or "") for c in comments},
+            # The agent's own comments are skipped, or it wakes itself.
+            "comments": {str(c["id"]): sha(c.get("body") or "") for c in comments
+                         if author_of(c) != GH_AUTHOR},
             "updated_at": g.get("updated_at"),
         }
         was = oldg.get(n)
@@ -230,7 +335,7 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             if was is not None:
                 brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look; updated {g.get('updated_at')}).")
             oldg[n] = fp
-        rec = approved(g, comments)
+        rec = approved(g, comments, old)
         if rec:
             moved = max(_iso(g.get("updated_at")), max((_iso(c.get("updated_at")) for c in comments), default=0))
             if OPEN_STEP.search(g.get("body") or "") and now - moved > STALL_S:
@@ -254,7 +359,7 @@ def _iso(t):
         return 0
 
 
-def run(now=None):
+def tick(now=None):
     now = int(now if now is not None else os.environ.get("GATE_NOW") or time.time())
     state, brief = load_state(), []
     goals, comments_by_issue = [], {}
@@ -269,14 +374,13 @@ def run(now=None):
 
     try:
         prs = open_prs()
-        oldp = state.setdefault("prs", {})
-        fp = {str(p["number"]): {k: p[k] for k in ("head", "checks", "reviews")} for p in prs}
-        if oldp != fp:
+        oldp = state.get("prs")
+        fp = {str(p["number"]): {k: p[k] for k in ("head", "checks", "reviews", "comments")} for p in prs}
+        if oldp is not None and oldp != fp:  # the first look only records
             changed = sorted(set(fp) ^ set(oldp)) or sorted(k for k in fp if fp[k] != oldp.get(k))
             for n in changed:
-                brief.append(f"Pull request #{n} changed (head, checks or reviews differ from the last look).")
-            oldp.clear()
-            oldp.update(fp)
+                brief.append(f"Pull request #{n} changed (head, checks, reviews or comments differ from the last look).")
+        state["prs"] = fp
     except Exception as e:
         failed(state, "open pull requests", e, now, brief)
 
@@ -296,17 +400,17 @@ def run(now=None):
     try:
         numbers = mr_numbers(goals, comments_by_issue)
         mrs = {n: mr(n) for n in numbers}
-        if mrs != state.get("mrs"):
+        if state.get("mrs") is not None and mrs != state["mrs"]:  # the first look only records
             for n, v in sorted(mrs.items()):
-                if state.get("mrs", {}).get(n) != v:
+                if state["mrs"].get(n) != v:
                     brief.append(f"Promotion MR !{n} changed: {v['state']}, {v['status'] or 'unknown merge status'}.")
-            state["mrs"] = mrs
+        state["mrs"] = mrs
     except Exception as e:
         failed(state, "promotion MRs", e, now, brief)
 
     try:
         p = pods()
-        if state.get("pods") != p and state.get("pods") is not None:
+        if state.get("pods") is not None and state.get("pods") != p:  # the first look only records
             brief.append("Staging pods changed (names, images or phases differ from the last look).")
         state["pods"] = p
     except Exception as e:
@@ -345,18 +449,34 @@ def self_test():
     check("criteria change changes hash", criteria_hash(body.replace("tests pass", "tests pass!")) != h1, True)
     check("no criteria heading", criteria_hash("## Goal\nx"), None)
 
-    comments = [{"body": "noise"}, {"body": "goal-yes: by=bmbouter author=bmbouter "
-                              f"criteria_sha256={h1} yes=https://example/1 at=2026-12-23T00:00:00Z"}]
-    check("approved matches", bool(approved({"body": body}, comments)), True)
+    def rec(body_hash, author="bmbouter", by="Brian Bouterse", login="alcove-bot",
+            ref="https://github.com/alcove-ai/alcove/issues/1#issuecomment-500"):
+        return {"user": {"login": login}, "body":
+                f"goal-yes: by={by} author={author} criteria_sha256={body_hash} "
+                f"yes={ref} at=2026-12-23T00:00:00Z"}
+
+    comments = [{"user": {"login": "stranger"}, "body": "noise"},
+                rec(h1)]
+    check("record matches", bool(matched_record({"body": body}, comments)), True)
     check("criteria change unapproves",
-          bool(approved({"body": body.replace("tests pass", "tests pass!")}, comments)), False)
+          bool(matched_record({"body": body.replace("tests pass", "tests pass!")}, comments)), False)
     check("wrong hash not approved",
-          bool(approved({"body": body}, [{"body": "goal-yes: by=x author=y criteria_sha256="
+          bool(matched_record({"body": body}, [{"body": "goal-yes: by=x author=y criteria_sha256="
                                      + "0" * 64 + " yes=z at=t"}])), False)
+    # A record from anyone but alcove-bot never counts, even well formed.
+    forged = [rec(h1, login="stranger")]
+    check("record from a stranger ignored", matched_record({"body": body}, forged), None)
+    # A real record's by= carries spaces (the old \S+ gate never matched it).
+    m = YES_LINE.search(rec(h1)["body"])
+    check("by with spaces", m.group(1), "Brian Bouterse")
     check("open steps", bool(OPEN_STEP.search("- [ ] first\n- [x] done")), True)
     check("no open steps", bool(OPEN_STEP.search("- [x] done")), False)
-    check("mr numbers", mr_numbers([{"number": 1, "body": "see https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/224826"}],
-                                   {1: [{"body": "also !223604"}]}), ["224826"])
+    check("mr numbers", mr_numbers(
+        [{"number": 1, "body": "see https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/224826"}],
+        {"1": [{"body": "also https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/223604"}]}),
+        ["223604", "224826"])
+    check("mr comment lookup is by string key", mr_numbers([{"number": 1, "body": ""}],
+                                                          {"1": [{"body": "x merge_requests/9 y"}]}), ["9"])
     check("iso", _iso("2026-12-23T16:00:00Z") > 0, True)
     check("iso bad", _iso("nope"), 0)
     check("iso empty", _iso(None), 0)
@@ -377,7 +497,7 @@ if __name__ == "__main__":
     if os.environ.get("GATE_SELFTEST"):
         sys.exit(self_test())
     try:
-        sys.exit(run())
+        sys.exit(tick())
     except Exception as e:  # never fail the gate this runs in: a failing gate wakes the model with its stderr
         print(f"alcove-gate: {type(e).__name__}: {e}", file=sys.stderr)
         print("Gate run failed outright; look at why, then run your heartbeat steps (heartbeat.md).")

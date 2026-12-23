@@ -24,9 +24,12 @@
 # the sidecar path refuse. Removing a label stays allowed: converting an
 # issue into a goal removes its trigger label first, and a removal starts
 # nothing.
+# `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted status,
+# staff review of PR 97, 2026-12-23): a refusal must reach the caller as the
+# guard's own nonzero exit code, never as success.
 case "${1:-}" in
   issue|pr|api|graphql)
-    if ! gh-label-guard "$@"; then exit $?; fi
+    gh-label-guard "$@" || exit $?
     ;;
 esac
 

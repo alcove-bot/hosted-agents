@@ -9,9 +9,12 @@ an issue comment on the goal. Brian's Claude may pass on Brian's yes but gives
 no yes of its own. This tool does the recording a person can trust:
 
   it checks the yes's author: an issue comment must come from bmbouter,
-  dkliban or ddebrito; a Buzz event must be signed (BIP340, id and signature
-  both verified) by one of the three's pubkeys, or by Brian's Claude's when it
-  passes on Brian's yes (recorded as such, evidence kept in the link);
+  dkliban or decko (the GitHub logins, which are not the Red Hat usernames);
+  a Buzz event must be signed (BIP340, id and signature both verified) by one
+  of the three's pubkeys, or by Brian's Claude's when it passes on Brian's
+  yes (recorded as such, evidence kept in the link);
+  it checks the yes is about this goal: the comment must belong to this
+  issue, and a Buzz event must name it (issue number or issues/<n> link);
   it refuses an issue without the alcove-dev-goal label, and one that still
   carries a trigger label (remove it first; removal starts nothing);
   it hashes the acceptance criteria section of the issue body (## Acceptance
@@ -38,8 +41,11 @@ REPO = "alcove-ai/alcove"
 BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
 GOAL_LABEL = "alcove-dev-goal"
 TRIGGER_EXACT = ("needs-planning", "ready-for-dev", "ready-for-sdlc-v2")
+# GitHub logins of the three approvers. Decko's login is decko (the org chart
+# is the truth); ddebrito is only his Red Hat username and a different GitHub
+# account, so it must never appear here (staff review of PR 97, 2026-12-23).
 APPROVER_LOGINS = {"bmbouter": "Brian Bouterse", "dkliban": "Dennis Kliban",
-                   "ddebrito": "Decko de Brito"}
+                   "decko": "Decko de Brito"}
 APPROVER_KEYS = {
     "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1": "Brian Bouterse",
     "643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710": "Dennis Kliban",
@@ -155,6 +161,13 @@ def fetch_buzz_event(event_id):
     return None
 
 
+def mentions_issue(content, issue_n):
+    """Does a yes talk about this goal? It must name the issue: #<n> or an
+    issues/<n> link (staff review of PR 97: a Buzz yes about something else
+    never approves a goal)."""
+    return re.search(rf"(?:#|issues/){issue_n}\b", content or "") is not None
+
+
 def record_line(who, author, chash, ref):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return f"goal-yes: by={who} author={author} criteria_sha256={chash} yes={ref} at={at}"
@@ -182,6 +195,10 @@ def main(argv):
 
     if mode == "--comment":
         c = json.loads(run(["gh", "api", f"repos/{REPO}/issues/comments/{ref}"]))
+        # The yes must belong to this goal issue, not just sit somewhere on
+        # the repo (staff review of PR 97).
+        if not str(c.get("issue_url") or "").endswith(f"/issues/{issue_n}"):
+            return die(f"comment {ref} does not belong to issue #{issue_n}")
         login = (c.get("user") or {}).get("login", "")
         if login not in APPROVER_LOGINS:
             return die(f"comment author '{login}' is not one of the three approvers")
@@ -196,6 +213,8 @@ def main(argv):
         pk = str(ev.get("pubkey") or "").lower()
         if pk not in APPROVER_KEYS:
             return die("the event's author is not one of the three approvers (or Brian's Claude passing on Brian's yes)")
+        if not mentions_issue(str(ev.get("content") or ""), issue_n):
+            return die(f"event {ref} does not name goal issue #{issue_n}, so it is not a yes on it")
         who, author = APPROVER_KEYS[pk], pk[:8]
         ref_out = f"buzz:{BENCH}/{ref}"
 
@@ -227,6 +246,17 @@ def self_test():
 
     check("line", record_line("Dennis Kliban", "dkliban", h, "https://x/1").startswith(
         f"goal-yes: by=Dennis Kliban author=dkliban criteria_sha256={h} yes=https://x/1 at=202"), True)
+
+    # Decko's GitHub login is decko; ddebrito is a different account and never
+    # an approver login (staff review of PR 97).
+    check("decko is an approver", "decko" in APPROVER_LOGINS, True)
+    check("ddebrito is not", "ddebrito" in APPROVER_LOGINS, False)
+    # A yes is about this goal only when it names it.
+    check("mentions by number", mentions_issue("yes on #12, go ahead", "12"), True)
+    check("mentions by link", mentions_issue("see issues/12 in alcove-ai/alcove", "12"), True)
+    check("no mention", mentions_issue("yes, ship it", "12"), False)
+    check("other number", mentions_issue("yes on #123", "12"), False)
+
     print(f"goal-yes self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
 

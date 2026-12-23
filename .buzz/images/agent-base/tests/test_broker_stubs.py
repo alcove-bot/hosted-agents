@@ -4,11 +4,26 @@
 # session that runs one can never reach a mounted file, and BROKER_MODE must
 # gate the local path. cos-tick must read no token file itself. Run by
 # test-broker-stubs.yml whenever any agent image's wrappers change.
+#
+# The lower half of the file runs the alcove-dev control tools for real:
+# gh-label-guard bypasses, the alcove run guard, the whole alcove-gate twice
+# against stubbed gh, glab, oc-ro and buzz, and goal-yes's yes checks
+# (staff review of PR 97, 2026-12-23). Nothing here reads a secret.
+import importlib.machinery
+import importlib.util
+import hashlib
+import json
 import os
+import re
+import shutil
 import subprocess
+import tempfile
+import time
 import unittest
+import unittest.mock
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ALCOVE_BIN = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin")
 
 
 def wrapper(image, name):
@@ -63,9 +78,12 @@ class ForwardingTest(unittest.TestCase):
 
     def test_alcove_stub_guards_and_pins_the_bridge(self):
         src, path = wrapper("buzz-agent-alcove-dev", "alcove")
-        # Refusals run before any secret read in the sidecar path.
-        for refused in ("login|logout|config|profile", "--server|--server=*",
-                        "--username|--username=*", "--password|--password=*"):
+        # The run guard runs before the forward, so both paths refuse.
+        call = src.index("alcove-run-guard")
+        fwd = src.index("exec broker-client")
+        self.assertLess(call, fwd, f"{path}: the run guard must run before the forward")
+        for refused in ("--server|--server=*", "--username|--username=*",
+                        "--password|--password=*"):
             self.assertIn(refused, src, path)
         guard = src.index("BROKER_MODE")
         self.assertLess(guard, src.index("$SEC/ALCOVE_TOKEN"), path)
@@ -115,19 +133,33 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(call, fwd, f"{path}: the label guard must run before the forward")
 
     def test_gh_label_guard(self):
-        path = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin", "gh-label-guard")
+        path = os.path.join(ALCOVE_BIN, "gh-label-guard")
 
         def guard(*args):
             return subprocess.run(["python3", path, *args], capture_output=True, text=True)
 
-        # Refused: every route that would add a trigger label.
+        # Refused: every route that would add a trigger label, including the
+        # bundled and misplaced forms (staff review of PR 97).
         for args in (
             ("issue", "create", "--label", "needs-planning"),
+            ("issue", "create", "-l", "needs-planning"),
+            ("issue", "create", "-lneeds-planning"),
+            ("issue", "new", "-l", "ready-for-dev"),
+            ("pr", "new", "--label", "ready-for-dev"),
+            ("issue", "-R", "o/r", "create", "--label", "ready-for-dev"),
+            ("issue", "--label", "needs-planning", "create"),
             ("issue", "edit", "7", "--add-label", "ready-for-sdlc-v2"),
             ("pr", "create", "--label=ready-for-dev"),
             ("pr", "edit", "9", "--add-label=routing-test-triage"),
             ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=needs-planning"),
+            ("api", "repos/o/r/issues/7/labels", "-flabels[]=needs-planning"),
+            ("api", "-XPOST", "repos/o/r/issues/7/labels", "-flabels[]=needs-planning"),
             ("api", "-X", "PUT", "repos/o/r/issues/7/labels/ready-for-dev"),
+            ("graphql", "-f", "query={ createIssue(input:{labelIds:[\"x\"]}) { issue { number } } }"),
+            ("graphql", "-f", "query={ updateIssue(input:{labelIds:[\"x\"]}) { issue { number } } }"),
+            ("api", "repos/o/r/issues", "--input", "-"),
+            ("api", "repos/o/r/issues", "--input=-"),
+            ("api", "repos/o/r/issues", "--input", "/nonexistent-label-guard-input.json"),
         ):
             p = guard(*args)
             self.assertEqual(p.returncode, 2, f"{args}: must refuse, got {p.returncode} {p.stderr}")
@@ -135,6 +167,8 @@ class ForwardingTest(unittest.TestCase):
         # Allowed: reads, removals, non-trigger labels, the goal label.
         for args in (
             ("issue", "create", "--label", "bug"),
+            ("issue", "-R", "o/r", "create", "--label", "bug"),
+            ("issue", "list", "--label", "needs-planning"),
             ("issue", "edit", "7", "--remove-label", "needs-planning"),
             ("issue", "edit", "7", "--add-label", "alcove-dev-goal"),
             ("pr", "view", "9", "--json", "labels"),
@@ -144,24 +178,89 @@ class ForwardingTest(unittest.TestCase):
         ):
             p = guard(*args)
             self.assertEqual(p.returncode, 0, f"{args}: must allow, got {p.returncode} {p.stderr}")
+        # --input=file is read and screened like --input file.
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('{"labels": ["ready-for-dev"]}')
+            trigger_input = f.name
+        for extra in (["--input", trigger_input], [f"--input={trigger_input}"]):
+            p = guard("api", "-X", "POST", "repos/o/r/issues", *extra)
+            self.assertEqual(p.returncode, 2, f"{extra}: must refuse, got {p.returncode} {p.stderr}")
+        os.unlink(trigger_input)
         self.assertEqual(guard("--test").returncode, 0, "the built-in self test passes")
 
     def test_alcove_stub_refuses_run_control(self):
         # staff 3b66fbde: never start, retry or cancel the .alcove/ agents'
-        # runs. Both paths (before and after the forward) refuse.
-        src, path = wrapper("buzz-agent-alcove-dev", "alcove")
-        for refused in ("run|cancel|retry",
-                        "workflows:run|workflows:cancel|workflows:retry",
-                        "agents:run|agents:cancel|agents:retry"):
-            self.assertIn(refused, src, path)
-        fwd = src.index("exec broker-client")
-        self.assertLess(src.index("workflows:run|workflows:cancel"), fwd,
-                        f"{path}: the session path must refuse too")
+        # runs. The refusal goes through the real stub and the real guard,
+        # with a fake broker, and the caller sees the guard's exit code: the
+        # old stub turned every refusal into a silent exit 0.
+        stub = os.path.join(ALCOVE_BIN, "alcove")
+        guard = os.path.join(ALCOVE_BIN, "alcove-run-guard")
+        with tempfile.TemporaryDirectory() as d:
+            broker = os.path.join(d, "broker-client")
+            with open(broker, "w") as f:
+                f.write("#!/bin/sh\necho forwarded\nexit 0\n")
+            os.chmod(broker, 0o755)
+            env = dict(os.environ, PATH=d + ":" + ALCOVE_BIN + ":" + os.environ["PATH"])
+            for args, want in (
+                (["run", "do work"], 2),
+                (["cancel", "sess-1"], 2),
+                (["--team", "X", "run", "do work"], 2),
+                (["--team", "X", "workflows", "run", "wf"], 2),
+                (["workflows", "cancel", "1"], 2),
+                (["agents", "run", "needs-planning"], 2),
+                (["login"], 2),
+                (["teams", "add-member", "t", "u"], 2),
+                (["credentials", "create"], 2),
+                (["--team", "X", "workflows", "runs"], 0),
+                (["--team", "X", "workflows", "list"], 0),
+                (["workflows", "export", "42"], 0),
+                (["agents", "list"], 0),
+                (["agents", "check-credentials"], 0),
+                (["logs", "sess-1"], 0),
+                (["status"], 0),
+                (["list"], 0),
+            ):
+                p = subprocess.run([stub, *args], capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, want, f"{args}: want {want}, got {p.returncode} {p.stderr}")
+                if want == 2:
+                    self.assertNotIn("forwarded", p.stdout, f"{args}: a refusal must not forward")
+                    if args[0] in ("login", "logout", "config", "profile"):
+                        self.assertIn("credentials", p.stderr, f"{args}: the refusal says why")
+                    else:
+                        self.assertIn("3b66fbde", p.stderr, f"{args}: the refusal names the decision")
+                else:
+                    self.assertIn("forwarded", p.stdout, f"{args}: a read must forward")
+            # The guard's own self test passes too.
+            p = subprocess.run(["python3", guard, "--test"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("0 failures", p.stdout)
+
+    def test_gh_stub_refusal_reaches_the_caller(self):
+        # The old `if ! guard; then exit $?` returned the status of the `!`,
+        # so every refusal exited 0. Now the caller sees the guard's exit
+        # code and a refusal never forwards (staff review of PR 97).
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            broker = os.path.join(d, "broker-client")
+            with open(broker, "w") as f:
+                f.write("#!/bin/sh\necho forwarded\nexit 0\n")
+            os.chmod(broker, 0o755)
+            env = dict(os.environ, PATH=d + ":" + ALCOVE_BIN + ":" + os.environ["PATH"])
+            p = subprocess.run([stub, "issue", "create", "-l", "needs-planning"],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(p.returncode, 2, f"refusal must exit 2, got {p.returncode} {p.stderr}")
+            self.assertNotIn("forwarded", p.stdout)
+            self.assertIn("3b66fbde", p.stderr)
+            p = subprocess.run([stub, "issue", "create", "-l", "bug"],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("forwarded", p.stdout)
 
     def test_alcove_gate_and_goal_yes(self):
-        # The gate and the yes recorder are plain session-side tools: no
-        # BROKER_MODE, no secret path, everything reached through the broker
-        # stubs (gh, glab, oc-ro) and the buzz CLI. Their self tests pass.
+        # The gate, the yes recorder and the run guard are plain session-side
+        # tools: no BROKER_MODE, no secret path, everything reached through
+        # the broker stubs (gh, glab, oc-ro) and the buzz CLI. Their self
+        # tests pass.
         for name, selftest_env in (("alcove-gate", "GATE_SELFTEST"), ("goal-yes", "GOAL_YES_SELFTEST")):
             src, path = wrapper("buzz-agent-alcove-dev", name)
             self.assertNotIn("/run/secrets", src, path)
@@ -170,6 +269,9 @@ class ForwardingTest(unittest.TestCase):
             p = subprocess.run(["python3", path], capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, f"{path} self test: {p.stdout} {p.stderr}")
             self.assertIn("ok", p.stdout, path)
+        src, path = wrapper("buzz-agent-alcove-dev", "alcove-run-guard")
+        self.assertNotIn("/run/secrets", src, path)
+        self.assertNotIn("GH_TOKEN", src, path)
 
 
     def test_glab_stubs(self):
@@ -230,6 +332,431 @@ class ForwardingTest(unittest.TestCase):
             src, path = wrapper(image, name)
             self.assertNotIn("export_secret GITLAB_TOKEN", src, path)
             self.assertNotIn("export_secret GH_TOKEN", src, path)
+
+
+# ---------------------------------------------------------------------------
+# The alcove-dev control tools, run for real against stubbed sources
+# (staff review of PR 97, 2026-12-23).
+#
+# ROUTER is a manifest-driven fake for gh, glab, oc-ro and buzz: manifest.json
+# maps a regex over the joined command line to a JSON fixture file (list
+# fixtures are page-sliced like the GitHub API; the buzz stub honors --since).
+# A route with a "record" option appends the command line to a log instead.
+
+ROUTER = '''#!/usr/bin/env python3
+import json, os, re, sys
+data = os.environ["STUB_DATA"]
+name = os.path.basename(sys.argv[0])
+joined = name + " " + " ".join(sys.argv[1:])
+with open(os.path.join(data, "manifest.json")) as f:
+    manifest = json.load(f)
+for route in manifest["routes"]:
+    pat, fn = route[0], route[1]
+    opts = route[2] if len(route) > 2 else {}
+    m = re.search(pat, joined)
+    if not m:
+        continue
+    if opts.get("record"):
+        with open(os.path.join(data, opts["record"]), "a") as f:
+            f.write(joined + "\\n")
+        print("{}")
+        sys.exit(0)
+    with open(os.path.join(data, fn.format(*m.groups()))) as f:
+        doc = json.load(f)
+    if isinstance(doc, list):
+        if name == "buzz":
+            since = int(re.search(r"--since (\\d+)", joined).group(1))
+            doc = [e for e in doc if int(e.get("created_at", 0)) >= since]
+        else:
+            pm = re.search(r"[?&]page=(\\d+)", joined)
+            page = int(pm.group(1)) if pm else 1
+            doc = doc[(page - 1) * 100:page * 100]
+    print(json.dumps(doc))
+    sys.exit(0)
+print("stub: no route for: " + joined, file=sys.stderr)
+sys.exit(1)
+'''
+
+MANIFEST_ROUTES = [
+    [r"^gh api repos/[^/]+/[^/]+/issues/comments/(\d+)", "comment_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/issues/(\d+)/comments", "issue_{0}_comments.json"],
+    [r"^gh api repos/[^/]+/[^/]+/pulls/(\d+)/reviews", "pr_{0}_reviews.json"],
+    [r"^gh api repos/[^/]+/[^/]+/pulls/(\d+)/comments", "pr_{0}_review_comments.json"],
+    [r"^gh api repos/[^/]+/[^/]+/commits/([0-9a-f]+)/check-runs", "checks_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/pulls/(\d+)", "pr_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/issues/(\d+)$", "issue_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release\.yml/runs", "release_runs.json"],
+    [r"^gh api search/issues\?q=.*is:pr", "prs_search.json"],
+    [r"^gh api search/issues", "goals_search.json"],
+    [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
+    [r"^glab api projects/\d+/merge_requests/(\d+)$", "mr_{0}.json"],
+    [r"^oc-ro get pods", "pods.json"],
+    [r"^buzz messages get", "buzz_events.json"],
+]
+
+APPROVER_HEX = {
+    "brian": "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1",
+    "dkliban": "643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710",
+    "decko": "84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd",
+    "brians-claude": "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db",
+}
+
+
+def load_module(name, path):
+    """Load one of the extensionless bin/ scripts as a module, the same way
+    alcove-gate loads goal-yes."""
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+GOAL_YES = load_module("goal_yes_test", os.path.join(ALCOVE_BIN, "goal-yes"))
+
+
+def schnorr_sign(msg32, x, gy):
+    """BIP340 signature with the module's own field arithmetic, so the tests
+    can hand goal-yes and alcove-gate events that really verify. The key is
+    flipped when the public key's y is odd, because verification lifts the
+    x-only public key to the even-y point (BIP340)."""
+    n = gy._N
+    pub_point = gy._mul(gy._G, x)
+    if pub_point[1] % 2 != 0:
+        x = n - x
+    pub = pub_point[0].to_bytes(32, "big")
+    k0 = int.from_bytes(hashlib.sha256(x.to_bytes(32, "big") + msg32).digest(), "big") % n
+    if k0 == 0:
+        k0 = 1
+    big_r = gy._mul(gy._G, k0)
+    k = k0 if big_r[1] % 2 == 0 else n - k0
+    e = int.from_bytes(gy._tagged("BIP0340/challenge",
+                                   big_r[0].to_bytes(32, "big") + pub + msg32), "big") % n
+    s = (k + e * x) % n
+    return big_r[0].to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def signed_event(gy, content, x, created_at, kind=9, tags=None):
+    ev = {"pubkey": gy._mul(gy._G, x)[0].to_bytes(32, "big").hex(),
+          "created_at": created_at, "kind": kind, "tags": tags or [], "content": content}
+    ev["id"] = gy.event_id(ev)
+    ev["sig"] = schnorr_sign(bytes.fromhex(ev["id"]), x, gy).hex()
+    return ev
+
+
+class StubSource:
+    """A temp dir holding the router stubs (gh, glab, oc-ro, buzz) and their
+    fixture files, plus the manifest routing table."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="alcove-stub-")
+        self.data = os.path.join(self.dir, "data")
+        os.makedirs(self.data)
+        router = os.path.join(self.dir, "router.py")
+        with open(router, "w") as f:
+            f.write(ROUTER)
+        for name in ("gh", "glab", "oc-ro", "buzz"):
+            path = os.path.join(self.dir, name)
+            shutil.copy(router, path)
+            os.chmod(path, 0o755)
+        self.write("manifest.json", {"routes": MANIFEST_ROUTES})
+        self.write("none.json", {})
+
+    def write(self, name, doc):
+        with open(os.path.join(self.data, name), "w") as f:
+            json.dump(doc, f)
+
+    def read(self, name):
+        with open(os.path.join(self.data, name)) as f:
+            return json.load(f)
+
+    def env(self, **extra):
+        return dict(os.environ, PATH=self.dir + ":" + os.environ["PATH"],
+                    STUB_DATA=self.data, **extra)
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class AlcoveGateRunTest(unittest.TestCase):
+    """The whole gate, run as a script, twice against stubbed gh, glab, oc-ro
+    and buzz: the first run records and prints nothing, the second with no
+    change prints nothing, then one change per source prints exactly one
+    line."""
+
+    T0 = 1790000000
+
+    def setUp(self):
+        self.src = StubSource()
+        self.addCleanup(self.src.cleanup)
+        self.gate = os.path.join(ALCOVE_BIN, "alcove-gate")
+        self.state = os.path.join(self.src.dir, "state.json")
+        self.t = self.T0
+        self.goal_body = ("## Goal\nShip the exclude_labels trial.\n\n"
+                          "## Acceptance criteria\n- [ ] it works\n- [ ] tests pass\n\n"
+                          "## Approach\nlater\n")
+        chash = GOAL_YES.criteria_hash(self.goal_body)
+        self.record = (f"goal-yes: by=Decko de Brito author=decko criteria_sha256={chash} "
+                       "yes=https://github.com/alcove-ai/alcove/issues/1#issuecomment-500 "
+                       "at=2026-12-23T00:00:00Z")
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 600))
+        # 148 bot comments push the record past the first page, so the run
+        # proves the gate pages past 100 comments (a yes on a long issue).
+        comments = [{"id": 1000 + i, "user": {"login": "alcove-bot"}, "body": f"note {i}",
+                     "updated_at": iso} for i in range(148)]
+        comments.append({"id": 800, "user": {"login": "decko"},
+                         "body": "promoted by https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/31",
+                         "updated_at": iso})
+        comments.append({"id": 900, "user": {"login": "alcove-bot"}, "body": self.record,
+                         "updated_at": iso})
+        self.src.write("goals_search.json", {"items": [{"number": 1}]})
+        self.src.write("issue_1.json", {"number": 1, "state": "open", "body": self.goal_body,
+                                         "labels": [{"name": "alcove-dev-goal"}],
+                                         "updated_at": iso})
+        self.src.write("issue_1_comments.json", comments)
+        self.src.write("comment_500.json", {"user": {"login": "decko"},
+                                            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1"})
+        self.src.write("prs_search.json", {"items": [{"number": 2}]})
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40}, "title": "the trial"})
+        self.src.write("checks_" + "a" * 40 + ".json",
+                       {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})
+        self.src.write("pr_2_reviews.json", [{"user": {"login": "decko"}, "state": "CHANGES_REQUESTED"}])
+        self.src.write("issue_2_comments.json", [])
+        self.src.write("pr_2_review_comments.json", [])
+        self.src.write("release_runs.json", {"workflow_runs": [
+            {"id": 11, "status": "completed", "conclusion": "success", "head_sha": "b" * 40}]})
+        self.src.write("mr_31.json", {"state": "opened", "updated_at": iso, "detailed_merge_status": "can_be_merged"})
+        self.src.write("pods.json", {"items": [
+            {"metadata": {"name": "alcove-dev-1"}, "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Running"}}]})
+        # Older than the gate's first one-hour lookback, so run 1 is quiet.
+        self.src.write("buzz_events.json", [
+            {"id": "old", "pubkey": APPROVER_HEX["brian"], "created_at": self.T0 - 7200,
+             "content": "earlier note", "tags": []}])
+
+    def run_gate(self, state=None, stall=None):
+        env = self.src.env(GATE_STATE=state or self.state, GATE_NOW=str(self.t))
+        if stall is not None:
+            env["GATE_STALL_S"] = str(stall)
+        p = subprocess.run(["python3", self.gate], capture_output=True, text=True, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return [l for l in p.stdout.splitlines() if l.strip()]
+
+    def step(self):
+        self.t += 60
+
+    def test_run_twice_then_one_change_per_source(self):
+        # First run records and prints nothing.
+        self.assertEqual(self.run_gate(), [])
+        self.assertTrue(os.path.exists(self.state))
+        # Second run with no change prints nothing.
+        self.step()
+        self.assertEqual(self.run_gate(), [])
+
+        def one_line(prefix):
+            self.step()
+            lines = self.run_gate()
+            self.assertEqual(len(lines), 1, f"{prefix}: exactly one line, got {lines}")
+            self.assertTrue(lines[0].startswith(prefix), f"{prefix}: got {lines[0]}")
+
+        # Goal: a human comment is a change...
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+        comments = self.src.read("issue_1_comments.json")
+        comments.append({"id": 802, "user": {"login": "decko"}, "body": "looking good",
+                         "updated_at": iso})
+        self.src.write("issue_1_comments.json", comments)
+        one_line("Goal issue #1 changed")
+        # ...but the agent's own comment never wakes the agent.
+        comments.append({"id": 999, "user": {"login": "alcove-bot"}, "body": "progress",
+                         "updated_at": iso})
+        self.src.write("issue_1_comments.json", comments)
+        self.step()
+        self.assertEqual(self.run_gate(), [], "an alcove-bot comment must not wake the agent")
+        # Goal body wording change (criteria untouched, approval survives).
+        issue = self.src.read("issue_1.json")
+        issue["body"] = self.goal_body.replace("Ship the exclude_labels trial.",
+                                               "Ship the exclude_labels trial, revised.")
+        self.src.write("issue_1.json", issue)
+        one_line("Goal issue #1 changed")
+        # Open PR: a check moves.
+        self.src.write("checks_" + "a" * 40 + ".json",
+                       {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]})
+        one_line("Pull request #2 changed")
+        # ...a review comment arrives (Decko's blockers on 797 were there).
+        self.src.write("pr_2_review_comments.json",
+                       [{"id": 123, "user": {"login": "decko"}, "body": "blocker: readiness"}])
+        one_line("Pull request #2 changed")
+        # ...an issue comment on the PR arrives.
+        self.src.write("issue_2_comments.json",
+                       [{"id": 124, "user": {"login": "dkliban"}, "body": "note"}])
+        one_line("Pull request #2 changed")
+        # Release run changes.
+        self.src.write("release_runs.json", {"workflow_runs": [
+            {"id": 12, "status": "completed", "conclusion": "success", "head_sha": "c" * 40}]})
+        one_line("Release run changed")
+        # Promotion MR changes.
+        self.src.write("mr_31.json", {"state": "merged", "updated_at": iso,
+                                      "detailed_merge_status": "merged"})
+        one_line("Promotion MR !31 changed")
+        # Staging pods change.
+        self.src.write("pods.json", {"items": [
+            {"metadata": {"name": "alcove-dev-1"}, "spec": {"containers": [{"image": "img:1"}]},
+             "status": {"phase": "Succeeded"}}]})
+        one_line("Staging pods changed")
+        # A new approver post in #alcove-bench.
+        events = self.src.read("buzz_events.json")
+        events.append({"id": "new", "pubkey": APPROVER_HEX["decko"], "created_at": self.t,
+                       "content": "checking in", "tags": []})
+        self.src.write("buzz_events.json", events)
+        one_line("Approver message in #alcove-bench from Decko de Brito: checking in")
+        # And a steady run after all that is quiet again.
+        self.step()
+        self.assertEqual(self.run_gate(), [])
+
+    def test_a_pr_appearing_after_an_empty_first_look_briefs(self):
+        # The first look may legitimately see no open PRs; an empty state is
+        # not "no state", or a PR opening later would never wake the agent.
+        self.src.write("prs_search.json", {"items": []})
+        self.assertEqual(self.run_gate(), [])
+        self.step()
+        self.src.write("prs_search.json", {"items": [{"number": 2}]})
+        lines = self.run_gate()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("Pull request #2 changed"), lines)
+
+    def test_stall_wakes_only_on_a_verified_yes(self):
+        # The record sits past the first 100 comments, the linked comment is
+        # decko's, so the goal counts as approved and the stall brief fires.
+        stall_state = os.path.join(self.src.dir, "stall.json")
+        self.assertEqual(self.run_gate(state=stall_state, stall=100),
+                         ["Approved goal #1 still has open steps and nothing has moved "
+                          "for 0 h. Take its next open step."])
+        # The same record posted by a stranger never counts: no stall brief.
+        forged = [c for c in self.src.read("issue_1_comments.json") if c["id"] != 900]
+        forged.append({"id": 901, "user": {"login": "stranger"}, "body": self.record,
+                       "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 600))})
+        self.src.write("issue_1_comments.json", forged)
+        forged_state = os.path.join(self.src.dir, "forged.json")
+        self.assertEqual(self.run_gate(state=forged_state, stall=100), [])
+        # And a record whose linked yes is a stranger's comment does not
+        # count either: the gate re-checks the link itself.
+        self.src.write("comment_500.json", {"user": {"login": "stranger"},
+                                            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1"})
+        self.assertEqual(self.run_gate(state=os.path.join(self.src.dir, "s2.json"), stall=100), [])
+
+
+class GoalYesTest(unittest.TestCase):
+    """goal-yes run for real: the login set, the same-issue and same-goal
+    checks, and the record it posts."""
+
+    def setUp(self):
+        self.src = StubSource()
+        self.addCleanup(self.src.cleanup)
+        self.tool = os.path.join(ALCOVE_BIN, "goal-yes")
+        body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n## Approach\nlater\n")
+        self.src.write("goals_search.json", {"items": []})
+        self.src.write("issue_1.json", {"number": 1, "state": "open", "body": body,
+                                        "labels": [{"name": "alcove-dev-goal"},
+                                                   {"name": "bug"}],
+                                        "updated_at": "2026-12-23T00:00:00Z"})
+        self.src.write("comment_500.json", {
+            "user": {"login": "decko"},
+            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1",
+            "html_url": "https://github.com/alcove-ai/alcove/issues/1#issuecomment-500"})
+        self.src.write("comment_501.json", {
+            "user": {"login": "decko"},
+            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/2",
+            "html_url": "https://github.com/alcove-ai/alcove/issues/2#issuecomment-501"})
+
+    def run_tool(self, *args):
+        p = subprocess.run(["python3", self.tool, *args], capture_output=True, text=True,
+                           env=self.src.env())
+        return p
+
+    def comment_log(self):
+        path = os.path.join(self.src.data, "comment_log")
+        with open(path) as f:
+            return f.read()
+
+    def test_comment_yes_records(self):
+        p = self.run_tool("1", "--comment", "500")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.comment_log()
+        self.assertIn("goal-yes: by=Decko de Brito author=decko", log)
+        self.assertIn("yes=https://github.com/alcove-ai/alcove/issues/1#issuecomment-500", log)
+
+    def test_comment_from_another_issue_is_refused(self):
+        p = self.run_tool("1", "--comment", "501")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("does not belong to issue #1", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")))
+
+    def test_ddebrito_is_not_an_approver_login(self):
+        # Decko's login is decko; ddebrito is a different account with only
+        # read access, so a yes from it must be refused.
+        self.src.write("comment_502.json", {
+            "user": {"login": "ddebrito"},
+            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1",
+            "html_url": "https://github.com/alcove-ai/alcove/issues/1#issuecomment-502"})
+        p = self.run_tool("1", "--comment", "502")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("not one of the three approvers", p.stderr)
+        # A yes from the real login works.
+        self.src.write("comment_502.json", {
+            "user": {"login": "decko"},
+            "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1",
+            "html_url": "https://github.com/alcove-ai/alcove/issues/1#issuecomment-502"})
+        p = self.run_tool("1", "--comment", "502")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_trigger_label_refused(self):
+        issue = self.src.read("issue_1.json")
+        issue["labels"] = [{"name": "alcove-dev-goal"}, {"name": "needs-planning"}]
+        self.src.write("issue_1.json", issue)
+        p = self.run_tool("1", "--comment", "500")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("still carries trigger label", p.stderr)
+
+    def test_buzz_yes(self):
+        # In-process so the test can hand the tool a keyset with a test key;
+        # the crypto is the module's own BIP340 verify.
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gy = load_module("goal_yes_buzz", self.tool)
+            x = 0x1234567890ABCDEF
+            ev = signed_event(gy, "yes on goal #1, go ahead", x, int(time.time()))
+            self.src.write("buzz_events.json", [ev])
+            self.src.write("comment_500.json", {"user": {"login": "x"}, "issue_url": ""})
+            gy.APPROVER_KEYS = {ev["pubkey"]: "Test Approver"}
+            self.assertEqual(gy.main(["goal-yes", "1", "--buzz", ev["id"]]), 0)
+            self.assertIn("author=" + ev["pubkey"][:8], self.comment_log())
+            # A signed event that is not about this goal never approves it.
+            ev2 = signed_event(gy, "yes, ship the other thing", x, int(time.time()))
+            self.src.write("buzz_events.json", [ev2])
+            self.assertEqual(gy.main(["goal-yes", "1", "--buzz", ev2["id"]]), 2)
+            # A stranger's key is refused even when the event verifies.
+            ev3 = signed_event(gy, "yes on goal #1", 0x99999, int(time.time()))
+            self.src.write("buzz_events.json", [ev3])
+            rc = gy.main(["goal-yes", "1", "--buzz", ev3["id"]])
+            self.assertEqual(rc, 2)
+
+    def test_gate_verifies_a_buzz_yes_itself(self):
+        # alcove-gate's own re-check of a record's linked buzz yes.
+        gate = load_module("alcove_gate_verify", os.path.join(ALCOVE_BIN, "alcove-gate"))
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            x = 0x1234567890ABCDEF
+            ev = signed_event(gate.goal_yes, "yes on goal #1, go ahead", x, int(time.time()))
+            self.src.write("buzz_events.json", [ev])
+            gate.APPROVERS = {ev["pubkey"]: "Test Approver"}
+            record = (f"goal-yes: by=Test Approver author={ev['pubkey'][:8]} "
+                      f"criteria_sha256={'0' * 64} yes=buzz:chan/{ev['id']} at=t")
+            m = gate.YES_LINE.search(record)
+            self.assertTrue(gate._verify_yes("1", m))
+            # Not about this goal: the yes does not check out.
+            ev2 = signed_event(gate.goal_yes, "unrelated", x, int(time.time()))
+            self.src.write("buzz_events.json", [ev2])
+            record2 = record.replace(ev["id"], ev2["id"])
+            m2 = gate.YES_LINE.search(record2)
+            self.assertFalse(gate._verify_yes("1", m2))
 
 
 if __name__ == "__main__":

@@ -29,35 +29,25 @@
 # URL must stay on the Bridge host, so the token is only ever sent to the
 # staging Bridge.
 # Run control (Brian's decision, staff 3b66fbde, 2026-12-23): the .alcove/
-# agents are never part of this agent's work, so starting, retrying or
-# cancelling their runs is refused before the forward, on both paths. Reading
-# (workflows and runs list, export, agents list, logs, status) stays open.
-# Refused: top level run/cancel/retry (a model session), workflows run and
-# agents run (a workflow), workflows cancel (a run). There is no retry
-# subcommand in the CLI today; the word is refused anyway so one added later
-# is covered from day one.
+# agents are never part of this agent's work, so alcove-run-guard refuses
+# every command that is not a read, before the forward, on both paths. It
+# finds the subcommand after skipping flags and their values, so
+# `alcove --team X run` and `alcove --team X workflows run` are refused like
+# their bare forms, and it allows only the read commands of each group.
+# Reading (workflows and runs list, export, agents list and
+# check-credentials, logs, status) stays open. `|| exit $?` (not
+# `if ! ...; then exit $?`, whose $? is the inverted status, staff review of
+# PR 97): a refusal must reach the caller as the guard's own nonzero exit
+# code, never as success.
+alcove-run-guard "$@" || exit $?
+
 if [ -z "${BROKER_MODE:-}" ]; then
-  case "${1:-}" in
-    run|cancel|retry)
-      echo "alcove: refusing subcommand '$1': the .alcove/ agents are never part of this agent's work (staff 3b66fbde)" >&2; exit 2 ;;
-  esac
-  case "${1:-}:${2:-}" in
-    workflows:run|workflows:cancel|workflows:retry|agents:run|agents:cancel|agents:retry)
-      echo "alcove: refusing '$1 $2': the .alcove/ agents are never part of this agent's work (staff 3b66fbde)" >&2; exit 2 ;;
-  esac
   exec broker-client alcove "$@"
 fi
 
 set -uo pipefail
 case "${1:-}" in
-  run|cancel|retry)
-    echo "alcove: refusing subcommand '$1': the .alcove/ agents are never part of this agent's work (staff 3b66fbde)" >&2; exit 2 ;;
-  login|logout|config|profile) echo "alcove: refusing subcommand '$1': it exposes or replaces stored credentials (the token stays in the broker's mounted Secret)" >&2; exit 2 ;;
   help|-h|--help|version|--version) exec /usr/bin/alcove "$@" ;;
-esac
-case "${1:-}:${2:-}" in
-  workflows:run|workflows:cancel|workflows:retry|agents:run|agents:cancel|agents:retry)
-    echo "alcove: refusing '$1 $2': the .alcove/ agents are never part of this agent's work (staff 3b66fbde)" >&2; exit 2 ;;
 esac
 for a in "$@"; do
   case "$a" in
