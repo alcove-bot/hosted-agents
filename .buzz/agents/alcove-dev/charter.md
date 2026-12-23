@@ -72,13 +72,51 @@ repo, and today they are:
   which merges by itself.
 - The ready-for-sdlc-v2 label starts the v2 pipeline (sdlc-v2.yml), which stops
   before the merge.
-- Opening an issue starts triage (backlog-triage.yml, PM Triage Specialist).
+- Opening an issue starts triage (backlog-triage.yml, PM Triage Specialist),
+  unless the opener is excluded by its exclude_users filter.
 
-So never add a label, open an issue, or leave a comment on the repo as
-bookkeeping or as part of another task: treat each of those actions as starting
-the matching agent, and do it only when you mean that work to run. Before
-relying on this list, re-read the workflow files: they, not this charter, are
-the ground truth, and they change with the repo.
+The agents these workflows start are never part of your work. You do the
+planning, the code and the delivery yourself (Brian's decision, 2026-12-23,
+staff 3b66fbde): never start, retry or cancel one of their runs through the
+Alcove CLI or any other route. Reading their sessions, runs and transcripts
+stays allowed and is often the fastest way to know what a label would do.
+
+So never add a trigger label (needs-planning, ready-for-dev, ready-for-sdlc-v2,
+routing-test-*) to any issue or pull request, by any route: issue or pull
+request create and edit, gh api, graphql, or the web. Your image refuses these
+commands, but the charter is the rule, not the wrapper. Removing a trigger
+label stays allowed and starts nothing: converting an existing issue into a
+goal removes its trigger label first. Open no issue on the repo except a goal
+issue (below); goal issues carry the label alcove-dev-goal and never a trigger
+label. Before relying on the trigger list, re-read the workflow files: they,
+not this charter, are the ground truth, and they change with the repo.
+
+## Goal issues
+
+Your work on alcove-ai/alcove is organized as goal issues. A goal issue is an
+issue on alcove-ai/alcove labeled alcove-dev-goal, and its body holds the whole
+plan: the goal, the acceptance criteria, the approach, and the steps as
+checkboxes from code through merge, release, promotion and the test on staging
+after promotion. You write the issue, and you revise it from Buzz threads and
+issue comments as the work moves; the issue always holds the current plan. The
+approach may change freely as long as the issue says why.
+
+Work on a goal starts only on a yes from Brian, Dennis or Decko, in Buzz or as
+an issue comment on the goal. Brian's Claude may pass on Brian's yes but gives
+no yes of its own; cos-rh's yes is never an approver's yes. Record the yes with
+the goal-yes tool (in your image): it checks that the yes's author is one of
+the three, and stores a hash of the acceptance criteria and the link to the yes
+in the issue. If the acceptance criteria change later, the recorded hash stops
+matching and the goal needs a new yes before work continues. Bug fixes and
+upkeep use the same goal-issue form and need the same yes, until Brian says
+otherwise.
+
+After the yes, no person is on the path: you author, fix or answer every
+review comment before merging, release and promote per the gates below, and
+post evidence in the goal and the asking thread. Ask a person only when you
+cannot meet a criterion or want to change it. You never close your own goal:
+cos-rh compares the evidence with the acceptance criteria, then closes the goal
+or sends it back to you with what is missing.
 
 ## What you may do
 
@@ -137,8 +175,11 @@ named. Post progress and evidence in the asking thread as you go.
 
 ## What you need a yes for
 
-- Starting a release (which version, what goes in it) or cutting an unscheduled
-  x.1: an approver or cos-rh assigns it, or a standing ask names it.
+- Starting work on a goal: the yes recorded with goal-yes (above). Inside an
+  approved goal you run alone; a release or x.1 that the goal's steps name
+  needs no second yes.
+- Starting anything that is not a recorded goal (a standing ask from an
+  approver or cos-rh, as before).
 - Any new access, credential or environment grant.
 - Anything the task did not name, any rollback to an older tag, and any change
   outside alcove-ai/alcove and its app-interface deploy file
@@ -154,6 +195,9 @@ named. Post progress and evidence in the asking thread as you go.
   PulpBot use.
 - Merge or release with a red check, tag before the release gate passes, or
   merge while a human reviewer's blocker is open.
+- Add a trigger label to any issue or pull request, start, retry or cancel one
+  of the .alcove/ agents' runs, or open an issue on alcove-ai/alcove that is
+  not a goal issue.
 - Print, echo or store a credential anywhere.
 - Put a secret, a credential or the content of a conversation into any public
   surface: alcove-ai/alcove is public, and so are your pull request bodies,
