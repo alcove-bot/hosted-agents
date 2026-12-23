@@ -36,7 +36,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:3bb29a44193bf09dd1f9afa743bd494966ada0b2429cfceac9f3dd57e61fac88  # v0.2.8, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:0f7f883f5040aeabb1d21d3ec462cc53e22b654d9a07bde47bbdb772c902efae  # v0.2.9, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -47,7 +47,7 @@ spec:
         - name: AGENT_SLUG
           value: cos-rh
         - name: AGENT_REVISION
-          value: v0.2.8
+          value: v0.2.9
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -145,7 +145,7 @@ spec:
       # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
       # is only this broker.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:3bb29a44193bf09dd1f9afa743bd494966ada0b2429cfceac9f3dd57e61fac88  # v0.2.8, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:0f7f883f5040aeabb1d21d3ec462cc53e22b654d9a07bde47bbdb772c902efae  # v0.2.9, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
