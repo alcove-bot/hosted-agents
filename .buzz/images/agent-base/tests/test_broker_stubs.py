@@ -5,6 +5,7 @@
 # gate the local path. cos-tick must read no token file itself. Run by
 # test-broker-stubs.yml whenever any agent image's wrappers change.
 import os
+import subprocess
 import unittest
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -103,6 +104,73 @@ class ForwardingTest(unittest.TestCase):
             self.assertLess(guard, src.index("/usr/bin/gh"), path)
             self.assertLess(fwd, src.index("$SEC/GH_TOKEN"), path)
             self.assertIn("GH_HOST", src, path)
+
+    def test_alcove_dev_gh_refuses_trigger_labels_before_the_forward(self):
+        # staff 3b66fbde: adding a trigger label starts a .alcove/ agent, and
+        # those agents are never part of alcove-dev's work. The guard runs
+        # before the forward, so both paths refuse.
+        src, path = wrapper("buzz-agent-alcove-dev", "gh")
+        call = src.index("gh-label-guard")
+        fwd = src.index("exec broker-client")
+        self.assertLess(call, fwd, f"{path}: the label guard must run before the forward")
+
+    def test_gh_label_guard(self):
+        path = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin", "gh-label-guard")
+
+        def guard(*args):
+            return subprocess.run(["python3", path, *args], capture_output=True, text=True)
+
+        # Refused: every route that would add a trigger label.
+        for args in (
+            ("issue", "create", "--label", "needs-planning"),
+            ("issue", "edit", "7", "--add-label", "ready-for-sdlc-v2"),
+            ("pr", "create", "--label=ready-for-dev"),
+            ("pr", "edit", "9", "--add-label=routing-test-triage"),
+            ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=needs-planning"),
+            ("api", "-X", "PUT", "repos/o/r/issues/7/labels/ready-for-dev"),
+        ):
+            p = guard(*args)
+            self.assertEqual(p.returncode, 2, f"{args}: must refuse, got {p.returncode} {p.stderr}")
+            self.assertIn("3b66fbde", p.stderr, f"{args}: the refusal names the decision")
+        # Allowed: reads, removals, non-trigger labels, the goal label.
+        for args in (
+            ("issue", "create", "--label", "bug"),
+            ("issue", "edit", "7", "--remove-label", "needs-planning"),
+            ("issue", "edit", "7", "--add-label", "alcove-dev-goal"),
+            ("pr", "view", "9", "--json", "labels"),
+            ("api", "repos/o/r/issues/7/labels/needs-planning"),
+            ("api", "-X", "DELETE", "repos/o/r/issues/7/labels/needs-planning"),
+            ("run", "list"),
+        ):
+            p = guard(*args)
+            self.assertEqual(p.returncode, 0, f"{args}: must allow, got {p.returncode} {p.stderr}")
+        self.assertEqual(guard("--test").returncode, 0, "the built-in self test passes")
+
+    def test_alcove_stub_refuses_run_control(self):
+        # staff 3b66fbde: never start, retry or cancel the .alcove/ agents'
+        # runs. Both paths (before and after the forward) refuse.
+        src, path = wrapper("buzz-agent-alcove-dev", "alcove")
+        for refused in ("run|cancel|retry",
+                        "workflows:run|workflows:cancel|workflows:retry",
+                        "agents:run|agents:cancel|agents:retry"):
+            self.assertIn(refused, src, path)
+        fwd = src.index("exec broker-client")
+        self.assertLess(src.index("workflows:run|workflows:cancel"), fwd,
+                        f"{path}: the session path must refuse too")
+
+    def test_alcove_gate_and_goal_yes(self):
+        # The gate and the yes recorder are plain session-side tools: no
+        # BROKER_MODE, no secret path, everything reached through the broker
+        # stubs (gh, glab, oc-ro) and the buzz CLI. Their self tests pass.
+        for name, selftest_env in (("alcove-gate", "GATE_SELFTEST"), ("goal-yes", "GOAL_YES_SELFTEST")):
+            src, path = wrapper("buzz-agent-alcove-dev", name)
+            self.assertNotIn("/run/secrets", src, path)
+            self.assertNotIn("GH_TOKEN", src, path)
+            env = dict(os.environ, **{selftest_env: "1"})
+            p = subprocess.run(["python3", path], capture_output=True, text=True, env=env)
+            self.assertEqual(p.returncode, 0, f"{path} self test: {p.stdout} {p.stderr}")
+            self.assertIn("ok", p.stdout, path)
+
 
     def test_glab_stubs(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):

@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""gh-label-guard: refuses adding a trigger label to an issue or pull request
+on github.com by any route (Brian's decision, staff 3b66fbde, 2026-12-23).
+
+The .alcove/ workflows in alcove-ai/alcove start real agent work from labels:
+needs-planning, ready-for-dev, ready-for-sdlc-v2 and routing-test-* are
+triggers, and alcove-dev must never start that work. This guard is called by
+the gh stub before it forwards to the broker, so both the session path and
+the sidecar path refuse. It exits 0 to allow and 2 to refuse.
+
+Routes it refuses when a trigger label would be added:
+  gh issue create --label / gh issue edit --add-label (pr the same; values
+    may be comma separated; --remove-label stays allowed: removing a trigger
+    label starts nothing, and converting an issue into a goal removes its
+    trigger label first)
+  gh api POST/PATCH/PUT on an issues/PR path whose labels field (a -f/-F
+    labels=... pair or a JSON body from --input or a JSON -f value) carries a
+    trigger name; the add-labels endpoint .../labels with a write method
+  gh api .../labels/<name> with a write method (adding a label by name; the
+    DELETE on that path removes and stays allowed)
+  gh graphql (or gh api graphql): any query touching addLabelsToLabelable or
+    naming a trigger label (label ids cannot be name-checked, so this is
+    conservative on purpose)
+
+Label definition creation (gh label create) is not a trigger and stays
+allowed. Reads (view, list, api GET) never match. Matching is
+case-insensitive like GitHub's labels. The trigger set is the workflow files'
+truth, re-read before it changes.
+
+  gh-label-guard <gh args...>   # what the stub runs
+  gh-label-guard --test         # self test, for CI
+"""
+import json
+import os
+import sys
+
+TRIGGER_EXACT = {"needs-planning", "ready-for-dev", "ready-for-sdlc-v2"}
+TRIGGER_PREFIX = ("routing-test-",)
+GOAL_LABEL = "alcove-dev-goal"
+
+VALUE_FLAGS = {"-X", "--method", "-f", "--field", "-F", "--raw-field",
+               "--input", "-H", "--header", "--hostname", "-q", "--jq"}
+WRITE_METHODS = {"POST", "PATCH", "PUT"}
+LABEL_FLAGS = {"--label", "--add-label", "--labels"}
+REMOVE_FLAGS = {"--remove-label", "--remove-labels"}
+ADD_FLAGS_API = {"labels", "labels[]", "labels[0]", "add_labels", "add_labels[]"}
+
+
+def is_trigger(name):
+    n = str(name).strip().strip('"').strip("'").lower()
+    if "," in n:
+        return any(is_trigger(p) for p in n.split(","))
+    return n in TRIGGER_EXACT or n.startswith(TRIGGER_PREFIX)
+
+
+def fail(msg):
+    print(f"gh: refusing: {msg}", file=sys.stderr)
+    return 2
+
+
+def label_candidates(args):
+    """Label names from --label/--add-label style flags, honoring quoting the
+    shell already split."""
+    out, prev = [], None
+    for a in args:
+        if prev in LABEL_FLAGS and not a.startswith("-"):
+            out.extend(p.strip() for p in a.split(","))
+            prev = None
+            continue
+        prev = None
+        if a.startswith("--") and "=" in a:
+            flag, val = a.split("=", 1)
+            if flag in LABEL_FLAGS:
+                out.extend(p.strip() for p in val.split(","))
+        elif a in LABEL_FLAGS:
+            prev = a
+    return out
+
+
+def issue_or_pr(args):
+    return len(args) >= 2 and args[0] in ("issue", "pr") and args[1] in ("create", "edit")
+
+
+def check_issue_or_pr(args):
+    for name in label_candidates(args[2:]):
+        if is_trigger(name):
+            return fail(f"adding trigger label '{name}' would start a .alcove/ agent (staff 3b66fbde)")
+    if args[1] == "create":
+        # A trigger label in --label at creation is caught above; --body cannot add labels.
+        pass
+    return 0
+
+
+def api_parts(args):
+    """(path, method, field_pairs, input_texts) for a gh api invocation."""
+    path, method, fields, texts = "", None, [], []
+    prev = None
+    for a in args:
+        if prev is not None:  # value of the previous flag
+            if prev in {"-X", "--method"}:
+                method = a.upper()
+            elif prev in {"-f", "--field", "-F", "--raw-field"}:
+                fields.append(a)
+            elif prev == "--input":
+                try:
+                    with open(a) as f:
+                        texts.append(f.read())
+                except OSError as e:
+                    texts.append("")  # unreadable input: nothing to screen
+                    print(f"gh-label-guard: cannot read {a}: {e}", file=sys.stderr)
+            prev = None
+            continue
+        if a.startswith("-"):
+            if a.startswith("--") and "=" in a:
+                flag, val = a.split("=", 1)
+                if flag in {"-X", "--method"}:
+                    method = val.upper()
+                elif flag in {"-f", "--field", "-F", "--raw-field"}:
+                    fields.append(val)
+                elif flag == "--input":
+                    texts.append(val)  # a file name; opened above on the value path
+                    prev = "--input-open"
+                prev = None
+            else:
+                prev = a
+            continue
+        if not path:
+            path = a
+    if method is None:
+        method = "POST" if (fields or any(t is not None for t in texts)) else "GET"
+    return path, method, fields, [t for t in texts if t]
+
+
+def json_label_names(text):
+    """Label names from a JSON body's labels key, or None when it is not JSON
+    or carries no labels key."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(doc, dict) and "labels" in doc:
+        labels = doc["labels"]
+        if isinstance(labels, str):
+            return [labels]
+        if isinstance(labels, list):
+            return [l.get("name") if isinstance(l, dict) else l for l in labels]
+        return [labels]
+    return None
+
+
+def check_api(args):
+    path, method, fields, texts = api_parts(args)
+    if path.rstrip("/").endswith("/graphql") or path == "graphql":
+        blob = " ".join(args) + " " + " ".join(texts)
+        if "addLabelsToLabelable" in blob:
+            return fail("graphql addLabelsToLabelable can add trigger labels by id (staff 3b66fbde)")
+        for name in TRIGGER_EXACT:
+            if name in blob:
+                return fail(f"graphql query names trigger label '{name}' (staff 3b66fbde)")
+        if "routing-test-" in blob:
+            return fail("graphql query names a routing-test-* trigger label (staff 3b66fbde)")
+        return 0
+    if method not in WRITE_METHODS and not (method == "DELETE"):
+        return 0
+    # PUT .../labels/<name> sets an issue's labels to that name; GET on the
+    # same path only reads it. DELETE removes and stays allowed.
+    if "/labels/" in path and method in WRITE_METHODS:
+        name = path.rsplit("/", 1)[-1]
+        if is_trigger(name):
+            return fail(f"api call sets trigger label '{name}' (staff 3b66fbde)")
+        return 0
+    # .../labels on an issue/PR path: the add-labels endpoint; DELETE removes.
+    if path.rstrip("/").endswith("/labels") and method != "DELETE":
+        blob = " ".join(fields) + " " + " ".join(texts)
+        for name in TRIGGER_EXACT:
+            if name in blob:
+                return fail(f"api call adds trigger label '{name}' (staff 3b66fbde)")
+        if "routing-test-" in blob:
+            return fail("api call adds a routing-test-* trigger label (staff 3b66fbde)")
+        return 0
+    # An issues/PR create or edit: screen the labels context only, so a body
+    # that merely mentions a label name in prose is not refused.
+    if any(s in path for s in ("/issues", "/pulls")) and method in WRITE_METHODS:
+        names = []
+        for f in fields:
+            key, _, val = f.partition("=")
+            if key.strip().lower() in ADD_FLAGS_API:
+                names.extend(p.strip() for p in val.split(","))
+        for t in texts:
+            got = json_label_names(t)
+            if got is not None:
+                names.extend(got)
+        for name in names:
+            if is_trigger(name):
+                return fail(f"api call sets labels including trigger label '{name}' (staff 3b66fbde)")
+    return 0
+
+
+def guard(argv):
+    if not argv:
+        return 0
+    if argv[0] in ("issue", "pr"):
+        if issue_or_pr(argv):
+            return check_issue_or_pr(argv)
+        return 0
+    if argv[0] == "api":
+        return check_api(argv[1:])
+    if argv[0] == "graphql":
+        return check_api(["graphql"] + argv[1:])
+    return 0
+
+
+def self_test():
+    cases = [
+        (["issue", "create", "--label", "bug"], 0),
+        (["issue", "create", "--label", "needs-planning"], 2),
+        (["issue", "create", "--label", "bug,ready-for-dev"], 2),
+        (["issue", "edit", "7", "--add-label", "ready-for-sdlc-v2"], 2),
+        (["issue", "edit", "7", "--remove-label", "needs-planning"], 0),
+        (["issue", "edit", "7", "--remove-label", "ready-for-dev", "--label", "x"], 0),
+        (["pr", "create", "--label=ready-for-dev"], 2),
+        (["pr", "edit", "9", "--add-label=routing-test-triage"], 2),
+        (["pr", "view", "9", "--json", "labels"], 0),
+        (["label", "create", "needs-planning"], 0),
+        (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=needs-planning"], 2),
+        (["api", "-X", "DELETE", "repos/o/r/issues/7/labels/needs-planning"], 0),
+        (["api", "-X", "PUT", "repos/o/r/issues/7/labels/needs-planning"], 2),
+        (["api", "repos/o/r/issues/7/labels/needs-planning"], 0),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels=bug,ready-for-dev"], 2),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels=bug"], 0),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f",
+          'body="the ready-for-dev label starts the pipeline"'], 0),
+        (["api", "repos/o/r/issues", "--input", "/nonexistent-label-guard-input.json"], 0),
+        (["graphql", "-f", "query={ addLabelsToLabelable(input:{}) { clientMutationId } }"], 2),
+        (["graphql", "-f", "query={ viewer { login } }"], 0),
+        (["run", "list"], 0),
+        (["issue", "edit", "7", "--add-label", "alcove-dev-goal"], 0),
+    ]
+    bad = 0
+    for argv, want in cases:
+        got = guard(argv)
+        if got != want:
+            bad += 1
+            print(f"FAIL {argv}: want {want}, got {got}")
+
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write('{"title": "x", "labels": ["ready-for-dev"]}')
+        name = f.name
+    for content, want in (('{"title": "x", "labels": ["ready-for-dev"]}', 2),
+                          ('{"title": "x", "labels": ["bug"]}', 0)):
+        with open(name, "w") as f:
+            f.write(content)
+        got = guard(["api", "-X", "POST", "repos/o/r/issues", "--input", name])
+        if got != want:
+            bad += 1
+            print(f"FAIL json {content}: want {want}, got {got}")
+    os.unlink(name)
+
+    print(f"gh-label-guard self test: {len(cases) + 2} cases, {bad} failures")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        sys.exit(self_test())
+    sys.exit(guard(sys.argv[1:]))

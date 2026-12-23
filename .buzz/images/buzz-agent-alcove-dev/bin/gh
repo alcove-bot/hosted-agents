@@ -14,6 +14,22 @@
 # GH_HOST stays pinned to github.com, so the alcove-bot token (Vault version
 # 2) is only ever sent to github.com. The token is read here from the file, never from
 # argv or the caller's environment.
+#
+# Trigger labels (Brian's decision, staff 3b66fbde, 2026-12-23): adding one
+# of the .alcove/ trigger labels (needs-planning, ready-for-dev,
+# ready-for-sdlc-v2, routing-test-*) to an issue or pull request starts the
+# matching agent, and those agents are never part of alcove-dev's work.
+# gh-label-guard refuses the add by every route (issue/pr create or edit,
+# gh api, graphql) and runs before the forward, so both the session path and
+# the sidecar path refuse. Removing a label stays allowed: converting an
+# issue into a goal removes its trigger label first, and a removal starts
+# nothing.
+case "${1:-}" in
+  issue|pr|api|graphql)
+    if ! gh-label-guard "$@"; then exit $?; fi
+    ;;
+esac
+
 if [ -z "${BROKER_MODE:-}" ]; then exec broker-client gh "$@"; fi
 
 set -uo pipefail
