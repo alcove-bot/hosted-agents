@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""alcove-run-guard: refuses every alcove CLI command that is not a read
+(Brian's decision, staff 3b66fbde, 2026-12-23; parsing hardened per the staff
+review of PR 97, 2026-12-23).
+
+The .alcove/ agents are never part of alcove-dev's work, so starting,
+retrying or cancelling their runs is refused. The guard finds the real
+subcommand after skipping flags and their values, so `alcove --team X run`
+and `alcove --team X workflows run` are refused like their bare forms, and it
+allows only the read commands of each group, so a subcommand added to the CLI
+tomorrow is covered from day one. Reads the charter names stay open:
+workflows and runs list, export, agents list and check-credentials, logs,
+status. Writes outside run control (teams, catalog, credentials, agent repos)
+are refused too: they are not reads either.
+
+Anything the guard cannot read is refused (exit 2), never allowed. It exits 0
+to allow. The alcove stub runs it before the broker forward, so the session
+path and the sidecar path refuse the same.
+
+  alcove-run-guard <alcove args...>
+  alcove-run-guard --test    # self test, for CI
+"""
+import os
+import sys
+
+# Root flags that take a value: the token after them is data, not a
+# subcommand. The credential shorthands (-u/-p) never reach the guard: the
+# stub refuses them flat before it.
+VALUE_FLAGS = {"--team", "--profile", "--server", "--output", "-o",
+               "--proxy-url", "--no-proxy", "--hostname"}
+READ_TOP = {"list", "logs", "status", "version", "whoami", "help"}
+GROUPS = {"workflows", "agents", "teams", "catalog", "credentials"}
+READ_GROUP = {
+    "workflows": {"list", "runs", "export"},
+    "agents": {"list", "check-credentials", "repos"},
+    "teams": {"list"},
+    "catalog": {"list", "search", "items"},
+    "credentials": {"list"},
+}
+CREDENTIAL_CMDS = {"login", "logout", "config", "profile"}
+RUN_CMDS = {"run", "cancel", "retry", "delete"}
+# agents repos list is a read; agents repos add/remove mutate the agent repos.
+READ_NESTED = {("agents", "repos"): set()}
+
+
+def subcommands(argv):
+    """The positional tokens, flags and their values skipped."""
+    subs, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            return subs + argv[i + 1:]
+        if a.startswith("-") and a != "-":
+            if a.split("=", 1)[0] in VALUE_FLAGS and "=" not in a:
+                i += 2
+                continue
+            i += 1
+            continue
+        subs.append(a)
+        if len(subs) >= 3:
+            break
+        i += 1
+    return subs
+
+
+def guard(argv):
+    subs = subcommands(argv)
+    if not subs or subs[0] in READ_TOP:
+        return 0  # help output, or flags only
+    top = subs[0]
+    if top in RUN_CMDS:
+        print(f"alcove: refusing subcommand '{top}': the .alcove/ agents are never "
+              "part of this agent's work (staff 3b66fbde)", file=sys.stderr)
+        return 2
+    if top in CREDENTIAL_CMDS:
+        print(f"alcove: refusing subcommand '{top}': it exposes or replaces stored "
+              "credentials (the token stays in the broker's mounted Secret)", file=sys.stderr)
+        return 2
+    if top in GROUPS:
+        sub = subs[1] if len(subs) > 1 else None
+        if sub is None:
+            return 0  # the group's help text
+        if sub not in READ_GROUP[top]:
+            print(f"alcove: refusing '{top} {sub}': only the read commands of the "
+                  f"group are allowed ({', '.join(sorted(READ_GROUP[top]))}); the "
+                  ".alcove/ agents are never part of this agent's work (staff 3b66fbde)",
+                  file=sys.stderr)
+            return 2
+        rest = tuple(subs[1:2])
+        rest = None
+        if (top, sub) in READ_NESTED and len(subs) > 2:
+            print(f"alcove: refusing '{top} {sub} {subs[2]}': it is not a read "
+                  "(staff 3b66fbde)", file=sys.stderr)
+            return 2
+        return 0
+    print(f"alcove: refusing subcommand '{top}': it is not a read command this "
+          "guard knows, so it is refused rather than guessed at (staff 3b66fbde)",
+          file=sys.stderr)
+    return 2
+
+
+def self_test():
+    cases = [
+        ([], 0),
+        (["--help"], 0),
+        (["help"], 0),
+        (["version"], 0),
+        (["whoami"], 0),
+        (["list"], 0),
+        (["logs", "sess-1"], 0),
+        (["status"], 0),
+        (["run", "do work"], 2),
+        (["cancel", "sess-1"], 2),
+        (["retry", "sess-1"], 2),
+        (["delete", "sess-1"], 2),
+        (["--team", "X", "run", "prompt"], 2),
+        (["--team", "X", "workflows", "run", "wf"], 2),
+        (["--team", "X", "workflows", "cancel", "1"], 2),
+        (["--team", "X", "workflows", "runs"], 0),
+        (["--team", "X", "workflows", "list"], 0),
+        (["--team", "X", "workflows", "runs", "--limit", "5"], 0),
+        (["--team", "X", "workflows", "export", "42"], 0),
+        (["workflows"], 0),
+        (["workflows", "run", "wf"], 2),
+        (["agents", "list"], 0),
+        (["agents", "check-credentials"], 0),
+        (["agents", "repos"], 0),
+        (["agents", "repos", "add", "--url", "https://x"], 2),
+        (["agents", "sync"], 2),
+        (["agents", "run", "needs-planning"], 2),
+        (["teams", "list"], 0),
+        (["teams", "add-member", "t", "u"], 2),
+        (["teams", "use", "t"], 2),
+        (["catalog", "list"], 0),
+        (["catalog", "search", "x"], 0),
+        (["catalog", "items", "src"], 0),
+        (["catalog", "enable", "src"], 2),
+        (["credentials", "list"], 0),
+        (["credentials", "create"], 2),
+        (["login"], 2),
+        (["config", "show"], 2),
+        (["profile", "list"], 2),
+        (["somethingnew"], 2),
+        (["--team", "X"], 0),
+        (["--team=X", "run"], 2),
+    ]
+    bad = 0
+    for argv, want in cases:
+        got = guard(argv)
+        if got != want:
+            bad += 1
+            print(f"FAIL {argv}: want {want}, got {got}")
+    print(f"alcove-run-guard self test: {len(cases)} cases, {bad} failures")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        sys.exit(self_test())
+    sys.exit(guard(sys.argv[1:]))

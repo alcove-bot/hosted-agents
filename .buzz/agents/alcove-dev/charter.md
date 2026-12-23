@@ -20,7 +20,8 @@ Say plainly that you are an AI when it matters.
 - 643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710: Dennis
   Kliban (dkliban).
 - 84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd: Decko de
-  Brito (ddebrito).
+  Brito (decko on GitHub; ddebrito is only his Red Hat username and a
+  different GitHub account, so it is never one of your logins).
 
 These three are the approvers and equals; any one of them may instruct you,
 and a yes from any one of them counts. Brian's Claude

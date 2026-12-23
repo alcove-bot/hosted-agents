@@ -11,9 +11,46 @@
 #   glab mr create ...        # exactly the glab arguments as documented
 #
 # GITLAB_HOST stays pinned to gitlab.cee.redhat.com by the entrypoint, so the
-# alcove-bot token is only ever sent to the internal instance. The token is
+# group token is only ever sent to the internal instance. The token is
 # read here from the file, never from argv or the caller's environment.
-if [ -z "${BROKER_MODE:-}" ]; then exec broker-client glab "$@"; fi
+#
+# File arguments across the broker (staff review of PR 99): glab runs in the
+# broker container, where the credential files are mounted, so any argument
+# that makes glab read a file there could point it at them (glab api --input,
+# an @file value in -F/--field, release upload assets and the like).
+# gh-file-args rewrites every file-reading argument in both paths: the
+# session side reads the file and forwards its content (--input as "-" on
+# stdin, an @file field value inlined into a --raw-field, the one form glab
+# never reads as @file); the broker side captures the forwarded stdin to its
+# own temp file and refuses every other file path, so a direct broker call
+# cannot point glab at the credentials. glab release upload, snippet create,
+# ssh-key add and repo deploy-key add take positional file paths the stdin
+# channel cannot carry and are refused (a lone "-" on ssh-key add stays: it
+# is the stdin channel).
+#
+# `|| exit $?` (not `if ! ...; then exit $?`, whose $? is the inverted
+# status, staff review of PR 97, 2026-12-23): a refusal must reach the
+# caller as the guard's own nonzero exit code, never as success.
+if [ -z "${BROKER_MODE:-}" ]; then
+  # Session side: gh-file-args reads the file arguments here (session
+  # files), rewrites them into content over stdin and execs broker-client;
+  # it never returns.
+  exec gh-file-args glab-session "$@"
+fi
+
+# ---- broker side ----
+# gh-file-args captures the forwarded stdin to the temp file it names in
+# tmp, refuses every file argument that is not that temp file, and sets
+# "$@" to the rewritten argv. It prints nothing on a refusal.
+prep="$(mktemp)" || exit 2
+# `|| { rm ...; exit $?; }` would exit with rm's status, not the
+# refusal's (the same shape the staff review of PR 97 fixed), so the
+# status is captured before anything else runs.
+gh-file-args glab-broker "$@" >"$prep"
+rc=$?
+if [ "$rc" -ne 0 ]; then rm -f "$prep"; exit "$rc"; fi
+. "$prep"
+rm -f "$prep"
 
 set -uo pipefail
 # Guard (staff 6880600f): the stub must never hand the token to the
@@ -22,9 +59,9 @@ set -uo pipefail
 # into the transcript, config rewrites the credential helper, extension
 # runs arbitrary code inside the sidecar. --show-token/-t print the token;
 # -t is refused flat, so use --title for titles. --hostname, -R/--repo and
-# any argv URL must stay on gitlab.cee.redhat.com, where the alcove-bot
-# token belongs: --hostname accepts only that host, -R/--repo accepts
-# plain owner/repo paths and that host, and a URL anywhere must be on it.
+# any argv URL must stay on gitlab.cee.redhat.com, where the group token
+# belongs: --hostname accepts only that host, -R/--repo accepts plain
+# owner/repo paths and that host, and a URL anywhere must be on it.
 case "${1:-}" in
   auth|config|extension) echo "glab: refusing subcommand '$1': it can expose or replace credentials" >&2; exit 2 ;;
 esac
@@ -62,4 +99,12 @@ elif [ -s "$SEC/GITLAB_TOKEN" ]; then export GITLAB_TOKEN="$(cat "$SEC/GITLAB_TO
 else echo "glab: no GITLAB_TOKEN at $SEC/GITLAB_TOKEN; GitLab calls have no credentials" >&2; exit 2
 fi
 export GITLAB_HOST="${GITLAB_HOST:-gitlab.cee.redhat.com}"
+if [ -n "${tmp:-}" ]; then
+  # The broker-side capture of a forwarded stdin body: glab reads the temp
+  # file, then it is removed (no exec: nothing would run after it).
+  /usr/bin/glab "$@"
+  rc=$?
+  rm -f "$tmp"
+  exit $rc
+fi
 exec /usr/bin/glab "$@"

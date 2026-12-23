@@ -30,11 +30,14 @@
 # list-available-resource-metrics; describe-dimension-groups does not exist
 # in this aws CLI and put-resource-policy is a write and is refused), for `rds` only subcommands starting with describe- or get- (the
 # RDS API's read-only naming: writes are create-/delete-/modify-/copy-/
-# promote-/reboot-/start-/stop-/add-/remove-/modify- and are all refused). The
-# AWS --debug flag is refused too: it logs request signing details to stderr,
-# and --endpoint-url, --profile, --ca-bundle and --no-verify-ssl are refused
-# in both --flag=value and --flag value forms because a custom endpoint or
-# profile receives signed requests carrying the access key ID.
+# promote-/reboot-/start-/stop-/add-/remove-/modify- and are all refused). Flags are
+# screened by an exact allowlist (staff review of PR 100, third round):
+# the installed CLI accepts shortened flags (--prof parses like --profile),
+# so every flag must match the subcommand parameters by its full name, and
+# anything else is refused, which covers --debug (it logs request signing
+# details), --endpoint-url, --profile, --ca-bundle and --no-verify-ssl (a
+# custom endpoint or profile receives signed requests carrying the access
+# key ID), and every file-reading flag.
 # The Secret's files, with the names the aws-iam-service-account provisioner
 # writes: aws_access_key_id and aws_secret_access_key (required),
 # aws_session_token (optional), aws_region (optional, default us-east-1, the
@@ -72,18 +75,70 @@ case "$service" in
   *) echo "rds-pi: service must be pi or rds, not '$service'" >&2; exit 2 ;;
 esac
 shift 3
+# Exact flag allowlist (staff review of PR 100, third round): aws runs in
+# the broker container, where the credential files are mounted, so any
+# argument that makes it read a file there could point it at them, and the
+# installed CLI (the pinned 2.27.25, verified by running that exact version)
+# accepts unambiguous shortened flags: '--endpoint-ur https://evil.example'
+# and '--prof evil' parse and act exactly like the full names, so a refusal
+# blacklist could be walked around with --endpoint-ur, --prof, --ca-bundl or
+# --no-verify-ss. Instead every flag token must match a name on the
+# allowlist below, exactly: the service parameters of the read-only
+# subcommands above (the four pi ones and the rds describe-*/get-* family,
+# read from that CLI's own service-2 model), plus the client-side read
+# flags. Anything else is refused, shortened or not, which covers
+# --cli-input-*, --debug, --endpoint-url, --profile, --ca-bundle and
+# --no-verify-ssl alike. Value-taking flags consume the next token as their
+# value, and a value starting with '-' is refused: aws list flags accept
+# zero values, so aws would parse that token as a flag itself (staff
+# review of PR 100, fourth round); the boolean flags in RDS_BOOL do not
+# consume one. The aws CLI also reads a file for any
+# parameter value that starts with file:// or fileb:// (--identifier
+# file://<secret>, the shorthand Values@=file://...), and an API error can
+# print the value back, so values are checked too.
+PI_FLAGS="--additional-metrics --end-time --filter --group-by --identifier --max-results --metric --metric-types --next-token --partition-by --period-in-seconds --service-type --start-time"
+RDS_FLAGS="--availability-zone-group --backtrack-identifier --blue-green-deployment-identifier --certificate-identifier --db-cluster-endpoint-identifier --db-cluster-identifier --db-cluster-parameter-group-name --db-cluster-resource-id --db-cluster-snapshot-identifier --db-instance-automated-backups-arn --db-instance-class --db-instance-identifier --db-parameter-group-family --db-parameter-group-name --db-proxy-endpoint-name --db-proxy-name --db-security-group-name --db-shard-group-identifier --db-snapshot-identifier --db-subnet-group-name --dbi-resource-id --default-only --duration --end-time --engine --engine-name --engine-version --event-categories --export-task-identifier --file-last-written --file-size --filename-contains --filters --global-cluster-identifier --include-all --include-public --include-shared --integration-identifier --last-updated-after --last-updated-before --lease-id --license-model --list-supported-character-sets --list-supported-timezones --locale --major-engine-version --marker --max-records --multi-az --offering-type --option-group-name --product-description --region-name --reserved-db-instance-id --reserved-db-instances-offering-id --resource-identifier --snapshot-type --source --source-arn --source-identifier --source-type --start-time --subscription-name --target-group-name --tenant-db-name --vpc"
+RDS_BOOL="--default-only --include-all --include-public --include-shared --list-supported-character-sets --list-supported-timezones --multi-az --vpc"
+CLI_FLAGS="--query --output --no-paginate --starting-token --max-items --page-size --cli-connect-timeout --no-cli-pager"
+CLI_BOOL="--no-paginate --no-cli-pager"
+skip=""
 for a in "$@"; do
+  if [ -n "$skip" ]; then
+    # A consumed value. It must not start with '-': aws list flags accept
+    # zero values, so aws would parse that token as a flag itself and act
+    # on it (staff review of PR 100, fourth round: '--filters
+    # --endpoint-url https://...' reached the endpoint through both
+    # wrappers). A value that really starts with a dash can still be
+    # passed as --flag=value, which the = form handles below.
+    skip=""
+    case "$a" in
+      -*)
+        echo "rds-pi: '$a' follows a value-taking flag but starts with '-', so aws would parse it as a flag; pass it as --flag=value instead (staff review of PR 100)" >&2; exit 2 ;;
+    esac
+    case "$a" in
+      *file://*|*fileb://*)
+        echo "rds-pi: '$a' makes aws read a broker file; pass the value inline instead (staff review of PR 100)" >&2; exit 2 ;;
+    esac
+    continue
+  fi
   case "$a" in
-    --debug) echo "rds-pi: --debug logs request signing details; not allowed" >&2; exit 2 ;;
-    # A custom endpoint or profile receives signed requests carrying the
-    # access key ID, and --ca-bundle/--no-verify-ssl would let that endpoint
-    # impersonate the real one; all in both --flag=value and --flag value
-    # forms. (--cli-connect-timeout stays allowed: it only tunes timing.)
-    --endpoint-url|--endpoint-url=*|\
-    --profile|--profile=*|\
-    --ca-bundle|--ca-bundle=*|\
-    --no-verify-ssl)
-      echo "rds-pi: '$a' reroutes the signed request or its TLS trust; not allowed" >&2; exit 2 ;;
+    -*)
+      base="${a%%=*}"
+      case " $PI_FLAGS $RDS_FLAGS $CLI_FLAGS " in
+        *" $base "*) : ;;
+        *) echo "rds-pi: '$a' is not on this tool's flag allowlist; pass only the read-only subcommand's own parameters (staff review of PR 100)" >&2; exit 2 ;;
+      esac
+      case " $RDS_BOOL $CLI_BOOL " in
+        *" $base "*) : ;;
+        *) case "$a" in *=*) : ;; *) skip=1 ;; esac ;;
+      esac
+      ;;
+  esac
+  # Any other token (a positional or a boolean flag's neighbour) still
+  # cannot make aws read a broker file.
+  case "$a" in
+    *file://*|*fileb://*)
+      echo "rds-pi: '$a' makes aws read a broker file; pass the value inline instead (staff review of PR 100)" >&2; exit 2 ;;
   esac
 done
 

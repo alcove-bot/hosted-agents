@@ -76,7 +76,9 @@ COPY bin/ /usr/local/bin/
 COPY managed-settings.json /opt/agent/
 RUN chmod 0755 /usr/local/bin/alcove-entrypoint /usr/local/bin/gh \
       /usr/local/bin/glab /usr/local/bin/alcove /usr/local/bin/oc-ro \
-      /usr/local/bin/gh-label-guard /usr/local/bin/alcove-gate \
+      /usr/local/bin/gh-label-guard /usr/local/bin/gh-file-args \
+      /usr/local/bin/alcove-gate \
+      /usr/local/bin/alcove-run-guard \
       /usr/local/bin/goal-yes /usr/local/bin/secret-guard \
  && chmod 0644 /opt/agent/managed-settings.json \
  && chmod -R go-w /opt/agent \

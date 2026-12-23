@@ -43,6 +43,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -56,6 +57,15 @@ EXEC_TIMEOUT = int(os.environ.get("BROKER_EXEC_TIMEOUT", "900"))
 # may run, so a forgotten BROKER_TOOLS fails closed.
 TOOLS = [t for t in os.environ.get("BROKER_TOOLS", "").split(",") if t]
 SPAWN_TOOLS = [t for t in os.environ.get("BROKER_SPAWN_TOOLS", "jira-mcp").split(",") if t]
+# Every tool starts in this empty broker-private directory (staff review of
+# PR 100, second round). The broker container's own working directory is
+# /home/agent, a pod-local emptyDir the session container cannot write, so
+# no session-planted .git/config can reach it; but gh, glab and git resolve
+# a repo and its .git/config from the current directory, so defense in
+# depth is a fresh empty directory that only this server's UID can enter
+# (mkdtemp's 0700), never the ambient one. A command that needs a repo must
+# name it (-R/--repo, --head), never the directory it happens to run in.
+WORK_DIR = tempfile.mkdtemp(prefix="broker-tool-cwd-")
 
 
 def b64(raw: bytes) -> str:
@@ -72,6 +82,7 @@ def run_tool(tool, argv, stdin):
         proc = subprocess.run(
             [tool] + argv,
             input=stdin,
+            cwd=WORK_DIR,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=EXEC_TIMEOUT,
@@ -164,6 +175,7 @@ def spawn_tool(tool):
     """Start one allowlisted stdio tool and return the relay port."""
     proc = subprocess.Popen(
         [tool],
+        cwd=WORK_DIR,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

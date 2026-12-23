@@ -8,24 +8,43 @@ triggers, and alcove-dev must never start that work. This guard is called by
 the gh stub before it forwards to the broker, so both the session path and
 the sidecar path refuse. It exits 0 to allow and 2 to refuse.
 
-Routes it refuses when a trigger label would be added:
-  gh issue create --label / gh issue edit --add-label (pr the same; values
-    may be comma separated; --remove-label stays allowed: removing a trigger
-    label starts nothing, and converting an issue into a goal removes its
-    trigger label first)
-  gh api POST/PATCH/PUT on an issues/PR path whose labels field (a -f/-F
-    labels=... pair or a JSON body from --input or a JSON -f value) carries a
-    trigger name; the add-labels endpoint .../labels with a write method
-  gh api .../labels/<name> with a write method (adding a label by name; the
-    DELETE on that path removes and stays allowed)
-  gh graphql (or gh api graphql): any query touching addLabelsToLabelable or
-    naming a trigger label (label ids cannot be name-checked, so this is
-    conservative on purpose)
+Parsing rule (staff review of PR 97, 2026-12-23): anything the guard cannot
+read is refused, never allowed. That closes the bundled and misplaced forms
+(-l, -lNAME, -XPOST, -flabels[]=NAME, --input=file, --input -,
+`issue -R o/r create`, `issue new`) because each either parses to a screened
+value or refuses.
 
-Label definition creation (gh label create) is not a trigger and stays
-allowed. Reads (view, list, api GET) never match. Matching is
-case-insensitive like GitHub's labels. The trigger set is the workflow files'
-truth, re-read before it changes.
+Routes it refuses when a trigger label would be added:
+  gh issue/pr create/edit/new (--label, --add-label, -l and bundled forms;
+    comma separated values included; --remove-label stays allowed: removing a
+    trigger label starts nothing, and converting an issue into a goal removes
+    its trigger label first). Flags may sit before or after the subcommand
+    (`issue -R o/r create`), because the label scan covers every token.
+  gh api POST/PATCH/PUT on an issues/PR path whose labels field (a -f/-F
+    labels=... pair, bundled short forms, or a JSON body from --input=file)
+    carries a trigger name; the add-labels endpoint .../labels; PUT/POST on
+    .../labels/<name>. --input - (stdin) is refused: the guard cannot read it.
+    Any field key that starts with "labels" (labels, labels[], labels[][name],
+    add_labels...) is a label field, so `labels[][name]=ready-for-dev` is
+    screened like `labels=ready-for-dev`, and names compare case-insensitively
+    like GitHub's labels (staff review of PR 99). A -F/--field value that
+    starts with @ names a file and is read like --input, so
+    `-F query=@file` cannot hide a trigger label in an unread query;
+    -f/--raw-field send the text as is (gh's own rule: only -F/--field
+    read @file, staff review of PR 99), so `-f body=@decko thanks` is
+    literal text, never read as a file. On a /labels path the JSON body
+    itself is the label list, so every string in it is screened, a bare
+    array ["ready-for-dev"] included, and a body that does not parse is
+    refused.
+  gh graphql (or gh api graphql): any query touching addLabelsToLabelable or
+    carrying labelIds (createIssue/updateIssue add labels by id, which cannot
+    be name-checked, so this is conservative on purpose) or naming a trigger
+    label.
+
+Reading stays open: `issue list --label <trigger>` filters a read, it adds
+nothing. Label definition creation (gh label create) is not a trigger.
+Matching is case-insensitive like GitHub's labels. The trigger set is the
+workflow files' truth, re-read before it changes.
 
   gh-label-guard <gh args...>   # what the stub runs
   gh-label-guard --test         # self test, for CI
@@ -38,12 +57,33 @@ TRIGGER_EXACT = {"needs-planning", "ready-for-dev", "ready-for-sdlc-v2"}
 TRIGGER_PREFIX = ("routing-test-",)
 GOAL_LABEL = "alcove-dev-goal"
 
-VALUE_FLAGS = {"-X", "--method", "-f", "--field", "-F", "--raw-field",
-               "--input", "-H", "--header", "--hostname", "-q", "--jq"}
-WRITE_METHODS = {"POST", "PATCH", "PUT"}
 LABEL_FLAGS = {"--label", "--add-label", "--labels"}
 REMOVE_FLAGS = {"--remove-label", "--remove-labels"}
+# Value-taking flags on issue/pr commands: their next token is data, not a
+# subcommand or a label value (unless the flag itself is a label flag).
+ISSUE_PR_VALUE_LONG = {"--label", "--labels", "--add-label", "--remove-label",
+                       "--remove-labels", "--repo", "--title", "--body", "--body-file",
+                       "--assignee", "--add-assignee", "--remove-assignee", "--milestone",
+                       "--remove-milestone", "--project", "--remove-project", "--add-project",
+                       "--reviewer", "--add-reviewer", "--remove-reviewer", "--base", "--head",
+                       "--template"}
+ISSUE_PR_VALUE_SHORT = {"R", "t", "b", "F", "a", "m", "p", "r", "B", "H", "l"}
+# Boolean flags on issue/pr create/edit, allowed without a value.
+ISSUE_PR_BOOL_LONG = {"--web", "--editor", "--draft", "--fill", "--fill-first", "--recover"}
+ISSUE_PR_BOOL_SHORT = {"e", "w", "d"}
+# gh api value-taking flags. --input is handled on its own (it must be a
+# readable file), so it is not in this set.
+API_VALUE_LONG = {"--method", "--field", "--raw-field", "--header", "--hostname",
+                  "--jq", "--template", "--cache", "--preview"}
+API_VALUE_SHORT = {"X", "f", "F", "H", "p", "q", "t"}
+API_BOOL_SHORT = {"i"}
+API_METHOD_LONG = {"-X", "--method"}
+WRITE_METHODS = {"POST", "PATCH", "PUT"}
 ADD_FLAGS_API = {"labels", "labels[]", "labels[0]", "add_labels", "add_labels[]"}
+
+
+class Refuse(Exception):
+    """Raised for every refusal, so no parse branch can fall through to allow."""
 
 
 def is_trigger(name):
@@ -53,82 +93,214 @@ def is_trigger(name):
     return n in TRIGGER_EXACT or n.startswith(TRIGGER_PREFIX)
 
 
+def refuse(msg):
+    raise Refuse(msg)
+
+
 def fail(msg):
     print(f"gh: refusing: {msg}", file=sys.stderr)
     return 2
 
 
-def label_candidates(args):
-    """Label names from --label/--add-label style flags, honoring quoting the
-    shell already split."""
-    out, prev = [], None
-    for a in args:
-        if prev in LABEL_FLAGS and not a.startswith("-"):
-            out.extend(p.strip() for p in a.split(","))
-            prev = None
-            continue
-        prev = None
-        if a.startswith("--") and "=" in a:
-            flag, val = a.split("=", 1)
+def read_input(path):
+    """--input (and any @file field value) must name a readable file; anything
+    else is refused."""
+    if path == "-":
+        refuse("--input - reads stdin, which the guard cannot screen (staff 3b66fbde)")
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError as e:
+        refuse(f"cannot read --input {path}: {e} (staff 3b66fbde)")
+
+
+def read_field(field):
+    """One -F/--field value. A value that starts with @ names a file, like
+    gh itself reads it, so it is read and screened the same way as --input
+    (staff review of PR 99: `-F query=@file` was never read). -f/--raw-field
+    never get here: they send the text as is (gh's own rule), so
+    `-f body=@decko thanks` is literal text (staff review of PR 99)."""
+    key, sep, val = field.partition("=")
+    if sep and val.startswith("@"):
+        return key + "=" + read_input(val[1:])
+    return field
+
+
+def _issue_pr_scan(args, strict):
+    """One walk of an issue/pr argument list. Returns (subcommand, label
+    candidates). Lenient (strict=False) finds the subcommand for any command
+    and never refuses, so reads with flags the guard does not know stay open.
+    Strict (create/edit/new) also refuses any flag it cannot read, so a label
+    cannot slip through a misparse."""
+    subcmd, candidates, prev = None, [], None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":  # everything after -- is positional; labels cannot hide there
+            break
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
             if flag in LABEL_FLAGS:
-                out.extend(p.strip() for p in val.split(","))
-        elif a in LABEL_FLAGS:
-            prev = a
-    return out
-
-
-def issue_or_pr(args):
-    return len(args) >= 2 and args[0] in ("issue", "pr") and args[1] in ("create", "edit")
+                if eq:
+                    candidates.extend(p.strip() for p in val.split(","))
+                else:
+                    prev = flag
+            elif flag in ISSUE_PR_VALUE_LONG or flag in ISSUE_PR_BOOL_LONG:
+                if flag in ISSUE_PR_VALUE_LONG and not eq:
+                    prev = flag  # value in the next token
+            elif strict:
+                refuse(f"unrecognized flag '{a}' on a create/edit command (staff 3b66fbde)")
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            # Short flags bundle (`-dl needs-planning` is --draft plus -l,
+            # staff review of PR 99), so every character is walked until a
+            # flag that takes a value: its rest (or the next token) is the
+            # value and the token is done.
+            body = a[1:]
+            j = 0
+            while j < len(body):
+                c = body[j]
+                rest = body[j + 1:]
+                if c == "l":  # -l or -lNAME
+                    if rest:
+                        candidates.extend(p.strip() for p in rest.split(","))
+                    else:
+                        prev = "l"
+                    break
+                if c in ISSUE_PR_VALUE_SHORT:
+                    if not rest:
+                        prev = c  # value in the next token
+                    break  # value attached (-Rfoo/bar) ends the token
+                if c in ISSUE_PR_BOOL_SHORT:
+                    j += 1
+                    continue
+                if strict:
+                    refuse(f"unrecognized flag '{a}' on a create/edit command (staff 3b66fbde)")
+                break
+            i += 1
+            continue
+        # A plain token: a flag value, the subcommand, or a positional.
+        if prev is not None:
+            if prev in LABEL_FLAGS or prev == "l":
+                candidates.extend(p.strip() for p in a.split(","))
+            prev = None
+            i += 1
+            continue
+        if subcmd is None:
+            subcmd = a
+        i += 1
+    return subcmd, candidates
 
 
 def check_issue_or_pr(args):
-    for name in label_candidates(args[2:]):
-        if is_trigger(name):
-            return fail(f"adding trigger label '{name}' would start a .alcove/ agent (staff 3b66fbde)")
-    if args[1] == "create":
-        # A trigger label in --label at creation is caught above; --body cannot add labels.
-        pass
+    """args is everything after `gh issue`/`gh pr`. Label flags are scanned in
+    every position (before or after the subcommand), and only create/edit/new
+    can add labels: list/view filter reads, so they stay open."""
+    subcmd, _ = _issue_pr_scan(args, strict=False)
+    if subcmd in ("create", "edit", "new") or subcmd is None:
+        sub2, candidates = _issue_pr_scan(args, strict=True)
+        if sub2 is None and candidates:
+            refuse("label flags without a readable subcommand (staff 3b66fbde)")
+        for name in candidates:
+            if is_trigger(name):
+                refuse(f"adding trigger label '{name}' would start a .alcove/ agent (staff 3b66fbde)")
     return 0
 
 
-def api_parts(args):
-    """(path, method, field_pairs, input_texts) for a gh api invocation."""
-    path, method, fields, texts = "", None, [], []
-    prev = None
-    for a in args:
-        if prev is not None:  # value of the previous flag
-            if prev in {"-X", "--method"}:
-                method = a.upper()
-            elif prev in {"-f", "--field", "-F", "--raw-field"}:
-                fields.append(a)
-            elif prev == "--input":
-                try:
-                    with open(a) as f:
-                        texts.append(f.read())
-                except OSError as e:
-                    texts.append("")  # unreadable input: nothing to screen
-                    print(f"gh-label-guard: cannot read {a}: {e}", file=sys.stderr)
-            prev = None
+def api_parse(args):
+    """(path, method, fields, texts) for a gh api/graphql invocation. Raises
+    Refuse on anything it cannot read."""
+    path, method, fields, texts = None, None, [], []
+    i = 0
+    seen_sep = False
+    while i < len(args):
+        a = args[i]
+        if seen_sep:
+            if path is None:
+                path = a
+            i += 1
             continue
-        if a.startswith("-"):
-            if a.startswith("--") and "=" in a:
-                flag, val = a.split("=", 1)
-                if flag in {"-X", "--method"}:
-                    method = val.upper()
-                elif flag in {"-f", "--field", "-F", "--raw-field"}:
-                    fields.append(val)
-                elif flag == "--input":
-                    texts.append(val)  # a file name; opened above on the value path
-                    prev = "--input-open"
-                prev = None
+        if a == "--":
+            seen_sep = True
+            i += 1
+            continue
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
+            if flag == "--input":
+                texts.append(read_input(val) if eq else read_input(
+                    args[i + 1] if i + 1 < len(args) else ""))
+                if not eq:
+                    i += 1
+            elif flag in API_METHOD_LONG:
+                method = (val if eq else _next_value(args, i, flag)).upper()
+                if not eq:
+                    i += 1
+            elif flag == "--field":
+                fields.append(read_field(val) if eq else read_field(_next_value(args, i, flag)))
+                if not eq:
+                    i += 1
+            elif flag == "--raw-field":
+                # literal text: gh never reads an @file here, so the value
+                # is screened as text only (staff review of PR 99)
+                fields.append(val if eq else _next_value(args, i, flag))
+                if not eq:
+                    i += 1
+            elif flag in API_VALUE_LONG:
+                if not eq:
+                    i += 1  # skip the flag's value; nothing in it is screened
+            elif flag in ("--include", "--slurp", "--paginate", "--silent"):
+                pass  # boolean flags
             else:
-                prev = a
+                refuse(f"unrecognized flag '{a}' on a gh api call (staff 3b66fbde)")
+            i += 1
             continue
-        if not path:
+        if a.startswith("-") and len(a) > 1:
+            body = a[1:]
+            j = 0
+            while j < len(body):
+                c = body[j]
+                rest = body[j + 1:]
+                if c == "X":
+                    method = (rest or _next_value(args, i, a)).upper()
+                    if not rest:
+                        i += 1
+                    break
+                if c == "F":
+                    fields.append(read_field(rest) if rest else read_field(_next_value(args, i, a)))
+                    if not rest:
+                        i += 1
+                    break
+                if c == "f":
+                    # -f/--raw-field send the text as is: only -F/--field
+                    # read @file (staff review of PR 99)
+                    fields.append(rest if rest else _next_value(args, i, a))
+                    if not rest:
+                        i += 1
+                    break
+                if c in ("H", "p", "q", "t"):
+                    if not rest:
+                        i += 1  # value in the next token, not screened
+                    break
+                if c in API_BOOL_SHORT:
+                    j += 1
+                    continue
+                refuse(f"unrecognized flag '{a}' on a gh api call (staff 3b66fbde)")
+            i += 1
+            continue
+        # A plain token: the path, then positionals (body text, jq input).
+        if path is None:
             path = a
+        i += 1
     if method is None:
-        method = "POST" if (fields or any(t is not None for t in texts)) else "GET"
-    return path, method, fields, [t for t in texts if t]
+        method = "POST" if (fields or texts) else "GET"
+    return path, method, fields, texts
+
+
+def _next_value(args, i, flag):
+    if i + 1 >= len(args):
+        refuse(f"flag '{flag}' has no value")
+    return args[i + 1]
 
 
 def json_label_names(text):
@@ -148,81 +320,150 @@ def json_label_names(text):
     return None
 
 
+def json_all_strings(text):
+    """Every string in a JSON document (keys and values, at any depth), or
+    None when the text does not parse. On a /labels path the body itself is
+    the label list, so every string in it is a label candidate: a bare
+    array ["ready-for-dev"] was allowed through before because only a
+    dict's labels key was read (staff review of PR 99)."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    out = []
+
+    def walk(x):
+        if isinstance(x, str):
+            out.append(x)
+        elif isinstance(x, (list, tuple)):
+            for item in x:
+                walk(item)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                walk(k)
+                walk(v)
+
+    walk(doc)
+    return out
+
+
+def field_label_names(fields, json_all=False):
+    """Label names from -f/-F fields. Every key that starts with "labels" is a
+    label field (labels, labels[], labels[][name], add_labels...), so
+    `labels[][name]=ready-for-dev` is screened like `labels=ready-for-dev`
+    (staff review of PR 99); is_trigger compares names case-insensitively.
+    json_all (the /labels endpoint, where the value itself is the label
+    list): a value that parses as JSON has every string in it screened, so
+    `labels[]=["ready-for-dev"]` cannot hide (staff review of PR 99)."""
+    names = []
+    for f in fields:
+        key, _, val = f.partition("=")
+        key = key.strip().lower()
+        if key.startswith("labels") or key in ADD_FLAGS_API:
+            if json_all:
+                got = json_all_strings(val)
+                if got is not None:
+                    names.extend(got)
+                    continue
+            names.extend(p.strip() for p in val.split(","))
+    return names
+
+
 def check_api(args):
-    path, method, fields, texts = api_parts(args)
+    path, method, fields, texts = api_parse(args)
+    if not path:
+        refuse("no path to screen on a gh api call (staff 3b66fbde)")
     if path.rstrip("/").endswith("/graphql") or path == "graphql":
-        blob = " ".join(args) + " " + " ".join(texts)
-        if "addLabelsToLabelable" in blob:
-            return fail("graphql addLabelsToLabelable can add trigger labels by id (staff 3b66fbde)")
+        blob = " ".join(args) + " " + " ".join(fields) + " " + " ".join(texts)
+        low = blob.lower()
+        if "addlabelstolabelable" in low:
+            refuse("graphql addLabelsToLabelable can add trigger labels by id (staff 3b66fbde)")
+        if "labelids" in low or "label_ids" in low:
+            refuse("graphql labelIds (createIssue/updateIssue) can add labels the guard cannot name-check (staff 3b66fbde)")
         for name in TRIGGER_EXACT:
-            if name in blob:
-                return fail(f"graphql query names trigger label '{name}' (staff 3b66fbde)")
-        if "routing-test-" in blob:
-            return fail("graphql query names a routing-test-* trigger label (staff 3b66fbde)")
+            if name in low:
+                refuse(f"graphql query names trigger label '{name}' (staff 3b66fbde)")
+        if "routing-test-" in low:
+            refuse("graphql query names a routing-test-* trigger label (staff 3b66fbde)")
         return 0
-    if method not in WRITE_METHODS and not (method == "DELETE"):
+    if method not in WRITE_METHODS and method != "DELETE":
         return 0
     # PUT .../labels/<name> sets an issue's labels to that name; GET on the
     # same path only reads it. DELETE removes and stays allowed.
     if "/labels/" in path and method in WRITE_METHODS:
         name = path.rsplit("/", 1)[-1]
         if is_trigger(name):
-            return fail(f"api call sets trigger label '{name}' (staff 3b66fbde)")
+            refuse(f"api call sets trigger label '{name}' (staff 3b66fbde)")
         return 0
     # .../labels on an issue/PR path: the add-labels endpoint; DELETE removes.
+    # The body is the label list itself (a bare JSON array), so every
+    # string in it is screened and a body that does not parse is refused
+    # (staff review of PR 99: `--input` with ["ready-for-dev"] was allowed).
     if path.rstrip("/").endswith("/labels") and method != "DELETE":
-        blob = " ".join(fields) + " " + " ".join(texts)
-        for name in TRIGGER_EXACT:
-            if name in blob:
-                return fail(f"api call adds trigger label '{name}' (staff 3b66fbde)")
-        if "routing-test-" in blob:
-            return fail("api call adds a routing-test-* trigger label (staff 3b66fbde)")
+        names = field_label_names(fields, json_all=True)
+        for t in texts:
+            got = json_all_strings(t)
+            if got is None:
+                refuse("a JSON body on a /labels path must parse (staff review of PR 99)")
+            names.extend(got)
+        for name in names:
+            if is_trigger(name):
+                refuse(f"api call adds trigger label '{name}' (staff 3b66fbde)")
         return 0
     # An issues/PR create or edit: screen the labels context only, so a body
     # that merely mentions a label name in prose is not refused.
     if any(s in path for s in ("/issues", "/pulls")) and method in WRITE_METHODS:
-        names = []
-        for f in fields:
-            key, _, val = f.partition("=")
-            if key.strip().lower() in ADD_FLAGS_API:
-                names.extend(p.strip() for p in val.split(","))
+        names = field_label_names(fields)
         for t in texts:
             got = json_label_names(t)
             if got is not None:
                 names.extend(got)
         for name in names:
             if is_trigger(name):
-                return fail(f"api call sets labels including trigger label '{name}' (staff 3b66fbde)")
+                refuse(f"api call sets labels including trigger label '{name}' (staff 3b66fbde)")
     return 0
 
 
 def guard(argv):
     if not argv:
         return 0
-    if argv[0] in ("issue", "pr"):
-        if issue_or_pr(argv):
-            return check_issue_or_pr(argv)
-        return 0
-    if argv[0] == "api":
-        return check_api(argv[1:])
-    if argv[0] == "graphql":
-        return check_api(["graphql"] + argv[1:])
+    try:
+        if argv[0] in ("issue", "pr"):
+            return check_issue_or_pr(argv[1:])
+        if argv[0] == "api":
+            return check_api(argv[1:])
+        if argv[0] == "graphql":
+            return check_api(["graphql"] + argv[1:])
+    except Refuse as e:
+        return fail(str(e))
     return 0
 
 
 def self_test():
+    import tempfile
     cases = [
         (["issue", "create", "--label", "bug"], 0),
         (["issue", "create", "--label", "needs-planning"], 2),
+        (["issue", "create", "-l", "needs-planning"], 2),
+        (["issue", "create", "-lneeds-planning"], 2),
+        (["issue", "new", "-l", "ready-for-dev"], 2),
+        (["pr", "new", "--label", "ready-for-dev"], 2),
+        (["issue", "-R", "o/r", "create", "--label", "ready-for-dev"], 2),
+        (["issue", "-R", "o/r", "create", "--label", "bug"], 0),
+        (["issue", "-Ro/r", "create", "-l", "bug"], 0),
+        (["issue", "--label", "needs-planning", "create"], 2),
         (["issue", "create", "--label", "bug,ready-for-dev"], 2),
         (["issue", "edit", "7", "--add-label", "ready-for-sdlc-v2"], 2),
         (["issue", "edit", "7", "--remove-label", "needs-planning"], 0),
         (["issue", "edit", "7", "--remove-label", "ready-for-dev", "--label", "x"], 0),
+        (["issue", "list", "--label", "needs-planning"], 0),
         (["pr", "create", "--label=ready-for-dev"], 2),
         (["pr", "edit", "9", "--add-label=routing-test-triage"], 2),
         (["pr", "view", "9", "--json", "labels"], 0),
         (["label", "create", "needs-planning"], 0),
         (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=needs-planning"], 2),
+        (["api", "repos/o/r/issues/7/labels", "-flabels[]=needs-planning"], 2),
+        (["api", "-XPOST", "repos/o/r/issues/7/labels", "-flabels[]=needs-planning"], 2),
         (["api", "-X", "DELETE", "repos/o/r/issues/7/labels/needs-planning"], 0),
         (["api", "-X", "PUT", "repos/o/r/issues/7/labels/needs-planning"], 2),
         (["api", "repos/o/r/issues/7/labels/needs-planning"], 0),
@@ -230,11 +471,36 @@ def self_test():
         (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels=bug"], 0),
         (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f",
           'body="the ready-for-dev label starts the pipeline"'], 0),
-        (["api", "repos/o/r/issues", "--input", "/nonexistent-label-guard-input.json"], 0),
+        (["api", "repos/o/r/issues", "--input", "/nonexistent-label-guard-input.json"], 2),
+        (["api", "repos/o/r/issues", "--input", "-"], 2),
+        (["api", "repos/o/r/issues", "--input=-"], 2),
         (["graphql", "-f", "query={ addLabelsToLabelable(input:{}) { clientMutationId } }"], 2),
+        (["graphql", "-f", "query={ createIssue(input:{labelIds:[\"x\"]}) { issue { number } } }"], 2),
+        (["graphql", "-f", "query={ updateIssue(input:{labelIds:[\"x\"]}) { issue { number } } }"], 2),
         (["graphql", "-f", "query={ viewer { login } }"], 0),
+        (["api", "-XPOST", "graphql", "-f", "query={ createIssue(input:{labelIds:[\"x\"]}) { id } }"], 2),
         (["run", "list"], 0),
         (["issue", "edit", "7", "--add-label", "alcove-dev-goal"], 0),
+        (["issue", "create", "--label", "--add-label", "needs-planning"], 2),
+        (["issue", "create", "--weird-flag", "x", "-l", "bug"], 2),
+        (["api", "-z", "repos/o/r/issues/7"], 2),
+        # Staff review of PR 99.
+        (["pr", "create", "-dl", "needs-planning"], 2),        # -d bundled in front of -l
+        (["pr", "create", "-dlneeds-planning"], 2),
+        (["pr", "create", "-dl", "bug"], 0),
+        (["pr", "create", "-ld", "needs-planning"], 0),        # -l takes "d"; the rest is positional
+        (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=Needs-Planning"], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", "labels[]=BUG"], 0),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=ready-for-dev"], 2),
+        (["api", "-X", "PATCH", "repos/o/r/issues/7", "-f", "labels[][name]=bug"], 0),
+        (["api", "-X", "POST", "repos/o/r/issues", "-f", "add_labels[]=ready-for-sdlc-v2"], 2),
+        # Staff review of PR 99, round two: -f/--raw-field are literal text
+        # (only -F/--field read @file), and a JSON value in a label field on
+        # a /labels path has every string in it screened.
+        (["api", "-X", "POST", "repos/o/r/issues", "-f", "body=@decko thanks"], 0),
+        (["api", "-X", "POST", "repos/o/r/issues", "-F", "body=@decko thanks"], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", 'labels[]=["ready-for-dev"]'], 2),
+        (["api", "repos/o/r/issues/7/labels", "-f", 'labels[]=["BUG"]'], 0),
     ]
     bad = 0
     for argv, want in cases:
@@ -248,16 +514,65 @@ def self_test():
         f.write('{"title": "x", "labels": ["ready-for-dev"]}')
         name = f.name
     for content, want in (('{"title": "x", "labels": ["ready-for-dev"]}', 2),
+                          ('{"title": "x", "labels": ["bug"]}', 0),
                           ('{"title": "x", "labels": ["bug"]}', 0)):
         with open(name, "w") as f:
             f.write(content)
-        got = guard(["api", "-X", "POST", "repos/o/r/issues", "--input", name])
-        if got != want:
-            bad += 1
-            print(f"FAIL json {content}: want {want}, got {got}")
+        for extra in (["--input", name], [f"--input={name}"]):
+            got = guard(["api", "-X", "POST", "repos/o/r/issues"] + extra)
+            if got != want:
+                bad += 1
+                print(f"FAIL json {content} {extra}: want {want}, got {got}")
     os.unlink(name)
 
-    print(f"gh-label-guard self test: {len(cases) + 2} cases, {bad} failures")
+    # On a /labels path the body itself is the label list, so a bare array
+    # is screened string by string and a body that does not parse is
+    # refused; elsewhere an unparseable body stays allowed (staff review
+    # of PR 99).
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write('["ready-for-dev"]')
+        arr = f.name
+    for content, path, want in (
+            ('["ready-for-dev"]', "repos/o/r/issues/7/labels", 2),
+            ('["bug"]', "repos/o/r/issues/7/labels", 0),
+            ('[{"name": "ready-for-dev"}]', "repos/o/r/issues/7/labels", 2),
+            ('{"labels": ["ready-for-dev"]}', "repos/o/r/issues/7/labels", 2),
+            ('not json', "repos/o/r/issues/7/labels", 2),
+            ('not json', "repos/o/r/issues", 0),
+            ('["ready-for-dev"]', "repos/o/r/issues", 0)):  # no labels key: prose stays open
+        with open(arr, "w") as f:
+            f.write(content)
+        got = guard(["api", "-X", "POST", path, "--input", arr])
+        if got != want:
+            bad += 1
+            print(f"FAIL /labels json {content} on {path}: want {want}, got {got}")
+    os.unlink(arr)
+
+    # A query read from a file (-F query=@file) is screened like --input
+    # (staff review of PR 99: the file was never read).
+    with tempfile.NamedTemporaryFile("w", suffix=".graphql", delete=False) as f:
+        f.write("query { addLabelsToLabelable(input:{}) { clientMutationId } }")
+        gql = f.name
+    for extra in (["-F", "query=@" + gql], ["-Fquery=@" + gql],
+                  ["--field", "query=@" + gql], ["--field=query=@" + gql]):
+        got = guard(["api", "graphql"] + extra)
+        if got != 2:
+            bad += 1
+            print(f"FAIL graphql @file {extra}: want 2, got {got}")
+    with open(gql, "w") as f:
+        f.write("query { viewer { login } }")
+    for extra in (["-F", "query=@" + gql], ["--raw-field=query=@" + gql]):
+        got = guard(["api", "graphql"] + extra)
+        if got != 0:
+            bad += 1
+            print(f"FAIL graphql @file allowed {extra}: want 0, got {got}")
+    got = guard(["api", "graphql", "-F", "query=@/nonexistent-query.graphql"])
+    if got != 2:
+        bad += 1
+        print(f"FAIL graphql @missing file: want 2, got {got}")
+    os.unlink(gql)
+
+    print(f"gh-label-guard self test: {len(cases) + 6} cases, {bad} failures")
     return 1 if bad else 0
 
 
