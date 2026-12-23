@@ -223,31 +223,64 @@ _GH = {
     ("label", "delete"): _cmd(["repo", "name", "yes"], ["repo", "name"],
                               "R", "R"),
     ("repo", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+    ("repo", "list"): _cmd(["limit"], ["limit"], "", ""),
+    ("repo", "fork"): _cmd(["clone"], [], "", ""),
     ("search", "prs"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
                             ["owner", "repo", "limit", "match"] + _JSONV,
                             "", ""),
     ("search", "issues"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
                                ["owner", "repo", "limit", "match"] + _JSONV,
                                "", ""),
+    ("search", "code"): _cmd(["repo", "limit"], ["repo", "limit"], "", ""),
     ("search", "repos"): _cmd(["owner", "limit", "match"] + _JSON,
                               ["owner", "limit", "match"] + _JSONV, "", ""),
     ("search", "commits"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
                                 ["owner", "repo", "limit", "match"] + _JSONV,
                                 "", ""),
 }
+# glab entries from PulpBot's settled usage list (bench 0d5d8159, glab api
+# --config dropped per 6e04f412, the four broken invocations dropped per
+# aec27346). glab auth stays off the table: the review says no auth, and a
+# token install belongs to the broker, not to a glab call.
 _GL = {
-    ("api",): _API,
-    ("mr", "list"): _cmd(["repo", "assignee", "author", "label", "state",
-                          "per-page"] + _JSON,
-                         ["repo", "assignee", "author", "label", "state",
-                          "per-page"] + _JSONV, "RPA", "RPA"),
-    ("mr", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+    ("api",): _cmd(
+        ["input", "field", "fields", "raw-field", "method", "header",
+         "hostname", "jq", "output", "paginate", "help"],
+        ["input", "field", "fields", "raw-field", "method", "header",
+         "hostname", "jq", "output"],
+        "iFfXHpqt", "FfXHqt"),
+    ("mr", "list"): _cmd(["repo", "author", "per-page", "state"],
+                         ["repo", "author", "per-page", "state"], "RA",
+                         "RA"),
+    ("mr", "view"): _cmd(["repo", "comments", "output"], ["repo", "output"],
+                         "R", "R"),
+    ("mr", "create"): _cmd(
+        ["repo", "title", "description", "head", "label", "recover",
+         "remove-source-branch", "source-branch", "squash-before-merge",
+         "target-branch", "target-project", "yes"],
+        ["repo", "title", "description", "head", "label", "source-branch",
+         "target-branch", "target-project"], "RHbstyd", "RHbstyd"),
+    ("mr", "comment"): _cmd(["repo", "message"], ["repo", "message"], "Rm",
+                            "Rm"),
+    ("mr", "note"): _cmd(["repo", "message"], ["repo", "message"], "Rm",
+                         "Rm"),
     ("mr", "diff"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("mr", "diffs"): _cmd(["repo", "raw"], ["repo"], "R", "R"),
+    ("mr", "checkout"): _cmd([], [], "", ""),
+    ("mr", "rebase"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("mr", "update"): _cmd(["repo", "description"], ["repo", "description"],
+                           "R", "R"),
+    ("ci", "list"): _cmd(["repo"], ["repo"], "R", "R"),
+    ("ci", "status"): _cmd(["repo", "branch"], ["repo", "branch"], "R",
+                           "R"),
+    ("ci", "view"): _cmd(["repo", "output", "ref"], ["repo", "output",
+                                                     "ref"], "R", "R"),
     ("issue", "list"): _cmd(["repo", "assignee", "author", "label", "state",
                              "per-page"] + _JSON,
                             ["repo", "assignee", "author", "label", "state",
                              "per-page"] + _JSONV, "RPA", "RPA"),
     ("issue", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
+    ("repo", "view"): _cmd([], [], "", ""),
 }
 ALLOW = {"gh": _GH, "glab": _GL}
 
@@ -267,6 +300,8 @@ def check_allowlist(argv, tool):
     spec = ALLOW[tool]
     if not argv:
         return  # no subcommand: the CLI prints help, no token is used
+    if argv[0] in ("--version", "--help", "-h") and len(argv) == 1:
+        return  # version or help output alone, no token is used
     if argv[0].startswith("-"):
         refuse(f"{tool}: put global flags after the subcommand; the broker "
                "allowlist does not read flags before it")
@@ -301,7 +336,7 @@ def check_allowlist(argv, tool):
             if name not in entry["flags"]:
                 refuse(f"{tool} {' '.join(key)}: flag '{a}' is not on the "
                        f"broker allowlist for this subcommand; allowed "
-                       f"flags: {_flaglist(entry)}")
+                       f"flags: {_flaglist(entry)} (staff review of PR 99)")
             if not eq and name in entry["value_flags"]:
                 skip_value = True
             continue
@@ -317,7 +352,8 @@ def check_allowlist(argv, tool):
                 if c not in entry["shorts"]:
                     refuse(f"{tool} {' '.join(key)}: flag '{a}' is not on "
                            "the broker allowlist for this subcommand; "
-                           f"allowed flags: {_flaglist(entry)}")
+                           f"allowed flags: {_flaglist(entry)} "
+                           "(staff review of PR 99)")
                 j += 1
             continue
         pos += 1
@@ -885,6 +921,7 @@ def self_test():
         print("FAIL allowlist unknown flag must refuse")
     # The commands the agents really use still pass the allowlist.
     for argv in [
+        ["--version"], ["--help"],
         ["api", "repos/o/r", "--jq", ".full_name"],
         ["api", "-X", "POST", "repos/o/r/issues", "-f", "title=x"],
         ["graphql", "-F", "query=q"],
@@ -900,12 +937,22 @@ def self_test():
         ["label", "list", "--search", "x"],
         ["repo", "view", "o/r"],
         ["search", "issues", "--repo", "o/r"],
+        ["search", "code", "--repo", "o/r", "--limit", "10"],
+        ["repo", "fork", "--clone"],
+        ["repo", "list", "--limit", "30"],
     ]:
         if refused(argv):
             bad += 1
             print(f"FAIL allowlist real command must pass: {argv}")
-    for argv in [["api", "projects/x", "--input", "-"],
+    for argv in [["--version"],
+                 ["api", "projects/x", "--input", "-"],
+                 ["api", "projects/x", "-X", "POST", "-f", "k=v",
+                  "--hostname", "gitlab.cee.redhat.com"],
                  ["mr", "list", "-R", "o/r"],
+                 ["mr", "create", "--target-branch", "main", "--yes",
+                  "-R", "o/r", "-t", "x", "-d", "y"],
+                 ["mr", "note", "-m", "hello", "-R", "o/r"],
+                 ["ci", "view", "--ref", "main"],
                  ["issue", "view", "1"]]:
         if refused(argv, tool="glab"):
             bad += 1
