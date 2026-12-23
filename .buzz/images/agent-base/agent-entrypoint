@@ -259,10 +259,14 @@ hold_child() {
 # A turn whose start line never got an end line was cut off mid work, and the
 # replay floor is past its mention, so its thread would wait for an answer that
 # never comes. agent-cut-note posts the thread a line saying so. Best effort: a
-# stop must never hang on the relay.
+# stop must never hang on the relay. Capped here too: the 2026-12-23 roll held
+# every pod the full 3600s grace because a stopping container had no bound left
+# (the relay post hung with the sidecars already gone), and the kubelet killed
+# it. agent-cut-note has its own per-send timeouts; this outer one is the one
+# PID 1 can always rely on.
 note_cut_turns() {
   command -v agent-cut-note >/dev/null 2>&1 || return 0
-  agent-cut-note "$TURN_LOG" "$CLAUDE_CONFIG_DIR" || true
+  timeout "${AGENT_CUT_NOTE_SECONDS:-30}" agent-cut-note "$TURN_LOG" "$CLAUDE_CONFIG_DIR" || true
 }
 # Let the reader copy buzz-acp's last lines (a panic, the drain) to the log
 # before PID 1 exits and takes the container with it.
@@ -283,10 +287,13 @@ stop_child() {
 }
 DRAIN=${AGENT_DRAIN_SECONDS:-300}
 # Wait for buzz-acp to finish in flight turns after SIGTERM; force it after DRAIN.
+# An optional argument overrides the cap, for the stop path, whose whole exit
+# must fit inside the pod's grace period.
 drain_child() {
-  local waited=0
-  while kill -0 "$child" 2>/dev/null && [ $waited -lt "$DRAIN" ]; do sleep 2; waited=$((waited+2)); done
-  kill -0 "$child" 2>/dev/null && { echo "agent-entrypoint: buzz-acp did not stop in ${DRAIN}s; killing"; kill -KILL "$child" 2>/dev/null; }
+  local cap=${1:-$DRAIN} waited=0
+  while kill -0 "$child" 2>/dev/null && [ $waited -lt "$cap" ]; do sleep 1 & wait $!; waited=$((waited+1)); done
+  kill -0 "$child" 2>/dev/null && { echo "agent-entrypoint: buzz-acp did not stop in ${cap}s; killing"; kill -KILL "$child" 2>/dev/null; }
+  while kill -0 "$child" 2>/dev/null; do wait "$child" 2>/dev/null; done
 }
 while :; do
   start_acp
@@ -325,8 +332,12 @@ while :; do
   done
   if [ $signalled -eq 1 ]; then
     kill -0 "$child" 2>/dev/null && stop_child
-    # wait returns early when another signal arrives; keep waiting while buzz-acp drains.
-    while kill -0 "$child" 2>/dev/null; do wait "$child" 2>/dev/null; done
+    # buzz-acp gets SIGTERM above and should stop in seconds (it kills an in
+    # flight turn after 30s), but a hung one must not hold the container until
+    # the kubelet kills it at the grace period: bound the drain and force it,
+    # as the restart path does. 22s preStop + 3500s hold + 30s here + 30s note
+    # still fits the deployments' 3600s grace.
+    kill -0 "$child" 2>/dev/null && drain_child "${AGENT_TERM_DRAIN_SECONDS:-30}"
     flush_reader
     note_cut_turns
     exit 0
