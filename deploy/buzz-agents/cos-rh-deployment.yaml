@@ -164,6 +164,11 @@ spec:
         # github-api reads the token from GITHUB_TOKEN_FILE, and
         # git-credential-broker falls back to it when no GH_TOKEN is mounted,
         # so the sidecar points both at the github-token Secret it alone mounts.
+        # git-credential-broker has no default path: without this variable in
+        # the broker container, git push from the session side stops working
+        # (staff 827aac35). The session container deliberately does not get it.
+        - name: GITHUB_TOKEN_FILE
+          value: /run/secrets/github/token
         # The alarm signs as this pod's agent identity and posts to cos-rh's
         # bench channel, mentioning Brian per the approved leak-alarm plan.
         - name: BUZZ_RELAY_URL
