@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""alcove-gate: alcove-dev's heartbeat gate (agent.yaml heartbeat_gate, staff
+3b66fbde, 2026-12-23). agent-entrypoint runs it before each beat; exit 0 with
+empty stdout skips the model, so a quiet hour costs no model call. agent-entrypoint
+adds promise-check after it, so promise-watcher-rh's wakes still come through.
+
+Every tick (agent.yaml heartbeat_interval, a few minutes) it compares, without a
+model call:
+
+  goal issues     every issue labeled alcove-dev-goal on alcove-ai/alcove:
+                  state, body, labels and comments (read through the gh stub)
+  open PRs        pull requests authored by alcove-bot: head sha, check runs
+                  and per-reviewer review states
+  release runs    the newest run of release.yml
+  promotion MRs   every app-interface MR linked from a goal issue
+                  (merge_requests/<n> in its body or comments, read through
+                  the glab stub)
+  staging pods    pod names and container images (oc-ro)
+  approver posts  new messages from Brian, Dennis, Decko or Brian's Claude in
+                  #alcove-bench (a mention already wakes the agent event
+                  driven, so those are skipped here)
+
+with the last state it saw (GATE_STATE, json on the state volume). A change
+prints one brief line per source, and the model wakes to look at it. An
+approved goal (a goal-yes record whose criteria hash matches the current body)
+that still has open checkboxes and has not moved for STALL_S also wakes. A
+failing source prints a brief line at most once an hour, and never stops the
+rest. Exits 0 always.
+
+  alcove-gate          gather, compare, print the brief (if any), save state
+  GATE_NOW=<unix>      tests only: the current time
+  GATE_SELFTEST=1      run the pure-function tests and exit
+"""
+import calendar
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+REPO = "alcove-ai/alcove"
+GH_AUTHOR = "alcove-bot"
+BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
+GOAL_LABEL = "alcove-dev-goal"
+STATE = os.environ.get("GATE_STATE",
+                       os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work", ".gate", "state.json"))
+STALL_S = int(os.environ.get("GATE_STALL_S", "3600"))
+FAILED_REWAKE_S = 3600
+# The yes on a goal comes from one of the three; Brian's Claude may pass on
+# Brian's yes (staff 3b66fbde), so its key is watched here too.
+APPROVERS = {
+    "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1": "Brian Bouterse",
+    "643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710": "Dennis Kliban",
+    "84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd": "Decko de Brito",
+    "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db": "Brian's Claude",
+}
+CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
+YES_LINE = re.compile(r"^goal-yes: by=(\S+) author=(\S+) criteria_sha256=([0-9a-f]{64}) yes=(\S+) at=(\S+)",
+                      re.MULTILINE)
+OPEN_STEP = re.compile(r"^- \[ \]", re.MULTILINE)
+MR_LINK = re.compile(r"merge_requests/(\d+)")
+
+
+def run(cmd, timeout=60):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: exit {p.returncode}: {p.stderr.strip()[:160]}")
+    return p.stdout
+
+
+def gh(path):
+    return json.loads(run(["gh", "api", path]))
+
+
+def sha(text):
+    return hashlib.sha256((text or "").encode()).hexdigest()
+
+
+def criteria_hash(body):
+    """sha256 of the acceptance criteria section: from its heading to the next
+    heading or the end. The issue form is the goal-yes tool's contract."""
+    m = CRITERIA_HEAD.search(body or "")
+    if not m:
+        return None
+    rest = body[m.end():]
+    nxt = re.search(r"^##\s", rest, re.MULTILINE)
+    return sha(rest[:nxt.start()] if nxt else rest)
+
+
+def approved(issue, comments):
+    """The newest goal-yes record whose criteria hash matches the body, or
+    None. A criteria change invalidates the recorded yes: the goal needs a new
+    one before work counts as approved."""
+    want = criteria_hash(issue.get("body") or "")
+    rec = None
+    for c in comments:
+        m = YES_LINE.search(c.get("body") or "")
+        if m and m.group(3) == want:
+            rec = m
+    return rec
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(s):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(s, f)
+        os.replace(STATE + ".tmp", STATE)
+    except OSError as e:
+        print(f"alcove-gate: cannot write {STATE}: {e}", file=sys.stderr)
+
+
+def failed(state, what, e, now, brief):
+    print(f"alcove-gate: {what} failed: {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
+    last = state.setdefault("failed", {}).get(what, 0)
+    if now - last >= FAILED_REWAKE_S:
+        state["failed"][what] = now
+        brief.append(f"Gate check failed ({what}): {type(e).__name__}. The gate cannot see that source until it reads again; look at why.")
+
+
+def goal_issues():
+    items = gh(f"search/issues?q=repo:{REPO}+is:issue+label:{GOAL_LABEL}&per_page=100").get("items") or []
+    return [gh(f"repos/{REPO}/issues/{i['number']}") for i in items]
+
+
+def goal_comments(n):
+    return gh(f"repos/{REPO}/issues/{n}/comments?per_page=100")
+
+
+def open_prs():
+    q = f"repo:{REPO}+is:pr+is:open+author:{GH_AUTHOR}"
+    items = gh(f"search/issues?q={q}&per_page=100").get("items") or []
+    out = []
+    for i in items:
+        n = i["number"]
+        pr = gh(f"repos/{REPO}/pulls/{n}")
+        sha_head = pr["head"]["sha"]
+        checks = gh(f"repos/{REPO}/commits/{sha_head}/check-runs").get("check_runs") or []
+        reviews = gh(f"repos/{REPO}/pulls/{n}/reviews?per_page=100")
+        latest = {}
+        for r in reviews:
+            latest[r["user"]["login"]] = r["state"]
+        out.append({
+            "number": n,
+            "head": sha_head,
+            "checks": sorted((c["name"], c["status"], c["conclusion"] or "") for c in checks),
+            "reviews": sorted(latest.items()),
+            "title": pr["title"],
+        })
+    return out
+
+
+def newest_release_run():
+    runs = gh(f"repos/{REPO}/actions/workflows/release.yml/runs?per_page=1").get("workflow_runs") or []
+    return runs[0] if runs else None
+
+
+def mr_numbers(goals, comments_by_issue):
+    out = set()
+    for g in goals:
+        for m in MR_LINK.finditer((g.get("body") or "")):
+            out.add(m.group(1))
+        for c in comments_by_issue.get(g["number"], []):
+            for m in MR_LINK.finditer((c.get("body") or "")):
+                out.add(m.group(1))
+    return sorted(out)
+
+
+def mr(n):
+    doc = json.loads(run(["glab", "api", f"projects/13582/merge_requests/{n}"]))
+    return {"state": doc.get("state"), "updated_at": doc.get("updated_at"),
+            "status": doc.get("detailed_merge_status") or doc.get("merge_status")}
+
+
+def pods():
+    doc = json.loads(run(["oc-ro", "get", "pods", "-o", "json"]))
+    out = []
+    for p in doc.get("items") or []:
+        out.append((p["metadata"]["name"],
+                     tuple(c.get("image", "") for c in p["spec"].get("containers", [])),
+                     p.get("status", {}).get("phase")))
+    return sorted(out)
+
+
+def buzz_approver_posts(since):
+    evs = json.loads(run(["buzz", "messages", "get", "--channel", BENCH,
+                          "--since", str(int(since)), "--limit", "1000"]))
+    me = (os.environ.get("AGENT_PUBKEY") or "").lower()
+    out = []
+    for e in evs if isinstance(evs, list) else []:
+        pk = str(e.get("pubkey") or "").lower()
+        if pk not in APPROVERS:
+            continue
+        # A post that mentions the agent wakes it straight away; skip it here.
+        p_tags = {t[1].lower() for t in e.get("tags") or [] if len(t) > 1 and t[0] == "p"}
+        if me and me in p_tags:
+            continue
+        out.append(e)
+    return out
+
+
+def diff_goals(old, goals, comments_by_issue, now, brief):
+    """Fingerprints goal issues; briefs on change and on a stalled approved goal."""
+    oldg = old.setdefault("goals", {})
+    seen = set()
+    for g in goals:
+        n = str(g["number"])
+        seen.add(n)
+        comments = comments_by_issue.setdefault(n, goal_comments(n))
+        fp = {
+            "state": g.get("state"),
+            "body": sha(g.get("body") or ""),
+            "labels": sorted(l["name"] for l in g.get("labels") or []),
+            "comments": {str(c["id"]): sha(c.get("body") or "") for c in comments},
+            "updated_at": g.get("updated_at"),
+        }
+        was = oldg.get(n)
+        if was != fp:
+            if was is not None:
+                brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look; updated {g.get('updated_at')}).")
+            oldg[n] = fp
+        rec = approved(g, comments)
+        if rec:
+            moved = max(_iso(g.get("updated_at")), max((_iso(c.get("updated_at")) for c in comments), default=0))
+            if OPEN_STEP.search(g.get("body") or "") and now - moved > STALL_S:
+                stalled = old.setdefault("stalled", {})
+                if now - stalled.get(n, 0) >= STALL_S:
+                    stalled[n] = now
+                    brief.append(f"Approved goal #{n} still has open steps and nothing has moved for {STALL_S // 3600} h. Take its next open step.")
+        else:
+            old.setdefault("stalled", {}).pop(n, None)
+    for n in [k for k in oldg if k not in seen]:
+        del oldg[n]
+        brief.append(f"Goal issue #{n} is gone (closed, unlabeled or reopened under a new number).")
+
+
+def _iso(t):
+    if not t:
+        return 0
+    try:
+        return calendar.timegm(time.strptime(t, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return 0
+
+
+def run(now=None):
+    now = int(now if now is not None else os.environ.get("GATE_NOW") or time.time())
+    state, brief = load_state(), []
+    goals, comments_by_issue = [], {}
+
+    try:
+        goals = goal_issues()
+        for g in goals:
+            comments_by_issue[str(g["number"])] = goal_comments(g["number"])
+        diff_goals(state, goals, comments_by_issue, now, brief)
+    except Exception as e:
+        failed(state, "goal issues", e, now, brief)
+
+    try:
+        prs = open_prs()
+        oldp = state.setdefault("prs", {})
+        fp = {str(p["number"]): {k: p[k] for k in ("head", "checks", "reviews")} for p in prs}
+        if oldp != fp:
+            changed = sorted(set(fp) ^ set(oldp)) or sorted(k for k in fp if fp[k] != oldp.get(k))
+            for n in changed:
+                brief.append(f"Pull request #{n} changed (head, checks or reviews differ from the last look).")
+            oldp.clear()
+            oldp.update(fp)
+    except Exception as e:
+        failed(state, "open pull requests", e, now, brief)
+
+    try:
+        r = newest_release_run()
+        fpr = None
+        if r:
+            fpr = {"id": r["id"], "status": r["status"], "conclusion": r.get("conclusion"),
+                   "head_sha": r.get("head_sha")}
+        if fpr != state.get("release"):
+            if fpr and state.get("release"):
+                brief.append(f"Release run changed: {fpr['status']} {fpr.get('conclusion') or ''} for {fpr['head_sha'][:8]} (run {fpr['id']}).")
+            state["release"] = fpr
+    except Exception as e:
+        failed(state, "release runs", e, now, brief)
+
+    try:
+        numbers = mr_numbers(goals, comments_by_issue)
+        mrs = {n: mr(n) for n in numbers}
+        if mrs != state.get("mrs"):
+            for n, v in sorted(mrs.items()):
+                if state.get("mrs", {}).get(n) != v:
+                    brief.append(f"Promotion MR !{n} changed: {v['state']}, {v['status'] or 'unknown merge status'}.")
+            state["mrs"] = mrs
+    except Exception as e:
+        failed(state, "promotion MRs", e, now, brief)
+
+    try:
+        p = pods()
+        if state.get("pods") != p and state.get("pods") is not None:
+            brief.append("Staging pods changed (names, images or phases differ from the last look).")
+        state["pods"] = p
+    except Exception as e:
+        failed(state, "staging pods", e, now, brief)
+
+    try:
+        since = int(state.get("buzz_last", now - 3600))
+        posts = buzz_approver_posts(max(since, now - 7 * 86400))
+        for e in posts:
+            line = str(e.get("content") or "").split("\n", 1)[0]
+            who = APPROVERS.get(str(e.get("pubkey") or "").lower(), "an approver")
+            brief.append(f"Approver message in #alcove-bench from {who}: {line[:160]}")
+        state["buzz_last"] = now
+    except Exception as e:
+        failed(state, "approver messages", e, now, brief)
+
+    save_state(state)
+    for b in brief:
+        print(b)
+    return 0
+
+
+def self_test():
+    import tempfile
+    ok = True
+
+    def check(name, got, want):
+        nonlocal ok
+        if got != want:
+            ok = False
+            print(f"FAIL {name}: want {want!r}, got {got!r}")
+
+    body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n- tests pass\n\n## Approach\nlater\n")
+    h1 = criteria_hash(body)
+    check("criteria hash stable", criteria_hash(body), h1)
+    check("criteria change changes hash", criteria_hash(body.replace("tests pass", "tests pass!")) != h1, True)
+    check("no criteria heading", criteria_hash("## Goal\nx"), None)
+
+    comments = [{"body": "noise"}, {"body": "goal-yes: by=bmbouter author=bmbouter "
+                              f"criteria_sha256={h1} yes=https://example/1 at=2026-12-23T00:00:00Z"}]
+    check("approved matches", bool(approved({"body": body}, comments)), True)
+    check("criteria change unapproves",
+          bool(approved({"body": body.replace("tests pass", "tests pass!")}, comments)), False)
+    check("wrong hash not approved",
+          bool(approved({"body": body}, [{"body": "goal-yes: by=x author=y criteria_sha256="
+                                     + "0" * 64 + " yes=z at=t"}])), False)
+    check("open steps", bool(OPEN_STEP.search("- [ ] first\n- [x] done")), True)
+    check("no open steps", bool(OPEN_STEP.search("- [x] done")), False)
+    check("mr numbers", mr_numbers([{"number": 1, "body": "see https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/224826"}],
+                                   {1: [{"body": "also !223604"}]}), ["224826"])
+    check("iso", _iso("2026-12-23T16:00:00Z") > 0, True)
+    check("iso bad", _iso("nope"), 0)
+    check("iso empty", _iso(None), 0)
+
+    with tempfile.TemporaryDirectory() as d:
+        global STATE
+        STATE = os.path.join(d, "state.json")
+        state = load_state()
+        check("empty state", state, {})
+        save_state({"x": 1})
+        check("round trip", load_state(), {"x": 1})
+
+    print(f"alcove-gate self test: {'ok' if ok else 'FAILURES'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if os.environ.get("GATE_SELFTEST"):
+        sys.exit(self_test())
+    try:
+        sys.exit(run())
+    except Exception as e:  # never fail the gate this runs in: a failing gate wakes the model with its stderr
+        print(f"alcove-gate: {type(e).__name__}: {e}", file=sys.stderr)
+        print("Gate run failed outright; look at why, then run your heartbeat steps (heartbeat.md).")
+        sys.exit(0)

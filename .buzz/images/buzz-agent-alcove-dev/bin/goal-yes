@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""goal-yes: record an approver's yes on a goal issue (staff 3b66fbde, 2026-12-23).
+
+  goal-yes <issue-number> --comment <comment-id>
+  goal-yes <issue-number> --buzz <event-id>
+
+Work on a goal starts only on a yes from Brian, Dennis or Decko, in Buzz or as
+an issue comment on the goal. Brian's Claude may pass on Brian's yes but gives
+no yes of its own. This tool does the recording a person can trust:
+
+  it checks the yes's author: an issue comment must come from bmbouter,
+  dkliban or ddebrito; a Buzz event must be signed (BIP340, id and signature
+  both verified) by one of the three's pubkeys, or by Brian's Claude's when it
+  passes on Brian's yes (recorded as such, evidence kept in the link);
+  it refuses an issue without the alcove-dev-goal label, and one that still
+  carries a trigger label (remove it first; removal starts nothing);
+  it hashes the acceptance criteria section of the issue body (## Acceptance
+  criteria to the next heading) and writes the record as an issue comment:
+
+    goal-yes: by=<who> author=<login or key8> criteria_sha256=<hex> yes=<ref> at=<iso>
+
+alcove-gate counts a goal approved only while that hash matches the body, so a
+criteria change silently unapproves the goal and it needs a new yes. The tool
+never starts agent work: it posts one comment and touches nothing else.
+
+  GOAL_YES_SELFTEST=1 goal-yes   # run the pure-function tests and exit
+"""
+import calendar
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+REPO = "alcove-ai/alcove"
+BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
+GOAL_LABEL = "alcove-dev-goal"
+TRIGGER_EXACT = ("needs-planning", "ready-for-dev", "ready-for-sdlc-v2")
+APPROVER_LOGINS = {"bmbouter": "Brian Bouterse", "dkliban": "Dennis Kliban",
+                   "ddebrito": "Decko de Brito"}
+APPROVER_KEYS = {
+    "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1": "Brian Bouterse",
+    "643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710": "Dennis Kliban",
+    "84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd": "Decko de Brito",
+    "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db": "Brian (via Brian's Claude)",
+}
+CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
+LOOKBACK_S = 14 * 86400
+
+
+def die(msg):
+    print(f"goal-yes: {msg}", file=sys.stderr)
+    return 2
+
+
+def run(cmd, timeout=60):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: exit {p.returncode}: {p.stderr.strip()[:160]}")
+    return p.stdout
+
+
+def criteria_hash(body):
+    m = CRITERIA_HEAD.search(body or "")
+    if not m:
+        return None
+    rest = body[m.end():]
+    nxt = re.search(r"^##\s", rest, re.MULTILINE)
+    return hashlib.sha256((rest[:nxt.start()] if nxt else rest).encode()).hexdigest()
+
+
+# ---------- Signatures (BIP340, verify only; the same arithmetic as cos-tick and merge-bot-rh) ----------
+
+_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    if p1[0] == p2[0] and p1[1] != p2[1]:
+        return None
+    if p1 == p2:
+        lam = (3 * p1[0] * p1[0] * pow(2 * p1[1], _P - 2, _P)) % _P
+    else:
+        lam = ((p2[1] - p1[1]) * pow(p2[0] - p1[0], _P - 2, _P)) % _P
+    x = (lam * lam - p1[0] - p2[0]) % _P
+    return (x, (lam * (p1[0] - x) - p1[1]) % _P)
+
+
+def _mul(p, k):
+    r = None
+    for i in range(256):
+        if (k >> i) & 1:
+            r = _add(r, p)
+        p = _add(p, p)
+    return r
+
+
+def _lift_x(x):
+    if x >= _P:
+        return None
+    y_sq = (pow(x, 3, _P) + 7) % _P
+    y = pow(y_sq, (_P + 1) // 4, _P)
+    if pow(y, 2, _P) != y_sq:
+        return None
+    return (x, y if y % 2 == 0 else _P - y)
+
+
+def _tagged(tag, msg):
+    t = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(t + t + msg).digest()
+
+
+def schnorr_verify(msg, pubkey, sig):
+    if len(msg) != 32 or len(pubkey) != 32 or len(sig) != 64:
+        return False
+    p = _lift_x(int.from_bytes(pubkey, "big"))
+    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
+    if p is None or r >= _P or s >= _N:
+        return False
+    e = int.from_bytes(_tagged("BIP0340/challenge", sig[:32] + pubkey + msg), "big") % _N
+    big_r = _add(_mul(_G, s), _mul(p, _N - e))
+    return big_r is not None and big_r[1] % 2 == 0 and big_r[0] == r
+
+
+def event_id(ev):
+    ser = json.dumps([0, ev["pubkey"], ev["created_at"], ev["kind"], ev["tags"], ev["content"]],
+                     separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(ser.encode()).hexdigest()
+
+
+def verify_event(ev):
+    try:
+        eid = event_id(ev)
+        return eid == ev.get("id") and schnorr_verify(bytes.fromhex(eid), bytes.fromhex(ev["pubkey"]),
+                                                      bytes.fromhex(ev["sig"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def fetch_buzz_event(event_id):
+    since = int(time.time()) - LOOKBACK_S
+    evs = json.loads(run(["buzz", "messages", "get", "--channel", BENCH,
+                          "--since", str(since), "--limit", "1000"]))
+    for e in evs if isinstance(evs, list) else []:
+        if e.get("id") == event_id:
+            return e
+    return None
+
+
+def record_line(who, author, chash, ref):
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return f"goal-yes: by={who} author={author} criteria_sha256={chash} yes={ref} at={at}"
+
+
+def main(argv):
+    args = argv[1:]
+    if len(args) < 3 or args[0].isdigit() is False:
+        return die("usage: goal-yes <issue-number> (--comment <id> | --buzz <event-id>)")
+    issue_n = args[0]
+    mode, ref = (args[1], args[2]) if len(args) == 3 else (None, None)
+    if mode not in ("--comment", "--buzz") or not ref:
+        return die("usage: goal-yes <issue-number> (--comment <id> | --buzz <event-id>)")
+
+    issue = json.loads(run(["gh", "api", f"repos/{REPO}/issues/{issue_n}"]))
+    names = [l["name"].lower() for l in issue.get("labels") or []]
+    if GOAL_LABEL not in names:
+        return die(f"issue #{issue_n} does not carry {GOAL_LABEL}; only a goal issue can take a yes")
+    trigger = next((n for n in names if n in TRIGGER_EXACT or n.startswith("routing-test-")), None)
+    if trigger:
+        return die(f"issue #{issue_n} still carries trigger label '{trigger}'; remove it first (removal starts nothing)")
+    chash = criteria_hash(issue.get("body") or "")
+    if chash is None:
+        return die(f"issue #{issue_n} has no '## Acceptance criteria' section to hash")
+
+    if mode == "--comment":
+        c = json.loads(run(["gh", "api", f"repos/{REPO}/issues/comments/{ref}"]))
+        login = (c.get("user") or {}).get("login", "")
+        if login not in APPROVER_LOGINS:
+            return die(f"comment author '{login}' is not one of the three approvers")
+        who, author = APPROVER_LOGINS[login], login
+        ref_out = c.get("html_url") or f"issuecomment-{ref}"
+    else:
+        ev = fetch_buzz_event(ref)
+        if ev is None:
+            return die(f"no event {ref} found in #alcove-bench within {LOOKBACK_S // 86400} days")
+        if not verify_event(ev):
+            return die(f"event {ref} failed the id or signature check")
+        pk = str(ev.get("pubkey") or "").lower()
+        if pk not in APPROVER_KEYS:
+            return die("the event's author is not one of the three approvers (or Brian's Claude passing on Brian's yes)")
+        who, author = APPROVER_KEYS[pk], pk[:8]
+        ref_out = f"buzz:{BENCH}/{ref}"
+
+    line = record_line(who, author, chash, ref_out)
+    run(["gh", "issue", "comment", issue_n, "--repo", REPO, "--body", line])
+    print(line)
+    return 0
+
+
+def self_test():
+    ok = True
+
+    def check(name, got, want):
+        nonlocal ok
+        if got != want:
+            ok = False
+            print(f"FAIL {name}: want {want!r}, got {got!r}")
+
+    body = "## Goal\nx\n\n## Acceptance criteria\n- works\n\n## Approach\ny\n"
+    h = criteria_hash(body)
+    check("hash", bool(h and len(h) == 64), True)
+    check("no section", criteria_hash("## Goal\nx"), None)
+    check("criteria change", criteria_hash(body.replace("works", "WORKS")) != h, True)
+
+    # A tampered or malformed event never verifies.
+    check("bad event", verify_event({"pubkey": "ab" * 32, "created_at": 1, "kind": 9,
+                                     "tags": [], "content": "x", "id": "cd" * 32, "sig": "ef" * 64}), False)
+    check("missing keys", verify_event({}), False)
+
+    check("line", record_line("Dennis Kliban", "dkliban", h, "https://x/1").startswith(
+        f"goal-yes: by=Dennis Kliban author=dkliban criteria_sha256={h} yes=https://x/1 at=202"), True)
+    print(f"goal-yes self test: {'ok' if ok else 'FAILURES'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if os.environ.get("GOAL_YES_SELFTEST"):
+        sys.exit(self_test())
+    try:
+        sys.exit(main(sys.argv))
+    except Exception as e:
+        print(f"goal-yes: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)
