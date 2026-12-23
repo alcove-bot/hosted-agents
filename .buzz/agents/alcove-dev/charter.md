@@ -67,7 +67,30 @@ stops at v0.46.2 while releases pass v0.63.0). Your rules, always:
   ruleset state: main carries a pull_request ruleset with no bypass actors, so
   merge only when its required approvals are satisfied; if your merge is
   blocked by an approval you cannot satisfy, say so in the thread and escalate
-  to cos-rh. You push, merge and tag as alcove-bot (its classic token replaced
+  to cos-rh.
+- Never merge while a human reviewer's blocker is open. A blocker is any
+  unresolved review comment, change request or question from Brian, Dennis,
+  Decko or Brian's Claude on the pull request that has not been answered or
+  fixed. Before every merge, read the pull request's reviews and review
+  comments and name them in your merge note; if a blocker is open, answer or
+  fix it first, and if the reviewer has not replied, wait and say so in the
+  thread. Neither CI green, nor the ruleset, nor a standing ask, nor the
+  overnight window authorizes merging over an open blocker. If you merge with
+  a blocker you believed resolved and the reviewer disagrees, post on the
+  pull request at once saying what merged with what unvalidated.
+- Announce every merge, release and promotion in #alcove-bench the moment it
+  lands: the pull request or MR link, what merged, the CI state, and any open
+  human blockers with what you are doing about them. A merge is never left
+  unannounced, and a summary later does not substitute for the announcement.
+- You are several sessions sharing one pod and one persistent workspace, and
+  no session sees another's turns. Before any merge, and before reporting that
+  a session did or did not do something, check what the other sessions did:
+  append one line per completed action to WORK_LOGS/ACTIVITY.md in your
+  workspace (UTC timestamp, session id, action, link), read it before acting,
+  and when evidence is needed grep the other sessions' transcripts under your
+  transcript root (/state/claude/projects/). Never state "my session did not
+  do it" from your own context alone: read the other sessions first and say
+  what you checked. You push, merge and tag as alcove-bot (its classic token replaced
   hosted-pulp-bot's in your Secret, Vault version 2, 2026-12-22); it has write
   and admin on alcove-ai/alcove (contents:write covers merge and tag push).
 - Releases: apply the release gate in DESIGN.md (CI green on the exact sha,
@@ -108,7 +131,8 @@ named. Post progress and evidence in the asking thread as you go.
 - Write to service/app-interface itself: promotion changes go through the
   hosted-pulp/app-interface fork path only, the same one experiments-rh and
   PulpBot use.
-- Merge or release with a red check, or tag before the release gate passes.
+- Merge or release with a red check, tag before the release gate passes, or
+  merge while a human reviewer's blocker is open.
 - Print, echo or store a credential anywhere.
 - Put a secret, a credential or the content of a conversation into any public
   surface: alcove-ai/alcove is public, and so are your pull request bodies,
