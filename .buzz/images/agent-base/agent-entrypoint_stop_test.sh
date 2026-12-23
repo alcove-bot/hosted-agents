@@ -32,7 +32,9 @@ cat > "$W/bin/fake-acp" <<'EOF'
 #!/bin/bash
 # agent-cut-resume runs "<acp> run --task <file>": log the prompt, exit 0.
 if [ "${1:-}" = run ]; then shift; [ "${1:-}" = --task ] && shift; jq -r '.prompt' "$1" >> "$OUT/task-prompt"; exit 0; fi
-trap 'date +%s > "$OUT/term-at"; exit 0' TERM
+# IGNORE_TERM models a buzz-acp that never exits on SIGTERM: the stop path must
+# still end the container inside the drain budget.
+if [ -n "${IGNORE_TERM:-}" ]; then trap '' TERM; else trap 'date +%s > "$OUT/term-at"; exit 0' TERM; fi
 mkdir -p "$CLAUDE_CONFIG_DIR/projects/-w"
 # Like buzz-acp, the turn lines come only when RUST_LOG enables pool::prompt
 # (its default filter is buzz_acp=info alone).
@@ -194,6 +196,42 @@ check "the hold counts from the signal, not from after a slow fetch (got SIGTERM
 DIE=6 run 0 60
 check "a buzz-acp that dies during the hold ends it (entrypoint done ${ENDED}s after SIGTERM)" '[ $ENDED -le 8 ]'
 check "no replay floor written after buzz-acp died" '[ ! -s "$W/state-0-60/restart/stopping-at" ]'
+
+# A buzz-acp that ignores SIGTERM must not hold the container until the kubelet
+# kills it at the grace period (the 2026-12-23 roll did): the stop path bounds
+# its drain and forces it.
+S="$W/state-ignoreterm"; export OUT="$W/out-ignoreterm"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=8 IGNORE_TERM=1 \
+AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 AGENT_TERM_DRAIN_SECONDS=3 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+sleep 3; sent=$(date +%s); kill -TERM $pid; wait $pid; RC=$?
+ENDED=$(( $(date +%s) - sent ))
+check "a TERM-ignoring buzz-acp is killed by the stop path (entrypoint done ${ENDED}s after SIGTERM)" '[ $RC -eq 0 ] && [ $ENDED -le 15 ]'
+check "the forced kill is logged" 'grep -q "did not stop in 3s; killing" "$OUT/log"'
+
+# A hung relay post in agent-cut-note (the sidecars were already gone on the
+# 2026-12-23 roll, and the note held the container the full grace period) is
+# cut off by the entrypoint's own cap, so the container still stops on time.
+cat > "$W/bin/buzz" <<'EOF'
+#!/bin/bash
+sleep 30 & p=$!
+while [ ! -e "$OUT/stop-buzz" ]; do sleep 1; done
+kill "$p" 2>/dev/null
+EOF
+chmod +x "$W/bin/buzz"
+S="$W/state-huntnote"; export OUT="$W/out-hungnote"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=0 \
+WT="$WT2" ROOT="$ROOT2" LABEL="channel $CH2 (thread:${ROOT2:0:8})" \
+AGENT_PUBKEY="$PK2" AGENT_DISPLAY_NAME=T AGENT_CUT_NOTE_SECONDS=2 \
+AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=3 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+sleep 3; sent=$(date +%s); kill -TERM $pid; wait $pid; RC=$?
+ENDED=$(( $(date +%s) - sent ))
+check "a hung cut-off note does not hang the stop (entrypoint done ${ENDED}s after SIGTERM)" '[ $RC -eq 0 ] && [ $ENDED -le 12 ]'
+check "the hung note is still recorded for resume" '[ -s "$S/restart/cut-turns/"*.json ]'
+touch "$OUT/stop-buzz"
 
 check "buzz-acp's output reached the container log in every run ($LOGLOST lost)" '[ $LOGLOST -eq 0 ]'
 

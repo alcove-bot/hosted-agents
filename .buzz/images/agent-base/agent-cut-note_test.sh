@@ -96,4 +96,31 @@ agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
 check "a failed send is logged" 'grep -q "agent-cut-note: buzz exited 1" "$OUT/log"'
 check "a failed send still exits 0" '[ $RC -eq 0 ]'
 
+# A hung buzz CLI (a relay post that never completes, as on the 2026-12-23
+# roll) is killed with its whole group at the send timeout, even when buzz
+# spawned a child that keeps its output pipe open, and the script still exits
+# 0. The timeout is shrunk to keep the test fast.
+cat > "$W/bin/buzz" <<'EOF'
+#!/bin/bash
+# A child that outlives buzz and inherits stdout, so draining the pipe would
+# block forever if the group were not killed. Dies on the stop marker so the
+# test run leaves no orphan behind.
+sleep 30 & p=$!
+while [ ! -e "$OUT/stop-buzz" ]; do sleep 1; done
+kill "$p" 2>/dev/null
+EOF
+chmod +x "$W/bin/buzz"
+rm -f "$OUT/fail"
+export AGENT_CUT_NOTE_SEND_SECONDS=2
+printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"
+: > "$OUT/args"
+start=$(date +%s)
+agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
+took=$(( $(date +%s) - start ))
+check "a hung send is killed at the timeout (took ${took}s)" '[ $took -lt 10 ] && grep -q "did not finish in 2s" "$OUT/log"'
+check "a hung send still exits 0" '[ $RC -eq 0 ]'
+check "the cut turn is still recorded" '[ -s "$AGENT_RESTART_DIR/cut-turns/"*.json ]'
+unset AGENT_CUT_NOTE_SEND_SECONDS
+touch "$OUT/stop-buzz"
+
 echo "agent-cut-note tests: $pass passed, $fail failed"; [ $fail -eq 0 ]
