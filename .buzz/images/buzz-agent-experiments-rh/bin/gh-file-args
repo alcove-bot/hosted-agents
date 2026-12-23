@@ -89,9 +89,15 @@ TOOLS = {
 # naming the allowed form. No alias, extension, config, auth, secret,
 # variable, gist, key, codespace, gpg-key, attestation or repo create.
 # Positional file subcommands (release upload and friends) are still
-# refused by refuse_positional_files. The tables are provisional until the
-# transcript reports land (bench asks of 2026-12-23); every entry must be
-# a command an agent has actually called.
+# refused by refuse_positional_files. The tables are settled from the
+# transcript reports (bench asks of 2026-12-23: PulpBot 0d5d8159,
+# experiments-rh, alcove-dev) and the rule is now the table's own: every
+# entry is a command an agent has actually called. Anything one of them
+# needs later comes back with a reason. Destructive and
+# protection-bypassing forms stay off on purpose: pr merge --admin
+# (bypasses branch protection) and issue/run/release/label delete. Auth
+# and config subcommands stay refused for every agent; a token install
+# belongs to the broker, not to a gh or glab call.
 #
 # Entry: {"flags": long names without --, "value_flags": the subset that
 # takes a value in the next token (an = form needs no separate value),
@@ -106,11 +112,11 @@ def _cmd(flags, value_flags, shorts="", value_shorts="", max_pos=None):
 
 
 _API = _cmd(
-    ["input", "field", "raw-field", "method", "header", "hostname", "jq",
-     "template", "paginate"],
-    ["input", "field", "raw-field", "method", "header", "hostname", "jq",
-     "template"],
-    "iFfXHpqt", "FfXHqt")
+    ["input", "field", "raw-field", "method", "header", "hostname", "repo",
+     "jq", "template", "paginate"],
+    ["input", "field", "raw-field", "method", "header", "hostname", "repo",
+     "jq", "template"],
+    "iFfXHpqtR", "FfXHqtR")
 _JSON = ["json", "jq"]
 _JSONV = ["json", "jq"]
 _GH = {
@@ -119,7 +125,7 @@ _GH = {
         ["field", "raw-field", "header", "hostname", "jq", "template"],
         ["field", "raw-field", "header", "hostname", "jq", "template"],
         "FfHqt", "FfHqt"),
-    ("issue", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "Rt"),
+    ("issue", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "Rqt"),
     ("issue", "list"): _cmd(
         ["repo", "limit", "search", "state", "assignee", "author", "label"]
         + _JSON,
@@ -140,10 +146,10 @@ _GH = {
     ("issue", "close"): _cmd(["repo", "comment", "reason"],
                               ["repo", "comment", "reason"], "Rc", "R"),
     ("issue", "comment"): _cmd(["repo", "body", "body-file", "edit-last"],
-                               ["repo", "body", "body-file", "edit-last"],
+                               ["repo", "body", "body-file"],
                                "RbF", "RbF"),
-    ("issue", "delete"): _cmd(["repo"], ["repo"], "R", "R"),
-    ("pr", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "Rt"),
+    ("pr", "view"): _cmd(["repo", "comments", "limit"] + _JSON,
+                          ["repo", "limit"] + _JSONV, "R", "Rqt"),
     ("pr", "list"): _cmd(
         ["repo", "limit", "search", "state", "assignee", "author", "label",
          "base", "head"] + _JSON,
@@ -166,34 +172,35 @@ _GH = {
     ("pr", "close"): _cmd(["repo", "comment", "delete-branch"],
                           ["repo", "comment"], "Rd", "R"),
     ("pr", "comment"): _cmd(["repo", "body", "body-file", "edit-last"],
-                            ["repo", "body", "body-file", "edit-last"],
+                            ["repo", "body", "body-file"],
                             "RbF", "RbF"),
     ("pr", "merge"): _cmd(
-        ["repo", "squash", "merge", "rebase", "admin", "delete-branch",
+        ["repo", "squash", "merge", "rebase", "delete-branch",
          "subject", "body", "body-file", "auto"],
         ["repo", "subject", "body", "body-file"], "Rs", "Rt"),
-    ("pr", "diff"): _cmd(["repo", "color", "patch"], ["repo", "color"], "R",
-                         "R"),
-    ("pr", "checks"): _cmd(["repo", "watch", "fail-fast", "required"],
-                           ["repo"], "R", "R"),
+    ("pr", "diff"): _cmd(["repo", "name-only", "color", "patch"],
+                         ["repo", "color"], "R", "R"),
+    ("pr", "checks"): _cmd(["repo", "watch", "fail-fast", "required",
+                            "interval"],
+                           ["repo", "interval"], "R", "R"),
     ("pr", "ready"): _cmd(["repo"], ["repo"], "R", "R"),
     ("run", "list"): _cmd(["repo", "limit", "workflow", "branch", "event",
-                           "status", "created"] + _JSON,
+                           "status", "created", "commit"] + _JSON,
                           ["repo", "limit", "workflow", "branch", "event",
-                           "status", "created"] + _JSONV, "RL", "RL"),
-    ("run", "view"): _cmd(["repo", "log", "job", "exit-status", "watch"]
-                          + _JSON,
+                           "status", "created", "commit"] + _JSONV,
+                          "RL", "RL"),
+    ("run", "view"): _cmd(["repo", "log", "log-failed", "job", "exit-status",
+                           "watch"] + _JSON,
                           ["repo"] + _JSONV, "Rj", "R"),
     ("run", "watch"): _cmd(["repo", "exit-status", "interval"], ["repo",
                                                                 "interval"],
                            "RI", "R"),
     ("run", "rerun"): _cmd(["repo", "failed"], ["repo"], "R", "R"),
     ("run", "cancel"): _cmd(["repo"], ["repo"], "R", "R"),
-    ("run", "delete"): _cmd(["repo"], ["repo"], "R", "R"),
     ("workflow", "list"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R",
                                "R"),
     ("workflow", "view"): _cmd(["repo", "yaml"] + _JSON,
-                               ["repo", "yaml"] + _JSONV, "R", "R"),
+                               ["repo"] + _JSONV, "R", "R"),
     ("workflow", "run"): _cmd(["repo", "ref", "raw"], ["repo", "ref"], "RF",
                               "RF"),
     ("release", "create"): _cmd(
@@ -209,8 +216,6 @@ _GH = {
         ["repo", "title", "notes", "notes-file", "draft", "prerelease",
          "latest", "verify-tag"],
         ["repo", "title", "notes", "notes-file"], "RtFdp", "RtF"),
-    ("release", "delete"): _cmd(["repo", "yes", "cleanup-tag"],
-                                ["repo"], "Ry", "R"),
     ("label", "create"): _cmd(
         ["repo", "name", "description", "color", "force"],
         ["repo", "name", "description", "color"], "Rf", "R"),
@@ -220,11 +225,10 @@ _GH = {
     ("label", "edit"): _cmd(["repo", "name", "description", "color", "force"],
                             ["repo", "name", "description", "color"], "Rf",
                             "R"),
-    ("label", "delete"): _cmd(["repo", "name", "yes"], ["repo", "name"],
-                              "R", "R"),
     ("repo", "view"): _cmd(["repo"] + _JSON, ["repo"] + _JSONV, "R", "R"),
     ("repo", "list"): _cmd(["limit"], ["limit"], "", ""),
     ("repo", "fork"): _cmd(["clone"], [], "", ""),
+    ("repo", "clone"): _cmd([], [], "", ""),
     ("search", "prs"): _cmd(["owner", "repo", "limit", "match"] + _JSON,
                             ["owner", "repo", "limit", "match"] + _JSONV,
                             "", ""),
@@ -238,9 +242,10 @@ _GH = {
                                 ["owner", "repo", "limit", "match"] + _JSONV,
                                 "", ""),
 }
-# glab entries from PulpBot's settled usage list (bench 0d5d8159, glab api
-# --config dropped per 6e04f412, the four broken invocations dropped per
-# aec27346). glab auth stays off the table: the review says no auth, and a
+# glab entries from the settled usage lists (PulpBot bench 0d5d8159, glab
+# api --config dropped per 6e04f412, the four broken invocations dropped
+# per aec27346; unions with experiments-rh's and alcove-dev's reports).
+# glab auth and config stay off the table: the review says no auth, and a
 # token install belongs to the broker, not to a glab call.
 _GL = {
     ("api",): _cmd(
@@ -253,11 +258,11 @@ _GL = {
                          ["repo", "author", "per-page", "state"], "RA",
                          "RA"),
     ("mr", "view"): _cmd(["repo", "comments", "output"], ["repo", "output"],
-                         "R", "R"),
+                         "R", "Rn"),
     ("mr", "create"): _cmd(
-        ["repo", "title", "description", "head", "label", "recover",
-         "remove-source-branch", "source-branch", "squash-before-merge",
-         "target-branch", "target-project", "yes"],
+        ["repo", "title", "description", "head", "label", "no-editor",
+         "recover", "remove-source-branch", "source-branch",
+         "squash-before-merge", "target-branch", "target-project", "yes"],
         ["repo", "title", "description", "head", "label", "source-branch",
          "target-branch", "target-project"], "RHbstyd", "RHbstyd"),
     ("mr", "comment"): _cmd(["repo", "message"], ["repo", "message"], "Rm",
@@ -324,11 +329,22 @@ def check_allowlist(argv, tool):
                f"(staff review of PR 99); allowed subcommands: {cmds}")
     pos = 0
     skip_value = False
+    past_dd = False
     for a in argv[i:]:
         if skip_value:
             skip_value = False
             continue
         if a == "--":
+            # Everything after -- is a positional value (git passthrough
+            # on repo clone and friends), never this tool's flag.
+            past_dd = True
+            continue
+        if past_dd:
+            pos += 1
+            if entry["max_pos"] is not None and pos > entry["max_pos"]:
+                refuse(f"{tool} {' '.join(key)}: only {entry['max_pos']} "
+                       "positional argument(s) allowed (staff review of "
+                       "PR 99: release create stops at the tag)")
             continue
         if a.startswith("--"):
             name, eq, _ = a.partition("=")
@@ -898,6 +914,19 @@ def self_test():
         ["alias", "import", "/broker/credential"],
         ["alias", "set", "x", "!cat /broker/credential"],
         ["auth", "status"], ["config", "list"], ["extension", "list"],
+        # Trimmed from the table (review 2026-12-23): destructive and
+        # protection-bypassing forms stay refused.
+        ["pr", "merge", "123", "--admin"],
+        ["issue", "delete", "1"],
+        ["run", "delete", "1"],
+        ["release", "delete", "v1"],
+        ["label", "delete", "l"],
+        # Booleans that once sat in value_flags: the token after them is
+        # now checked, so an unlisted flag there is refused (review
+        # 2026-12-23).
+        ["pr", "comment", "7", "--edit-last", "--web"],
+        ["issue", "comment", "7", "--edit-last", "--web"],
+        ["workflow", "view", "w", "--yaml", "--nope"],
     ]
     for argv in leak_routes:
         if not refused(argv):
@@ -919,25 +948,63 @@ def self_test():
     if not refused(["issue", "view", "1", "--nope"]):
         bad += 1
         print("FAIL allowlist unknown flag must refuse")
-    # The commands the agents really use still pass the allowlist.
+    # The commands the agents really use still pass the allowlist. Every
+    # subcommand + flag combination from the three transcript reports
+    # (PulpBot, experiments-rh, alcove-dev, bench 2026-12-23) is a test
+    # case here, except the auth and config ones, which stay refused.
     for argv in [
         ["--version"], ["--help"],
         ["api", "repos/o/r", "--jq", ".full_name"],
+        ["api", "repos/o/r", "-R", "o/r", "-q", ".full_name", "--paginate"],
         ["api", "-X", "POST", "repos/o/r/issues", "-f", "title=x"],
         ["graphql", "-F", "query=q"],
         ["issue", "view", "123", "-R", "o/r"],
+        ["issue", "view", "1", "--repo", "o/r", "--json", "title", "-q",
+         ".number"],
         ["issue", "list", "--limit", "30", "--state", "open"],
+        ["issue", "list", "--repo", "o/r", "--state", "open", "--limit",
+         "30"],
+        ["issue", "create", "--repo", "o/r", "--title", "t", "--body-file",
+         "-", "--label", "l"],
+        ["issue", "edit", "7", "--repo", "o/r", "--add-label", "l",
+         "--body-file", "-"],
         ["issue", "comment", "7", "--body-file", "-"],
         ["pr", "list", "-R", "o/r", "--limit", "50"],
+        ["pr", "list", "--repo", "o/r", "--author", "a", "--head", "h",
+         "--search", "s", "--json", "x", "--jq", ".x"],
         ["pr", "view", "99", "--json", "title,headRefName"],
+        ["pr", "view", "99", "--repo", "o/r", "--json", "title", "--jq",
+         ".title", "--comments", "--limit", "5", "-q", ".number"],
+        ["pr", "create", "--repo", "o/r", "--title", "t", "--base", "main",
+         "--head", "b", "--body-file", "-"],
+        ["pr", "comment", "7", "--repo", "o/r", "--body", "x"],
+        ["pr", "merge", "123", "--repo", "o/r", "--squash",
+         "--delete-branch"],
+        ["pr", "diff", "99", "--repo", "o/r", "--name-only", "--patch"],
+        ["pr", "checks", "--repo", "o/r", "--watch", "--interval", "10"],
         ["run", "view", "123", "--log"],
+        ["run", "view", "123", "--repo", "o/r", "--job", "1",
+         "--log-failed"],
         ["run", "list", "--limit", "10"],
+        ["run", "list", "--repo", "o/r", "--workflow", "w", "--branch",
+         "b", "--limit", "10", "--json", "x", "--jq", ".x", "--commit",
+         "c"],
+        ["run", "watch", "123", "--repo", "o/r", "--exit-status"],
         ["workflow", "list"],
+        ["workflow", "view", "w", "--repo", "o/r", "--yaml"],
+        ["workflow", "run", "w", "--repo", "o/r", "--ref", "main"],
         ["release", "view", "v1"],
+        ["release", "list", "--repo", "o/r", "--limit", "10"],
+        ["label", "create", "--repo", "o/r", "--color", "ff0000",
+         "--description", "d"],
         ["label", "list", "--search", "x"],
         ["repo", "view", "o/r"],
+        ["repo", "clone", "o/r", "REPOS/r", "--", "--depth", "1"],
         ["search", "issues", "--repo", "o/r"],
         ["search", "code", "--repo", "o/r", "--limit", "10"],
+        ["search", "commits", "--repo", "o/r", "--json", "x", "--limit",
+         "10"],
+        ["search", "repos", "--limit", "10", "--owner", "o"],
         ["repo", "fork", "--clone"],
         ["repo", "list", "--limit", "30"],
     ]:
@@ -947,11 +1014,18 @@ def self_test():
     for argv in [["--version"],
                  ["api", "projects/x", "--input", "-"],
                  ["api", "projects/x", "-X", "POST", "-f", "k=v",
-                  "--hostname", "gitlab.cee.redhat.com"],
+                  "--hostname", "gitlab.cee.redhat.com", "--fields",
+                  "field1"],
                  ["mr", "list", "-R", "o/r"],
+                 ["mr", "view", "1", "--repo", "o/r", "--comments", "-n",
+                  "20"],
                  ["mr", "create", "--target-branch", "main", "--yes",
                   "-R", "o/r", "-t", "x", "-d", "y"],
+                 ["mr", "create", "--repo", "o/r", "--title", "t",
+                  "--description", "d", "--source-branch", "s",
+                  "--target-branch", "main", "--yes", "--no-editor"],
                  ["mr", "note", "-m", "hello", "-R", "o/r"],
+                 ["ci", "status", "--repo", "o/r"],
                  ["ci", "view", "--ref", "main"],
                  ["issue", "view", "1"]]:
         if refused(argv, tool="glab"):
