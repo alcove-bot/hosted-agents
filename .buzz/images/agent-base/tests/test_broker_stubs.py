@@ -635,6 +635,19 @@ class ForwardingTest(unittest.TestCase):
                 ["describe-log-streams", "--region", "us-west-2"],
                 ["describe-log-streams", "--debug"],
                 ["describe-log-streams", "--zzzz", "x"],
+                # Staff review of PR 100, fourth round: aws list flags
+                # accept zero values, so a flag token hidden behind a
+                # value-taking flag is still parsed as a flag by aws and
+                # must be refused.
+                ["start-query", "--log-group-names",
+                 "--endpoint-url", "https://evil.example"],
+                ["describe-log-groups", "--log-group-identifiers",
+                 "--profile", "x"],
+                ["describe-log-groups", "--log-group-identifiers",
+                 "--debug"],
+                # The same hole with a value-taking flag's own value slot.
+                ["describe-log-streams", "--log-stream-name",
+                 "--endpoint-url=https://evil.example"],
             ):
                 p = subprocess.run([cw, *argv], capture_output=True, text=True,
                                    env=env, input="")
@@ -642,24 +655,18 @@ class ForwardingTest(unittest.TestCase):
                 self.assertIn("PR 100", p.stderr, f"{image} {argv}: names the review")
             # The read calls' own parameters pass the screen (the run then
             # stops at the missing mount with exit 3, not a refusal), with
-            # the boolean flags not consuming their neighbour, a value that
-            # starts with '-' consumed by its value-taking flag, and the
+            # the boolean flags not consuming their neighbour, a value
+            # that really starts with '-' passed as --flag=value, and the
             # client-side --query/--output flags allowed.
             for argv in (
                 ["start-query", "--log-group-name", "x", "--start-time", "0",
                  "--end-time", "1", "--query-string", "fields @message",
                  "--limit", "10", "--no-paginate"],
                 ["get-log-events", "--log-group-name", "x",
-                 "--log-stream-name", "-starts-with-dash", "--unmask",
+                 "--log-stream-name=-starts-with-dash", "--unmask",
                  "--start-from-head", "--limit", "5", "--query", "@message"],
                 ["filter-log-events", "--log-group-name", "x",
                  "--interleaved", "--output", "json"],
-                # A value-taking allowed flag consumes the next token as
-                # its value, even one that would be a rerouting flag if it
-                # were parsed as a flag: the wrapper never treats it as
-                # one, and aws rejects it as a stream name or an error.
-                ["describe-log-streams", "--log-stream-name",
-                 "--endpoint-url=https://evil.example"],
             ):
                 p = subprocess.run([cw, *argv], capture_output=True, text=True,
                                    env=env, input="")
@@ -674,6 +681,10 @@ class ForwardingTest(unittest.TestCase):
                 ["stage", "rds", "describe-db-instances", "--no-verify-ss"],
                 ["prod", "rds", "describe-db-instances", "--regio", "us-west-2"],
                 ["prod", "rds", "describe-db-instances", "--zzzz", "x"],
+                # Staff review of PR 100, fourth round: --filters is a list
+                # flag, so aws parses the hidden --endpoint-url as a flag.
+                ["prod", "rds", "describe-db-instances", "--filters",
+                 "--endpoint-url", "https://evil.example"],
             ):
                 p = subprocess.run([rds, *argv], capture_output=True,
                                    text=True, env=env, input="")

@@ -67,8 +67,10 @@ esac
 # client-side read flags. Anything else is refused, shortened or not, which
 # covers --cli-input-*, --debug, --endpoint-url, --profile, --ca-bundle,
 # --no-verify-ssl and --region alike. Value-taking flags consume the next
-# token as their value, so a value that starts with '-' is never mistaken
-# for a flag; the boolean flags in CW_BOOL do not. The aws CLI also reads a
+# token as their value, and a value starting with '-' is refused: aws list
+# flags accept zero values, so aws would parse that token as a flag itself
+# (staff review of PR 100, fourth round); the boolean flags in CW_BOOL do
+# not consume one. The aws CLI also reads a
 # file for any parameter value that starts with file:// or fileb://
 # (--log-group-name file://<secret>, the shorthand Values@=file://...), and
 # an API error can print the value back, so values are checked too.
@@ -79,8 +81,17 @@ CLI_BOOL="--no-paginate --no-cli-pager"
 skip=""
 for a in "$@"; do
   if [ -n "$skip" ]; then
-    # A consumed value: only the file-reading check applies.
+    # A consumed value. It must not start with '-': aws list flags accept
+    # zero values, so aws would parse that token as a flag itself and act
+    # on it (staff review of PR 100, fourth round: '--log-group-names
+    # --endpoint-url https://...' reached the endpoint through both
+    # wrappers). A value that really starts with a dash can still be
+    # passed as --flag=value, which the = form handles below.
     skip=""
+    case "$a" in
+      -*)
+        echo "cloudwatch-logs: '$a' follows a value-taking flag but starts with '-', so aws would parse it as a flag; pass it as --flag=value instead (staff review of PR 100)" >&2; exit 2 ;;
+    esac
     case "$a" in
       *file://*|*fileb://*)
         echo "cloudwatch-logs: '$a' makes aws read a broker file; pass the value inline instead (staff review of PR 100)" >&2; exit 2 ;;
