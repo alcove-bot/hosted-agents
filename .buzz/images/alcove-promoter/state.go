@@ -10,18 +10,30 @@ import (
 // Release phases, in order. A release is only skipped when its phase is
 // done or stopped; everything else is re-derived or re-run on restart.
 const (
-	PhaseNew         = ""             // seen for the first time
-	PhaseStagingMR   = "staging_mr"   // staging MR open or merging
-	PhaseStagingUp   = "staging_up"   // staging reports the new version
-	PhaseProdPending = "prod_pending" // staging tests passed, production not done
-	PhaseProdHold    = "prod_hold"    // waiting behind the production hold
-	PhaseDone        = "done"         // production healthy on the new version
-	PhaseStopped     = "stopped"      // staging failure: this release is over for good
+	PhaseNew          = ""              // seen for the first time
+	PhaseStagingMR    = "staging_mr"    // staging MR open or merging
+	PhaseStagingUp    = "staging_up"    // staging reports the new version
+	PhaseStagingGreen = "staging_green" // staging suite passed; production not done
+	PhaseProdPending  = "prod_pending"  // staging tests passed, production not done
+	PhaseProdHold     = "prod_hold"     // waiting behind the production hold
+	PhaseDone         = "done"          // production healthy on the new version
+	PhaseStopped      = "stopped"       // staging failure: this release is over for good
 )
 
 type ReleaseState struct {
 	Phase string `json:"phase"`
 	Note  string `json:"note,omitempty"`
+}
+
+// WakeSignal is a commit status the promoter owes alcove-dev: a release that
+// stopped, or a production hold. It is persisted the moment it is owed; the
+// status post is retried on every tick until it succeeds, so a GitHub hiccup
+// at the moment of the stop never silences the promoter for good.
+type WakeSignal struct {
+	Sha         string `json:"sha"`
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
 }
 
 // State is everything the promoter persists. Written atomically after every
@@ -38,6 +50,10 @@ type State struct {
 	// Nothing rolls back.
 	ProductionHold bool   `json:"production_hold"`
 	HoldTag        string `json:"hold_tag,omitempty"`
+	// UnholdConsumed records the tag the unhold line already lifted a hold
+	// with; the line works once and is then ignored until it is removed.
+	UnholdConsumed string      `json:"unhold_consumed,omitempty"`
+	WakeOwed       *WakeSignal `json:"wake_owed,omitempty"`
 }
 
 func LoadState(path string) (State, error) {

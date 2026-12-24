@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -22,6 +23,9 @@ type GitHubClient struct {
 	Repo  string
 	Token string
 	HTTP  *http.Client
+	Logf  func(format string, args ...any)
+	// DryRun makes every write (commit statuses) print instead of post.
+	DryRun bool
 }
 
 func (g *GitHubClient) client() *http.Client {
@@ -29,6 +33,12 @@ func (g *GitHubClient) client() *http.Client {
 		return g.HTTP
 	}
 	return &http.Client{Timeout: 30 * time.Second}
+}
+
+func (g *GitHubClient) logf(format string, args ...any) {
+	if g.Logf != nil {
+		g.Logf(format, args...)
+	}
 }
 
 // LatestRelease returns the newest non-draft release.
@@ -49,9 +59,27 @@ func (g *GitHubClient) LatestRelease() (Release, error) {
 	return rel, json.NewDecoder(resp.Body).Decode(&rel)
 }
 
+// ListReleases returns the non-draft releases, newest first, up to a page.
+// The promoter processes them in version order, oldest unfinished first, so
+// a green release waiting on production is never orphaned by a newer one.
+func (g *GitHubClient) ListReleases() ([]Release, error) {
+	var rels []Release
+	if _, err := g.getJSON("/repos/"+g.Repo+"/releases?per_page=50", &rels); err != nil {
+		return nil, err
+	}
+	return rels, nil
+}
+
 // PostStatus posts a commit status. Statuses are the wake signal and the
 // human-readable verdict; the promoter itself never reads them as input.
+// Descriptions are public: callers pass short fixed reason codes, never
+// error detail (that goes in the pod log), and GitHub caps the field at
+// 140 characters.
 func (g *GitHubClient) PostStatus(sha, context, state, description string) error {
+	if g.DryRun {
+		g.logf("DRY: would post status %s %s on %s: %s", context, state, sha, description)
+		return nil
+	}
 	u := fmt.Sprintf("%s/repos/%s/statuses/%s", g.API, g.Repo, sha)
 	body, _ := json.Marshal(map[string]string{
 		"state":       state, // success, failure, error, pending
@@ -145,6 +173,9 @@ func (g *GitHubClient) getJSON(path string, out any) (int, error) {
 }
 
 // CommitIsOnMain reports whether the commit is main or an ancestor of it.
+// In GitHub's compare base...head the base is the commit and head is main:
+// a commit on main answers "identical" (it is main) or "ahead" (main has
+// moved past it); "behind" and "diverged" mean the commit is not on main.
 func (g *GitHubClient) CommitIsOnMain(sha string) (bool, error) {
 	var cmp struct {
 		Status string `json:"status"`
@@ -152,12 +183,14 @@ func (g *GitHubClient) CommitIsOnMain(sha string) (bool, error) {
 	if _, err := g.getJSON("/repos/"+g.Repo+"/compare/"+sha+"...main", &cmp); err != nil {
 		return false, err
 	}
-	return cmp.Status == "identical" || cmp.Status == "behind", nil
+	return cmp.Status == "identical" || cmp.Status == "ahead", nil
 }
 
 // WaitChecksGreen blocks until every required check on the commit is green
 // (only runs from the GitHub Actions app count, the newest run per name
-// decides) or the timeout runs out.
+// decides) or the timeout runs out. Transient HTTP failures are logged and
+// retried like health polling; only a red completed check, or the deadline,
+// ends the wait.
 func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -165,7 +198,12 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 			CheckRuns []checkRun `json:"check_runs"`
 		}
 		if _, err := g.getJSON("/repos/"+g.Repo+"/commits/"+sha+"/check-runs?per_page=100", &resp); err != nil {
-			return err
+			g.logf("checks: %v", err)
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for required checks on %s: %v", sha, err)
+			}
+			time.Sleep(poll)
+			continue
 		}
 		byName := map[string]checkRun{}
 		for _, r := range resp.CheckRuns {
@@ -198,6 +236,53 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for required checks on %s: %s %s", sha,
 				strings.Join(missing, " "), strings.Join(pending, " "))
+		}
+		time.Sleep(poll)
+	}
+}
+
+// ReleaseRunStatus is what WaitReleaseRun needs to know about the release
+// workflow's run for one tag.
+const releaseWorkflowFile = "release.yml"
+
+// WaitReleaseRun blocks until the release workflow's run for the tag has
+// completed successfully — the release page appears before the images are
+// built, so promoting on the page alone can deploy tags the registry does
+// not have yet. A completed-but-failed run is a definitive error; a run
+// still queued or in progress, or not started yet, is waited out. Transient
+// HTTP failures are logged and retried.
+func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	// The query parameter is `branch`: `head_branch` is silently ignored.
+	path := "/repos/" + g.Repo + "/actions/workflows/" + releaseWorkflowFile +
+		"/runs?per_page=1&branch=" + url.PathEscape(tag)
+	seen := false
+	for {
+		var resp struct {
+			WorkflowRuns []struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"workflow_runs"`
+		}
+		if _, err := g.getJSON(path, &resp); err != nil {
+			g.logf("release run: %v", err)
+		} else if len(resp.WorkflowRuns) > 0 {
+			seen = true
+			run := resp.WorkflowRuns[0]
+			switch {
+			case run.Status != "completed":
+				g.logf("release run for %s: %s", tag, run.Status)
+			case run.Conclusion == "success":
+				return nil
+			default:
+				return fmt.Errorf("release run for %s completed with %s", tag, run.Conclusion)
+			}
+		}
+		if time.Now().After(deadline) {
+			if !seen {
+				return fmt.Errorf("no release workflow run for %s after %s", tag, timeout)
+			}
+			return fmt.Errorf("release run for %s still not done after %s", tag, timeout)
 		}
 		time.Sleep(poll)
 	}

@@ -40,6 +40,9 @@ type Config struct {
 	MRTimeout          time.Duration
 	HealthPollInterval time.Duration
 	MRPollInterval     time.Duration
+	// How long to wait for the release workflow run on the tag to finish
+	// building the images before giving up on this release.
+	ReleaseRunTimeout time.Duration
 	// The one-line hold: when true, no release is promoted to production.
 	// The first real release removes this line for good.
 	HoldProduction bool
@@ -51,12 +54,16 @@ type Config struct {
 
 func defaultConfig() Config {
 	return Config{
-		GitHubAPI:          "https://api.github.com",
-		UpstreamBranch:     "master",
-		StateFile:          "/var/lib/promoter/state.json",
-		PollInterval:       2 * time.Minute,
-		HealthTimeout:      20 * time.Minute,
+		GitHubAPI:      "https://api.github.com",
+		UpstreamBranch: "master",
+		StateFile:      "/var/lib/promoter/state.json",
+		PollInterval:   2 * time.Minute,
+		// Health waits start high on purpose: a merge-to-rollout on the
+		// cluster can take far longer than the old 20-minute default, and a
+		// timeout here stops the release for good.
+		HealthTimeout:      60 * time.Minute,
 		MRTimeout:          30 * time.Minute,
+		ReleaseRunTimeout:  60 * time.Minute,
 		HealthPollInterval: 30 * time.Second,
 		MRPollInterval:     30 * time.Second,
 	}
@@ -124,6 +131,8 @@ func LoadConfig(path string) (Config, error) {
 			cfg.HealthPollInterval, perr = parseDuration(val)
 		case "mr_poll_interval":
 			cfg.MRPollInterval, perr = parseDuration(val)
+		case "release_run_timeout":
+			cfg.ReleaseRunTimeout, perr = parseDuration(val)
 		case "hold_production":
 			cfg.HoldProduction, perr = strconv.ParseBool(val)
 		case "unhold_production":
@@ -154,7 +163,29 @@ func LoadConfig(path string) (Config, error) {
 			return cfg, fmt.Errorf("config %s: missing required key %q", path, req.key)
 		}
 	}
+	// The health URL is the full endpoint; the suite gets the install base
+	// URL and appends /api/v1/health itself, so the suffix is what tells the
+	// two apart. Without this check the suite would get a health URL and
+	// query a path that does not exist.
+	for key, val := range map[string]string{
+		"staging_health_url":    cfg.StagingHealthURL,
+		"production_health_url": cfg.ProductionHealthURL,
+	} {
+		if !strings.HasSuffix(val, "/api/v1/health") {
+			return cfg, fmt.Errorf("config %s: %s must end in /api/v1/health, got %q", path, key, val)
+		}
+	}
+	if cfg.ReleaseRunTimeout == 0 {
+		cfg.ReleaseRunTimeout = 60 * time.Minute
+	}
 	return cfg, nil
+}
+
+// baseURL turns a full health endpoint into the install base URL the staging
+// suite expects as ALCOVE_TARGET_URL (no trailing slash): the suite appends
+// /api/v1/health itself.
+func baseURL(healthURL string) string {
+	return strings.TrimSuffix(healthURL, "/api/v1/health")
 }
 
 // parseDuration accepts Go durations ("20m") and plain seconds ("1200").

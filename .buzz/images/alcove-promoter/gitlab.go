@@ -22,8 +22,14 @@ type GitLabClient struct {
 	DeployFile     string // "data/services/pulp/deploy-alcove.yml"
 	Token          string
 	HTTP           *http.Client
+	Logf           func(format string, args ...any)
+	// DryRun makes every write (branch, commit, MR, note) print instead of
+	// perform. Reads stay real: a rehearsal sees exactly what the promoter
+	// would act on.
+	DryRun bool
 
-	forkID int
+	forkID     int
+	upstreamID int
 }
 
 func (g *GitLabClient) client() *http.Client {
@@ -31,6 +37,12 @@ func (g *GitLabClient) client() *http.Client {
 		return g.HTTP
 	}
 	return &http.Client{Timeout: 60 * time.Second}
+}
+
+func (g *GitLabClient) logf(format string, args ...any) {
+	if g.Logf != nil {
+		g.Logf(format, args...)
+	}
 }
 
 func (g *GitLabClient) do(method, path string, body any, out any) (int, error) {
@@ -68,6 +80,7 @@ type mrInfo struct {
 	State        string `json:"state"`
 	Title        string `json:"title"`
 	SourceBranch string `json:"source_branch"`
+	Author       string `json:"author_username"`
 }
 
 // forkProjectID resolves the fork's numeric project id once.
@@ -87,6 +100,42 @@ func (g *GitLabClient) forkProjectID() (int, error) {
 	}
 	g.forkID = proj.ID
 	return g.forkID, nil
+}
+
+// upstreamProjectID resolves the upstream project's numeric id once; the MR
+// creation call needs it as an integer, a path string is rejected.
+func (g *GitLabClient) upstreamProjectID() (int, error) {
+	if g.upstreamID != 0 {
+		return g.upstreamID, nil
+	}
+	var proj struct {
+		ID int `json:"id"`
+	}
+	code, err := g.do(http.MethodGet, "/projects/"+encPath(g.Upstream), nil, &proj)
+	if err != nil {
+		return 0, err
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("upstream project %s: HTTP %d", g.Upstream, code)
+	}
+	g.upstreamID = proj.ID
+	return g.upstreamID, nil
+}
+
+// botLogin is the identity behind this GitLab token; found merge requests
+// are trusted only when it is their author.
+func (g *GitLabClient) botLogin() (string, error) {
+	var user struct {
+		Username string `json:"username"`
+	}
+	code, err := g.do(http.MethodGet, "/user", nil, &user)
+	if err != nil {
+		return "", err
+	}
+	if code != http.StatusOK {
+		return "", fmt.Errorf("get /user: HTTP %d", code)
+	}
+	return user.Username, nil
 }
 
 // findMR returns the merge request with exactly this title, if any.
@@ -109,6 +158,51 @@ func (g *GitLabClient) findMR(title string) (*mrInfo, error) {
 	return nil, nil
 }
 
+// mrChanges lists the files an MR touches.
+func (g *GitLabClient) mrChanges(iid int) ([]string, error) {
+	var resp struct {
+		Changes []struct {
+			NewPath string `json:"new_path"`
+		} `json:"changes"`
+	}
+	code, err := g.do(http.MethodGet,
+		fmt.Sprintf("/projects/%s/merge_requests/%d/changes", encPath(g.Upstream), iid), nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("MR !%d changes: HTTP %d", iid, code)
+	}
+	var out []string
+	for _, c := range resp.Changes {
+		out = append(out, c.NewPath)
+	}
+	return out, nil
+}
+
+// hasLGTM reports whether the MR already carries the /lgtm note. After a
+// restart between MR creation and the note, the note must be re-checked and
+// re-posted, or the self-service bot never lands the MR.
+func (g *GitLabClient) hasLGTM(iid int) (bool, error) {
+	var notes []struct {
+		Body string `json:"body"`
+	}
+	code, err := g.do(http.MethodGet,
+		fmt.Sprintf("/projects/%s/merge_requests/%d/notes?per_page=100", encPath(g.Upstream), iid), nil, &notes)
+	if err != nil {
+		return false, err
+	}
+	if code != http.StatusOK {
+		return false, fmt.Errorf("notes on MR !%d: HTTP %d", iid, code)
+	}
+	for _, n := range notes {
+		if strings.TrimSpace(n.Body) == "/lgtm" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // rawFile reads a file from the upstream branch.
 func (g *GitLabClient) rawFile(branch, path string) (string, error) {
 	req, _ := http.NewRequest(http.MethodGet,
@@ -127,11 +221,40 @@ func (g *GitLabClient) rawFile(branch, path string) (string, error) {
 	return string(b), err
 }
 
-// ensureBranch creates the branch on the fork; an existing branch is fine.
-func (g *GitLabClient) ensureBranch(branch string) error {
+// upstreamBranchSHA is what the upstream branch points at right now. Forks
+// lag behind upstream; branching from the fork's own copy would bake that
+// lag into every merge request, so branches are cut from this instead.
+func (g *GitLabClient) upstreamBranchSHA() (string, error) {
+	var branch struct {
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	code, err := g.do(http.MethodGet,
+		"/projects/"+encPath(g.Upstream)+"/repository/branches/"+url.PathEscape(g.UpstreamBranch), nil, &branch)
+	if err != nil {
+		return "", err
+	}
+	if code != http.StatusOK {
+		return "", fmt.Errorf("upstream branch %s: HTTP %d", g.UpstreamBranch, code)
+	}
+	return branch.Commit.ID, nil
+}
+
+// ensureBranch creates the branch on the fork from the given ref; an
+// existing branch is fine.
+func (g *GitLabClient) ensureBranch(branch, ref string) error {
+	if g.DryRun {
+		g.logf("DRY: would create branch %s from %s", branch, ref)
+		return nil
+	}
+	id, err := g.forkProjectID()
+	if err != nil {
+		return err
+	}
 	code, err := g.do(http.MethodPost,
 		fmt.Sprintf("/projects/%d/repository/branches?branch=%s&ref=%s",
-			mustForkID(g), url.QueryEscape(branch), url.QueryEscape(g.UpstreamBranch)),
+			id, url.QueryEscape(branch), url.QueryEscape(ref)),
 		nil, nil)
 	if err != nil {
 		return err
@@ -142,16 +265,12 @@ func (g *GitLabClient) ensureBranch(branch string) error {
 	return nil
 }
 
-func mustForkID(g *GitLabClient) int {
-	id, err := g.forkProjectID()
-	if err != nil {
-		return -1 // caller sees the HTTP error from the request
-	}
-	return id
-}
-
 // commitFile updates the file on the fork branch with a single commit.
 func (g *GitLabClient) commitFile(branch, path, content, message string) error {
+	if g.DryRun {
+		g.logf("DRY: would commit %s on %s (%d bytes)", path, branch, len(content))
+		return nil
+	}
 	id, err := g.forkProjectID()
 	if err != nil {
 		return err
@@ -176,23 +295,33 @@ func (g *GitLabClient) commitFile(branch, path, content, message string) error {
 }
 
 // createMR opens a merge request from the fork branch into the upstream
-// branch.
+// branch. It is created on the fork's project with the upstream's numeric
+// project id as target: GitLab rejects a path string there, and
+// source_project_id is not a parameter at all (the project in the URL is
+// the source).
 func (g *GitLabClient) createMR(title, branch string) (*mrInfo, error) {
-	id, err := g.forkProjectID()
+	forkID, err := g.forkProjectID()
 	if err != nil {
 		return nil, err
+	}
+	upstreamID, err := g.upstreamProjectID()
+	if err != nil {
+		return nil, err
+	}
+	if g.DryRun {
+		g.logf("DRY: would open MR %q from fork branch %s into %s", title, branch, g.Upstream)
+		return &mrInfo{IID: 0, Title: title, State: "opened", SourceBranch: branch}, nil
 	}
 	payload := map[string]any{
 		"source_branch":        branch,
 		"target_branch":        g.UpstreamBranch,
 		"title":                title,
-		"source_project_id":    id,
-		"target_project_id":    g.Upstream,
+		"target_project_id":    upstreamID,
 		"remove_source_branch": true,
 	}
 	var mr mrInfo
 	code, err := g.do(http.MethodPost,
-		"/projects/"+encPath(g.Upstream)+"/merge_requests", payload, &mr)
+		fmt.Sprintf("/projects/%d/merge_requests", forkID), payload, &mr)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +334,10 @@ func (g *GitLabClient) createMR(title, branch string) (*mrInfo, error) {
 // note posts a comment on the merge request, e.g. the /lgtm that the
 // self-service merge path needs.
 func (g *GitLabClient) note(iid int, body string) error {
+	if g.DryRun {
+		g.logf("DRY: would post note %q on MR !%d", body, iid)
+		return nil
+	}
 	code, err := g.do(http.MethodPost,
 		fmt.Sprintf("/projects/%s/merge_requests/%d/notes?body=%s",
 			encPath(g.Upstream), iid, url.QueryEscape(body)), nil, nil)
@@ -231,39 +364,54 @@ func (g *GitLabClient) getMR(iid int) (*mrInfo, error) {
 	return &mr, nil
 }
 
-// BumpDeployFile rewrites the given target's block in the deploy file: the
-// three image values and the template ref, so the image tag and the template
-// always travel together. Everything else is left untouched.
+// BumpDeployFile rewrites the one target block the namespace names: the
+// three image values and the template ref, so the image tag and the
+// template always travel together. Everything else is left untouched,
+// including other resourceTemplates in the same file that reference the
+// same namespace: only the target block whose own $ref line names the
+// namespace is edited, so a second template can never be caught by a
+// namespace-line match alone.
 func BumpDeployFile(content, namespace, tag string) (string, error) {
 	ver := strings.TrimPrefix(tag, "v")
 	lines := strings.Split(content, "\n")
-	inTarget := false
-	changed := 0
+
+	start := -1
 	for i, ln := range lines {
-		if fields := strings.Fields(ln); len(fields) > 0 && strings.Contains(fields[len(fields)-1], "/namespaces/") {
-			inTarget = strings.HasSuffix(fields[len(fields)-1], "/namespaces/"+namespace)
-			continue
+		last := lastField(ln)
+		if last != "" && strings.HasSuffix(last, "/namespaces/"+namespace) {
+			start = i
+			break
 		}
-		if !inTarget {
-			continue
+	}
+	if start < 0 {
+		return "", fmt.Errorf("no target references namespace %s: deploy file layout changed?", namespace)
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "- ") && indentOf(lines[i]) <= indentOf(lines[start]) {
+			end = i
+			break
 		}
+	}
+
+	changed := 0
+	for i := start + 1; i < end; i++ {
+		ln := lines[i]
 		trimmed := strings.TrimSpace(ln)
+		prefix := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
 		switch {
-		case strings.HasPrefix(trimmed, "ref:"):
-			prefix, _, _ := strings.Cut(ln, "ref:")
+		case trimmed == "ref: main":
 			lines[i] = prefix + "ref: " + tag
 			changed++
 		case strings.HasPrefix(trimmed, "BRIDGE_IMAGE_TAG:"):
-			prefix, _, _ := strings.Cut(ln, "BRIDGE_IMAGE_TAG:")
-			lines[i] = prefix + fmt.Sprintf(" %q", ver)
+			lines[i] = prefix + "BRIDGE_IMAGE_TAG: " + fmt.Sprintf("%q", ver)
 			changed++
 		case strings.HasPrefix(trimmed, "GATE_IMAGE:"):
-			prefix, _, _ := strings.Cut(ln, "GATE_IMAGE:")
-			lines[i] = prefix + fmt.Sprintf(" \"ghcr.io/alcove-ai/alcove-gate:%s\"", ver)
+			lines[i] = prefix + "GATE_IMAGE: " + fmt.Sprintf("%q", "ghcr.io/alcove-ai/alcove-gate:"+ver)
 			changed++
 		case strings.HasPrefix(trimmed, "SKIFF_IMAGE:"):
-			prefix, _, _ := strings.Cut(ln, "SKIFF_IMAGE:")
-			lines[i] = prefix + fmt.Sprintf(" \"ghcr.io/alcove-ai/alcove-skiff-base:%s\"", ver)
+			lines[i] = prefix + "SKIFF_IMAGE: " + fmt.Sprintf("%q", "ghcr.io/alcove-ai/alcove-skiff-base:"+ver)
 			changed++
 		}
 	}
@@ -271,4 +419,16 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		return "", fmt.Errorf("expected 4 edits in target %s, made %d: deploy file layout changed?", namespace, changed)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func lastField(ln string) string {
+	fields := strings.Fields(ln)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[len(fields)-1]
+}
+
+func indentOf(ln string) int {
+	return len(ln) - len(strings.TrimLeft(ln, " \t"))
 }

@@ -28,17 +28,31 @@ func TestHappyPathPromotesToProduction(t *testing.T) {
 			t.Fatalf("missing MR %q; have %v", title, s.gl.titles())
 		}
 	}
-	// The staging and production deploy files carry the new version and ref.
+	// The staging and production deploy files carry the new version and ref,
+	// and nothing else changed (whole files compared against literals).
 	for branch, want := range map[string]string{
-		"alcove-v0.1.0-staging":    "pulp-stage.a.yml",
-		"alcove-v0.1.0-production": "pulp-stage.b.yml",
+		"alcove-v0.1.0-staging":    deployFileStagingBumped,
+		"alcove-v0.1.0-production": deployFileProductionBumped,
 	} {
-		section := sectionFor(s.gl.FileContents[branch], want)
-		if !strings.Contains(section, "ref: v0.1.0") {
-			t.Fatalf("%s: ref not pinned to the tag:\n%s", branch, section)
+		if got := s.gl.FileContents[branch]; got != want {
+			t.Fatalf("%s: deploy file mismatch\n--- want ---\n%s\n--- got ---\n%s", branch, want, got)
 		}
-		if strings.Contains(section, "0.0.9") {
-			t.Fatalf("%s: old version still present:\n%s", branch, section)
+	}
+	// The branch was cut from the upstream head, not the fork's.
+	if ref := s.gl.Branches["alcove-v0.1.0-staging"]; ref != "upsha" {
+		t.Fatalf("branch cut from %q, want the upstream head upsha", ref)
+	}
+	// Every posted status description is short and carries no detail.
+	for _, st := range s.gh.statuses() {
+		parts := strings.SplitN(st, " ", 3)
+		if len(parts) < 3 {
+			t.Fatalf("malformed status %q", st)
+		}
+		if len(parts[2]) > 140 {
+			t.Fatalf("status description over 140 characters: %q", parts[2])
+		}
+		if strings.Contains(parts[2], "http") {
+			t.Fatalf("status description leaks a URL: %q", parts[2])
 		}
 	}
 }
@@ -85,7 +99,7 @@ func TestVersionNeverComesUpStopsRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := s.state.Get("v0.1.0")
-	if st.Phase != PhaseStopped || !strings.Contains(st.Note, "staging never came up") {
+	if st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "staging_never_up") {
 		t.Fatalf("want stopped on staging never coming up, got %+v", st)
 	}
 	if s.suite.Calls != 0 {
@@ -356,18 +370,19 @@ func TestAnnotatedTagResolvesToCommit(t *testing.T) {
 
 // --- the GitLab deploy-file bump ---
 
-func TestBumpDeployFile(t *testing.T) {
+func TestBumpDeployFileWholeFile(t *testing.T) {
+	// The whole edited file is compared against a literal: the key names
+	// must survive the edit (an early version wrote indent plus value and
+	// dropped "BRIDGE_IMAGE_TAG:"), and a second resourceTemplate that
+	// references the same namespace must stay untouched.
 	out, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.2.3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := sectionFor(out, "pulp-stage.a.yml")
-	if !strings.Contains(a, "ref: v0.2.3") || strings.Contains(a, "0.0.9") {
-		t.Fatalf("staging block not bumped:\n%s", a)
-	}
-	b := sectionFor(out, "pulp-stage.b.yml")
-	if !strings.Contains(b, "ref: main") || !strings.Contains(b, "0.0.9") {
-		t.Fatalf("production block must stay untouched:\n%s", b)
+	want := strings.ReplaceAll(deployFileStagingBumped, "0.1.0", "0.2.3")
+	want = strings.ReplaceAll(want, "v0.1.0", "v0.2.3")
+	if out != want {
+		t.Fatalf("bump mismatch\n--- want ---\n%s\n--- got ---\n%s", want, out)
 	}
 }
 
@@ -375,25 +390,12 @@ func TestBumpDeployFileBadLayoutFails(t *testing.T) {
 	if _, err := BumpDeployFile("ref: main\n", "pulp-stage.a.yml", "v0.2.3"); err == nil {
 		t.Fatal("a deploy file without the expected edits must fail loudly")
 	}
-}
-
-func sectionFor(content, namespace string) string {
-	lines := strings.Split(content, "\n")
-	var out []string
-	in := false
-	for _, ln := range lines {
-		if strings.Contains(ln, "/namespaces/") {
-			in = strings.HasSuffix(strings.TrimSpace(strings.Fields(ln)[len(strings.Fields(ln))-1]), "/namespaces/"+namespace)
-			continue
-		}
-		if strings.TrimSpace(ln) == "" && !in {
-			continue
-		}
-		if in {
-			out = append(out, ln)
-		}
+	// A target block without all four editable lines fails instead of
+	// silently promoting with half the images bumped.
+	broken := strings.Replace(deployFileSample, `      BRIDGE_IMAGE_TAG: "0.0.9"`, `      OTHER: "x"`, 1)
+	if _, err := BumpDeployFile(broken, "pulp-stage.a.yml", "v0.2.3"); err == nil {
+		t.Fatal("a target missing one of the four lines must fail loudly")
 	}
-	return strings.Join(out, "\n")
 }
 
 // --- state file behavior ---
@@ -441,4 +443,282 @@ func TestStateFormatExample(t *testing.T) {
 		}
 	}
 	fmt.Println(string(data))
+}
+
+// --- the review findings ---
+
+func TestSuiteGetsBaseURLNotHealthURL(t *testing.T) {
+	// The suite's contract is an install base URL: it appends /api/v1/health
+	// itself. The health poller keeps the full endpoint from the same key.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.suite.TargetURLs) == 0 {
+		t.Fatal("suite never ran")
+	}
+	if got, want := s.suite.TargetURLs[0], strings.TrimSuffix(s.cfg.StagingHealthURL, "/api/v1/health"); got != want {
+		t.Fatalf("suite got %q, want the base URL %q", got, want)
+	}
+}
+
+func TestHeldReleaseDoesNotRerunSuiteEveryTick(t *testing.T) {
+	// A release waiting behind a hold must not hammer staging: the suite
+	// ran once for it and stays run.
+	s := newStack(t, "v0.1.0", func(c *Config) { c.HoldProduction = true })
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseProdHold {
+		t.Fatalf("want prod_hold, got %q", ph)
+	}
+	if s.suite.Calls != 1 {
+		t.Fatalf("suite ran %d times, want 1", s.suite.Calls)
+	}
+	for i := 0; i < 3; i++ {
+		s.reload()
+		if err := s.p.Tick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.suite.Calls != 1 {
+		t.Fatalf("held release re-ran the suite: %d calls", s.suite.Calls)
+	}
+}
+
+func TestGreenReleaseNotOrphanedByNewerOne(t *testing.T) {
+	// v0.1.0 is green on staging and waiting on production when v0.1.1
+	// lands: v0.1.0 is finished first, never lost.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	s.gh.Releases = []Release{{Tag: "v0.1.0", Sha: "sha123"}, {Tag: "v0.1.1", Sha: "sha456"}}
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdPending})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	// v0.1.0's staging MR is merged and staging already runs it.
+	s.gl.merge("Promote v0.1.0 to staging")
+	s.staging.set("0.1.0")
+
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseDone {
+		t.Fatalf("v0.1.0 must be finished first, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") != nil {
+		t.Fatal("v0.1.1 must wait its turn")
+	}
+}
+
+func TestWakeIsRetriedUntilItPosts(t *testing.T) {
+	// The status post fails at the moment of the stop: the wake stays owed
+	// in the state file and is posted on a later tick, not lost.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	s.gh.FailStatuses = 99 // every post fails while the release stops
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	if s.state.WakeOwed == nil {
+		t.Fatal("wake must stay owed while the post fails")
+	}
+	// A restart with GitHub healthy again posts it and clears the debt.
+	s.gh.FailStatuses = 0
+	s.reload()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.state.WakeOwed != nil {
+		t.Fatal("wake must be cleared once posted")
+	}
+	found := false
+	for _, st := range s.gh.statuses() {
+		if strings.HasPrefix(st, "alcove-promoter/wake failure PROMOTER stopped: suite_failed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no wake status posted; got %v", s.gh.statuses())
+	}
+}
+
+func TestOnMainIsAheadNotBehind(t *testing.T) {
+	// compare sha...main answers "ahead" for a commit main has moved past
+	// and "behind" for an unmerged head: only ahead and identical count as
+	// on main.
+	s := newStack(t, "v0.1.0", nil)
+	s.gh.CompareStatus = "ahead"
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseDone {
+		t.Fatalf("an on-main commit behind the head must promote, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+
+	s = newStack(t, "v0.1.0", nil)
+	s.gh.CompareStatus = "behind"
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	st := s.state.Get("v0.1.0")
+	if st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "not_on_main") {
+		t.Fatalf("an unmerged head must be refused, got %+v", st)
+	}
+}
+
+func TestWaitsForReleaseRunSuccess(t *testing.T) {
+	// The release page appears before the images are built: a failed or
+	// missing release workflow run stops the release before any MR opens.
+	s := newStack(t, "v0.1.0", nil)
+	s.gh.ReleaseRunStatus = "completed"
+	s.gh.ReleaseRunConclusion = "failure"
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	st := s.state.Get("v0.1.0")
+	if st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "release_run_not_done") {
+		t.Fatalf("want stopped on a failed release run, got %+v", st)
+	}
+	if len(s.gl.titles()) != 0 {
+		t.Fatalf("no MR may open before the images are built, have %v", s.gl.titles())
+	}
+}
+
+func TestTransientCheckFailuresAreTolerated(t *testing.T) {
+	// A blip in the GitHub API must not stop the release for good.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	s.gh.FailChecks = 3
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseDone {
+		t.Fatalf("transient check failures must be retried, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+}
+
+func TestUnholdLineMustNameNewerRelease(t *testing.T) {
+	// The unhold line names the green release, but the hold sits on
+	// something newer: the hold stays.
+	s := holdStack(t)
+	s.state.HoldTag = "v0.2.0" // a hold recorded on a newer release
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.UnholdProduction = "v0.1.1"
+	s.reload()
+	releaseGreenOnStaging(t, s)
+	if !s.state.ProductionHold {
+		t.Fatal("an unhold line naming a release older than the broken one must not lift the hold")
+	}
+	if ph := s.phase("v0.1.1"); ph != PhaseProdHold {
+		t.Fatalf("want v0.1.1 waiting on hold, got %q", ph)
+	}
+}
+
+func TestUnholdLineWorksOnce(t *testing.T) {
+	// After a line has lifted a hold, the same line is ignored until it is
+	// removed from the config, even if it names the current release.
+	s := holdStack(t)
+	s.state.UnholdConsumed = "v0.1.1" // the line already did its one job
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.UnholdProduction = "v0.1.1"
+	s.reload()
+	releaseGreenOnStaging(t, s)
+	if !s.state.ProductionHold {
+		t.Fatal("a used unhold line must not lift a later hold")
+	}
+}
+
+func TestRestartBetweenCreateAndLGTMReposts(t *testing.T) {
+	// The MR exists with no /lgtm yet — exactly the state a restart
+	// between the create and the note leaves. The promoter finds it,
+	// verifies it, and posts the missing note.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.gl.MRs = []*glMR{{
+		IID: 1, Title: "Promote v0.1.0 to staging", State: "merged",
+		SourceBranch: "alcove-v0.1.0-staging", Author: "bot",
+		Files: []string{"data/deploy.yml"},
+	}}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	mr := s.gl.mrByTitle("Promote v0.1.0 to staging")
+	if len(mr.Notes) != 1 || mr.Notes[0] != "/lgtm" {
+		t.Fatalf("missing /lgtm must be posted exactly once, have %v", mr.Notes)
+	}
+}
+
+func TestForeignMRFoundByTitleIsRejected(t *testing.T) {
+	// A merge request with the promoter's title but a different author is
+	// not trusted.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MRs = []*glMR{{
+		IID: 1, Title: "Promote v0.1.0 to staging", State: "opened",
+		SourceBranch: "alcove-v0.1.0-staging", Author: "someone-else",
+		Files: []string{"data/deploy.yml"},
+	}}
+	err := s.p.Tick()
+	if err == nil || !strings.Contains(err.Error(), "authored by") {
+		t.Fatalf("a foreign MR must be rejected, got err %v", err)
+	}
+	if ph := s.phase("v0.1.0"); ph == PhaseStopped {
+		t.Fatal("a bookkeeping error must not stop the release for good")
+	}
+}
+
+func TestRehearsePassesAfterRealPromotion(t *testing.T) {
+	// A rehearsal of an already-promoted release reads everything real and
+	// performs no write: no statuses, no MRs, no change to the state file.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	statusesBefore := len(s.gh.statuses())
+	mrsBefore := len(s.gl.titles())
+	stateBefore, _ := LoadState(s.cfg.StateFile)
+
+	s.p.GH.DryRun = true
+	s.p.GL.DryRun = true
+	var logs []string
+	collect := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	s.p.Logf = collect
+	s.p.GH.Logf = collect
+	s.p.GL.Logf = collect
+	if err := s.p.Rehearse(); err != nil {
+		t.Fatalf("rehearsal of a promoted release must pass: %v", err)
+	}
+	if len(s.gh.statuses()) != statusesBefore {
+		t.Fatal("rehearsal posted a status")
+	}
+	if len(s.gl.titles()) != mrsBefore {
+		t.Fatal("rehearsal opened or merged an MR")
+	}
+	after, _ := LoadState(s.cfg.StateFile)
+	if after.Get("v0.1.0").Phase != stateBefore.Get("v0.1.0").Phase {
+		t.Fatal("rehearsal changed the real state file")
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "DRY:") {
+		t.Fatalf("rehearsal must print each write it would make:\n%s", joined)
+	}
+	if _, err := os.Stat(s.cfg.StateFile + ".rehearse"); !os.IsNotExist(err) {
+		t.Fatal("rehearsal left its scratch state behind")
+	}
 }

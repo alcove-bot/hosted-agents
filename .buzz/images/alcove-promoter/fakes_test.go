@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// The fakes are strict on purpose: they reject unknown parameters, wrong
+// types and overlong texts, so a client change that would break against the
+// real API fails in tests, not on the pod.
+
 // --- fake GitHub ---
 
 type fakeGH struct {
@@ -20,20 +24,32 @@ type fakeGH struct {
 	Sha string
 	// The tag object's type: "commit" or an annotated "tag".
 	TagObjectType string
-	// Compare status for the tag's commit: "identical", "behind" mean on
-	// main; anything else (diverged, ahead) means off main.
+	// Compare status for the tag's commit: "identical" or "ahead" mean on
+	// main; anything else (behind, diverged) means off main.
 	CompareStatus string
 	// Check runs on the tag's commit. Defaults to all required checks green.
 	Checks []checkRun
+	// The release workflow's run for the tag: status and conclusion.
+	ReleaseRunStatus     string
+	ReleaseRunConclusion string
+	// All releases, newest first; defaults to exactly one.
+	Releases []Release
 	// Statuses posted, one "context state description" per post.
 	Statuses []string
+	// FailStatuses: the next N status posts fail with 500 (then succeed).
+	FailStatuses int
+	// FailChecks: the next N check-runs reads fail with 500 (then succeed).
+	FailChecks int
 }
 
 func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	f := &fakeGH{
 		Tag: tag, Sha: sha,
-		TagObjectType: "commit",
-		CompareStatus: "identical",
+		TagObjectType:        "commit",
+		CompareStatus:        "identical",
+		ReleaseRunStatus:     "completed",
+		ReleaseRunConclusion: "success",
+		Releases:             []Release{{Tag: tag, Sha: sha}},
 	}
 	var checks []checkRun
 	for i, name := range RequiredChecks {
@@ -51,9 +67,15 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer t" {
+			w.WriteHeader(401)
+			return
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
 			json.NewEncoder(w).Encode(map[string]any{"tag_name": f.Tag, "target_commitish": f.Sha})
+		case strings.HasSuffix(r.URL.Path, "/releases"):
+			json.NewEncoder(w).Encode(f.Releases)
 		case strings.Contains(r.URL.Path, "/git/ref/tags/"):
 			json.NewEncoder(w).Encode(map[string]any{
 				"object": map[string]any{"sha": f.Sha, "type": f.TagObjectType},
@@ -65,6 +87,11 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 		case strings.Contains(r.URL.Path, "/compare/"):
 			json.NewEncoder(w).Encode(map[string]any{"status": f.CompareStatus})
 		case strings.Contains(r.URL.Path, "/check-runs"):
+			if f.FailChecks > 0 {
+				f.FailChecks--
+				w.WriteHeader(500)
+				return
+			}
 			var runs []string
 			for _, c := range f.Checks {
 				runs = append(runs, fmt.Sprintf(
@@ -72,11 +99,39 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 					c.ID, c.Name, c.Status, c.Conclusion, c.App.ID))
 			}
 			fmt.Fprintf(w, `{"check_runs":[%s]}`, strings.Join(runs, ","))
+		case strings.Contains(r.URL.Path, "/actions/workflows/release.yml/runs"):
+			if r.URL.Query().Get("branch") == "" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "branch query parameter required")
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{{
+					"status": f.ReleaseRunStatus, "conclusion": f.ReleaseRunConclusion,
+				}},
+			})
 		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodPost:
+			if f.FailStatuses > 0 {
+				f.FailStatuses--
+				w.WriteHeader(500)
+				return
+			}
 			var body struct{ State, Context, Description string }
 			json.NewDecoder(r.Body).Decode(&body)
-			f.Statuses = append(f.Statuses, body.Context+" "+body.State+" "+body.Description)
-			w.WriteHeader(201)
+			switch {
+			case body.State == "":
+				w.WriteHeader(400)
+				fmt.Fprint(w, "state required")
+			case body.Context == "":
+				w.WriteHeader(400)
+				fmt.Fprint(w, "context required")
+			case len(body.Description) > 140:
+				w.WriteHeader(422)
+				fmt.Fprint(w, "description over 140 characters")
+			default:
+				f.Statuses = append(f.Statuses, body.Context+" "+body.State+" "+body.Description)
+				w.WriteHeader(201)
+			}
 		default:
 			w.WriteHeader(404)
 		}
@@ -89,6 +144,7 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 func (f *fakeGH) set(tag, sha string) {
 	f.mu.Lock()
 	f.Tag, f.Sha = tag, sha
+	f.Releases = []Release{{Tag: tag, Sha: sha}}
 	f.mu.Unlock()
 }
 
@@ -139,92 +195,210 @@ type glMR struct {
 	Title        string
 	State        string // opened, merged
 	SourceBranch string
+	Author       string
+	// Files the MR changes; defaults to exactly the deploy file.
+	Files []string
+	// Notes on the MR, in order.
+	Notes []string
 }
 
 type fakeGL struct {
-	mu    sync.Mutex
-	srv   *httptest.Server
-	MRs   []*glMR
-	Notes []string
+	mu  sync.Mutex
+	srv *httptest.Server
+	MRs []*glMR
 	// FileContents: branch -> committed deploy file content.
 	FileContents map[string]string
+	// Branches created on the fork: branch -> ref branched from.
+	Branches map[string]string
 	// MergeTitles instantly merges MRs with these titles when created.
 	MergeTitles []string
-	nextIID     int
+	// RawFile is what the upstream serves for the deploy file.
+	RawFile string
+	nextIID int
 }
 
 func newFakeGL(t *testing.T) *fakeGL {
-	f := &fakeGL{FileContents: map[string]string{}}
+	f := &fakeGL{
+		FileContents: map[string]string{},
+		Branches:     map[string]string{},
+		RawFile:      deployFileSample,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		path := r.URL.Path
+		if r.Header.Get("PRIVATE-TOKEN") != "t" {
+			w.WriteHeader(401)
+			return
+		}
 		switch {
-		// fork project id
-		case strings.HasSuffix(path, "/projects/fork") && r.Method == "GET":
+		// project ids: fork 7, upstream 11
+		case path == "/projects/fork" && r.Method == "GET":
 			fmt.Fprint(w, `{"id": 7}`)
-		// upstream MR list (search) and create
-		case strings.HasSuffix(path, "/merge_requests"):
-			if r.Method == "GET" {
-				title := r.URL.Query().Get("title")
-				var found []*glMR
-				for _, mr := range f.MRs {
-					if mr.Title == title {
-						found = append(found, mr)
-					}
-				}
-				out := "[]"
-				if len(found) > 0 {
-					out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q}]`,
-						found[0].IID, found[0].State, found[0].Title, found[0].SourceBranch)
-				}
-				fmt.Fprint(w, out)
-			} else {
-				var payload struct{ Title, SourceBranch string }
-				json.NewDecoder(r.Body).Decode(&payload)
-				f.nextIID++
-				mr := &glMR{IID: f.nextIID, Title: payload.Title, State: "opened", SourceBranch: payload.SourceBranch}
-				for _, t := range f.MergeTitles {
-					if t == payload.Title {
-						mr.State = "merged"
-					}
-				}
-				f.MRs = append(f.MRs, mr)
-				fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q}`, mr.IID, mr.State, mr.Title)
+		case path == "/projects/up/app" && r.Method == "GET":
+			fmt.Fprint(w, `{"id": 11}`)
+		case path == "/user" && r.Method == "GET":
+			fmt.Fprint(w, `{"username": "bot"}`)
+		// upstream MR list (search)
+		case path == "/projects/up/app/merge_requests" && r.Method == "GET":
+			if r.URL.Query().Get("search") == "" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "search query parameter required")
+				return
 			}
-		// one MR: notes and poll state
-		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/notes"):
-			f.Notes = append(f.Notes, r.URL.Query().Get("body"))
-			fmt.Fprint(w, `{}`)
-		case strings.Contains(path, "/merge_requests/"):
-			var iid int
-			fmt.Sscanf(path[strings.LastIndex(path, "/merge_requests/")+len("/merge_requests/"):], "%d", &iid)
+			var found []*glMR
 			for _, mr := range f.MRs {
-				if mr.IID == iid {
-					fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q}`,
-						mr.IID, mr.State, mr.Title, mr.SourceBranch)
+				if strings.Contains(mr.Title, r.URL.Query().Get("search")) {
+					found = append(found, mr)
+				}
+			}
+			out := "[]"
+			if len(found) > 0 {
+				out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}]`,
+					found[0].IID, found[0].State, found[0].Title, found[0].SourceBranch, found[0].Author)
+			}
+			fmt.Fprint(w, out)
+		// MR create, on the fork's project
+		case path == "/projects/7/merge_requests" && r.Method == "POST":
+			var raw map[string]any
+			json.NewDecoder(r.Body).Decode(&raw)
+			for k := range raw {
+				if k != "source_branch" && k != "target_branch" && k != "title" &&
+					k != "target_project_id" && k != "remove_source_branch" {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, "unknown parameter %q", k)
 					return
 				}
 			}
-			w.WriteHeader(404)
+			if id, ok := raw["target_project_id"].(float64); !ok || int(id) != 11 {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "target_project_id must be the upstream's numeric id")
+				return
+			}
+			if _, ok := raw["source_project_id"]; ok {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "source_project_id is not a parameter")
+				return
+			}
+			f.nextIID++
+			for _, m := range f.MRs {
+				if m.IID >= f.nextIID {
+					f.nextIID = m.IID + 1
+				}
+			}
+			mr := &glMR{
+				IID:          f.nextIID,
+				Title:        raw["title"].(string),
+				State:        "opened",
+				SourceBranch: raw["source_branch"].(string),
+				Author:       "bot",
+				Files:        []string{"data/deploy.yml"},
+			}
+			for _, t := range f.MergeTitles {
+				if t == mr.Title {
+					mr.State = "merged"
+				}
+			}
+			f.MRs = append(f.MRs, mr)
+			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}`,
+				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+		// one MR: notes listing, note posting, changes, poll state
+		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/notes"):
+			var iid int
+			fmt.Sscanf(mrPath(path), "/merge_requests/%d/notes", &iid)
+			mr := f.mrByIIDLocked(iid)
+			if mr == nil {
+				w.WriteHeader(404)
+				return
+			}
+			if r.Method == "GET" {
+				var out []string
+				for _, n := range mr.Notes {
+					out = append(out, fmt.Sprintf(`{"body":%q}`, n))
+				}
+				fmt.Fprintf(w, "[%s]", strings.Join(out, ","))
+				return
+			}
+			body := r.URL.Query().Get("body")
+			if body == "" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "body query parameter required")
+				return
+			}
+			mr.Notes = append(mr.Notes, body)
+			fmt.Fprint(w, `{}`)
+		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/changes"):
+			var iid int
+			fmt.Sscanf(mrPath(path), "/merge_requests/%d/changes", &iid)
+			mr := f.mrByIIDLocked(iid)
+			if mr == nil {
+				w.WriteHeader(404)
+				return
+			}
+			var out []string
+			for _, p := range mr.Files {
+				out = append(out, fmt.Sprintf(`{"new_path":%q}`, p))
+			}
+			fmt.Fprintf(w, `{"changes":[%s]}`, strings.Join(out, ","))
+		case strings.Contains(path, "/merge_requests/"):
+			if r.Method != "GET" {
+				w.WriteHeader(405)
+				return
+			}
+			var iid int
+			fmt.Sscanf(mrPath(path), "/merge_requests/%d", &iid)
+			mr := f.mrByIIDLocked(iid)
+			if mr == nil {
+				w.WriteHeader(404)
+				return
+			}
+			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}`,
+				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
 		// raw deploy file from upstream
 		case strings.HasSuffix(path, "/raw"):
-			fmt.Fprint(w, deployFileSample)
-		// branch creation on fork
-		case strings.Contains(path, "/branches") && r.Method == "POST":
+			fmt.Fprint(w, f.RawFile)
+		// upstream branch head
+		case path == "/projects/up/app/repository/branches/master" && r.Method == "GET":
+			fmt.Fprint(w, `{"commit": {"id": "upsha"}}`)
+		// branch creation on the fork
+		case path == "/projects/7/repository/branches" && r.Method == "POST":
+			branch, ref := r.URL.Query().Get("branch"), r.URL.Query().Get("ref")
+			if branch == "" || ref == "" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "branch and ref query parameters required")
+				return
+			}
+			if ref != "upsha" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "branches are cut from the upstream head, not the fork's")
+				return
+			}
+			if _, ok := f.Branches[branch]; ok {
+				w.WriteHeader(400) // already exists: fine for the client
+				fmt.Fprint(w, "already exists")
+				return
+			}
+			f.Branches[branch] = ref
 			w.WriteHeader(201)
 			fmt.Fprint(w, `{}`)
 		// commit on fork
-		case strings.Contains(path, "/commits") && r.Method == "POST":
+		case path == "/projects/7/repository/commits" && r.Method == "POST":
 			var payload struct {
 				Branch  string
-				Actions []struct{ Content string } `json:"actions"`
+				Actions []struct {
+					Action   string
+					FilePath string `json:"file_path"`
+					Content  string
+				} `json:"actions"`
 			}
 			json.NewDecoder(r.Body).Decode(&payload)
-			if len(payload.Actions) > 0 {
-				f.FileContents[payload.Branch] = payload.Actions[0].Content
+			if payload.Branch == "" || len(payload.Actions) != 1 {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "one action on one branch required")
+				return
 			}
+			f.FileContents[payload.Branch] = payload.Actions[0].Content
 			fmt.Fprint(w, `{}`)
 		default:
 			w.WriteHeader(404)
@@ -233,6 +407,21 @@ func newFakeGL(t *testing.T) *fakeGL {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// mrPath strips the /projects prefix from a merge-request path.
+func mrPath(path string) string {
+	i := strings.Index(path, "/merge_requests/")
+	return path[i:]
+}
+
+func (f *fakeGL) mrByIIDLocked(iid int) *glMR {
+	for _, mr := range f.MRs {
+		if mr.IID == iid {
+			return mr
+		}
+	}
+	return nil
 }
 
 // mrByTitle returns the merge request with the exact title, or nil.
@@ -291,6 +480,12 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		// The suite and the poller both hit the install; only the health
+		// endpoint shape is allowed.
+		if !strings.HasSuffix(r.URL.Path, "/api/v1/health") {
+			w.WriteHeader(404)
+			return
+		}
 		w.WriteHeader(f.Code)
 		json.NewEncoder(w).Encode(map[string]any{
 			"status": f.Status, "runtime": "kubernetes", "db": f.DB, "version": f.Ver,
@@ -321,13 +516,20 @@ type fakeSuite struct {
 	Err   error
 	// Tags the suite ran against, in order.
 	Tags []string
+	// TargetURLs the suite was given, in order; asserted to be install
+	// base URLs, never health endpoints.
+	TargetURLs []string
 }
 
 func (s *fakeSuite) Run(tag, targetURL string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if strings.Contains(targetURL, "/api/v1/health") {
+		return fmt.Errorf("suite got a health URL %q, not an install base URL", targetURL)
+	}
 	s.Calls++
 	s.Tags = append(s.Tags, tag)
+	s.TargetURLs = append(s.TargetURLs, targetURL)
 	return s.Err
 }
 
@@ -361,8 +563,8 @@ func newStack(t *testing.T, tag string, cfgOver func(*Config)) *stack {
 		DeployFile:          "data/deploy.yml",
 		StagingNamespace:    "pulp-stage.a.yml",
 		ProductionNamespace: "pulp-stage.b.yml",
-		StagingHealthURL:    staging.srv.URL,
-		ProductionHealthURL: prod.srv.URL,
+		StagingHealthURL:    staging.srv.URL + "/api/v1/health",
+		ProductionHealthURL: prod.srv.URL + "/api/v1/health",
 		SuiteCommand:        "./staging-tests/run.sh",
 		StateFile:           t.TempDir() + "/state.json",
 		PollInterval:        time.Second,
@@ -370,6 +572,7 @@ func newStack(t *testing.T, tag string, cfgOver func(*Config)) *stack {
 		MRTimeout:           2 * time.Second,
 		HealthPollInterval:  20 * time.Millisecond,
 		MRPollInterval:      20 * time.Millisecond,
+		ReleaseRunTimeout:   500 * time.Millisecond,
 	}
 	if cfgOver != nil {
 		cfgOver(&cfg)
@@ -403,6 +606,10 @@ func (s *stack) phase(tag string) string {
 	return s.state.Get(tag).Phase
 }
 
+// deployFileSample mirrors the real deploy file's shape: an alcove template
+// with two targets, and a second template that references the same staging
+// namespace — the promoter must edit only the alcove target it names, never
+// the second template's.
 const deployFileSample = `resourceTemplates:
 - name: alcove
   targets:
@@ -422,4 +629,71 @@ const deployFileSample = `resourceTemplates:
       BRIDGE_IMAGE_TAG: "0.0.9"
       GATE_IMAGE: "ghcr.io/alcove-ai/alcove-gate:0.0.9"
       SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.0.9"
+- name: otel-collector
+  targets:
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.a.yml
+    ref: main
+    parameters:
+      OTEL_IMAGE: "quay.io/otel:latest"
+`
+
+// deployFileStagingBumped and deployFileProductionBumped are the golden
+// results of promoting v0.1.0 to each target: only the one target block
+// changes, the key names survive, and the otel template that references the
+// same staging namespace is untouched.
+const deployFileStagingBumped = `resourceTemplates:
+- name: alcove
+  targets:
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.a.yml
+    ref: v0.1.0
+    parameters:
+      BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
+      BRIDGE_IMAGE_TAG: "0.1.0"
+      GATE_IMAGE: "ghcr.io/alcove-ai/alcove-gate:0.1.0"
+      SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.1.0"
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.b.yml
+    ref: main
+    parameters:
+      BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
+      BRIDGE_IMAGE_TAG: "0.0.9"
+      GATE_IMAGE: "ghcr.io/alcove-ai/alcove-gate:0.0.9"
+      SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.0.9"
+- name: otel-collector
+  targets:
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.a.yml
+    ref: main
+    parameters:
+      OTEL_IMAGE: "quay.io/otel:latest"
+`
+
+const deployFileProductionBumped = `resourceTemplates:
+- name: alcove
+  targets:
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.a.yml
+    ref: main
+    parameters:
+      BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
+      BRIDGE_IMAGE_TAG: "0.0.9"
+      GATE_IMAGE: "ghcr.io/alcove-ai/alcove-gate:0.0.9"
+      SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.0.9"
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.b.yml
+    ref: v0.1.0
+    parameters:
+      BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
+      BRIDGE_IMAGE_TAG: "0.1.0"
+      GATE_IMAGE: "ghcr.io/alcove-ai/alcove-gate:0.1.0"
+      SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.1.0"
+- name: otel-collector
+  targets:
+  - namespace:
+      $ref: /services/pulp/namespaces/pulp-stage.a.yml
+    ref: main
+    parameters:
+      OTEL_IMAGE: "quay.io/otel:latest"
 `

@@ -40,10 +40,15 @@ func (s SuiteRunner) Run(tag, targetURL string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.Command)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"ALCOVE_TARGET_URL="+targetURL,
-		"ALCOVE_EXPECTED_VERSION="+trimV(tag),
-	)
+	// The suite gets a minimal environment on purpose: this pod's tokens
+	// (GITLAB_TOKEN, GH_TOKEN) must never reach the suite script. Only the
+	// path, the home the tools need, and the suite's two variables pass.
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+		"ALCOVE_TARGET_URL=" + targetURL,
+		"ALCOVE_EXPECTED_VERSION=" + trimV(tag),
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("staging suite failed: %v: %s", err, out)
 	}

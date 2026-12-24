@@ -15,22 +15,30 @@ staging_namespace: example-stage.yml
 production_namespace: example-prod.yml
 
 # Bridge /api/v1/health endpoints. Unauthenticated on purpose: the promoter
-# holds no Bridge credentials.
+# holds no Bridge credentials. The /api/v1/health suffix is required: the
+# staging suite gets the install base URL (this minus the suffix) and
+# appends /api/v1/health itself.
 staging_health_url: https://staging.example/api/v1/health
 production_health_url: https://production.example/api/v1/health
 
-# Runs from the product repo at the release tag with ALCOVE_TARGET_URL and
-# ALCOVE_EXPECTED_VERSION in the environment.
+# Runs from the product repo at the release tag with ALCOVE_TARGET_URL (the
+# install base URL) and ALCOVE_EXPECTED_VERSION as its whole environment
+# besides PATH and HOME; the promoter's own tokens never reach it.
 suite_command: ./staging-tests/run.sh
 
 state_file: /var/lib/promoter/state.json
 
 # Timing. The MR timeout also bounds waiting for the tag's required checks.
+# Health waits start high on purpose: a merge-to-rollout can outlast a short
+# one, and a timeout here stops the release for good.
 poll_interval: 30s
-health_timeout: 10m
+health_timeout: 60m
 health_poll_interval: 15s
 mr_timeout: 30m
 mr_poll_interval: 30s
+# How long to wait for the release workflow's run on the tag to finish
+# building the images (the release page appears before they exist).
+release_run_timeout: 60m
 
 # True only until the first real production deploy is approved; then the line
 # is removed and production promotions run on their own.
@@ -38,7 +46,7 @@ hold_production: true
 
 # A hold set by a production failure never lifts by itself: staging was green
 # for the release that broke production too. It ends with this reviewed
-# one-line pull request, naming the release that may lift it, and it takes
-# effect only once that release is green on staging. Remove the line after it
-# has done its job (leaving it is harmless: it names one release).
+# one-line pull request, naming a release strictly newer than the one that
+# broke production, effective only once that named release is green on
+# staging. The line works once; remove it after it has done its job.
 # unhold_production: v0.0.0
