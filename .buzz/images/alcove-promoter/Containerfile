@@ -1,0 +1,21 @@
+# alcove-promoter (.buzz/images/alcove-promoter): watches the product repo's
+# releases, promotes each one to staging through the app-interface fork path,
+# runs the staging suite, and only on green promotes to production. Failures
+# stop the release and post a machine-formatted commit status that wakes
+# alcove-dev. Credentials arrive as env vars from single-key Secret mounts;
+# the config file names no real hosts (see config.example.yaml).
+FROM golang:1.25 AS build
+WORKDIR /src
+COPY go.mod ./
+RUN go mod download
+COPY *.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/promoter .
+
+FROM registry.access.redhat.com/ubi9/ubi-minimal
+LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
+RUN microdnf install -y git-core && microdnf clean all
+# The staging suite clones the product repo at the release tag.
+COPY --from=build /out/promoter /usr/local/bin/promoter
+USER 1000
+ENTRYPOINT ["promoter"]
+CMD ["-config", "/etc/promoter/config.yaml"]

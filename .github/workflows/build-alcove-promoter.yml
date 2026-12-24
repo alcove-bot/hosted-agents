@@ -1,0 +1,50 @@
+name: Build alcove-promoter
+on:
+  push:
+    tags: ['alcove-promoter-v*']
+  pull_request:
+    paths: ['.buzz/images/alcove-promoter/**']
+  workflow_dispatch:
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+      - name: Test
+        run: |
+          cd .buzz/images/alcove-promoter
+          go test ./...
+          go vet ./...
+
+  build:
+    # Never on pull requests: it logs into ghcr and pushes an image tagged
+    # from the merge ref; a PR only needs the test job above.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test
+        run: |
+          cd .buzz/images/alcove-promoter
+          go test ./...
+          go vet ./...
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build
+        run: |
+          TAG="${GITHUB_REF_NAME#alcove-promoter-}"
+          [ "${{ github.event_name }}" = "workflow_dispatch" ] && TAG="dev-${GITHUB_SHA::12}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          podman build -t "ghcr.io/${{ github.repository_owner }}/alcove-promoter:$TAG" .buzz/images/alcove-promoter
+      - name: Push
+        run: |
+          podman push --digestfile /tmp/digest "ghcr.io/${{ github.repository_owner }}/alcove-promoter:$TAG"
+          echo "IMAGE ghcr.io/${{ github.repository_owner }}/alcove-promoter:$TAG@$(cat /tmp/digest)" | tee -a "$GITHUB_STEP_SUMMARY"

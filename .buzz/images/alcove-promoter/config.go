@@ -1,0 +1,217 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config is a flat key: value file. Deliberately no YAML dependency: the
+// whole point of the format is that one line (hold_production) is the only
+// approval the flow needs, and it must read as plain text in a diff.
+type Config struct {
+	// GitHub
+	GitHubRepo string // e.g. "alcove-ai/alcove"
+	GitHubAPI  string // e.g. "https://api.github.com"
+
+	// GitLab (app-interface fork path)
+	GitLabAPI       string // e.g. "https://gitlab.example/api/v4"
+	UpstreamProject string // e.g. "service/app-interface"
+	ForkProject     string // e.g. "fork/app-interface"
+	UpstreamBranch  string // default master
+	DeployFile      string // data/services/pulp/deploy-alcove.yml
+
+	// Targets: the two alcove resourceTemplate targets in the deploy file,
+	// identified by their namespace file basename (e.g. "pulp-stage.example.yml").
+	StagingNamespace    string
+	ProductionNamespace string
+	StagingHealthURL    string
+	ProductionHealthURL string
+
+	// Suite
+	SuiteCommand string // run with ALCOVE_TARGET_URL, ALCOVE_EXPECTED_VERSION, cwd = cloned repo at the tag
+
+	// Behavior
+	StateFile          string
+	PollInterval       time.Duration
+	HealthTimeout      time.Duration
+	MRTimeout          time.Duration
+	HealthPollInterval time.Duration
+	MRPollInterval     time.Duration
+	// How long to wait for the release workflow run on the tag to finish
+	// building the images before giving up on this release.
+	ReleaseRunTimeout time.Duration
+	// The one-line hold: when true, no release is promoted to production.
+	// The first real release removes this line for good.
+	HoldProduction bool
+	// The one-line unhold: names the release (tag) that may lift a hold set
+	// by a production failure, once that release is green on staging. A hold
+	// never lifts by itself.
+	UnholdProduction string
+	// start_after: releases at or below this tag are ignored completely.
+	// A first start must not grind through dozens of old releases — half an
+	// hour of check-waiting each — that predate the functional checks; the
+	// promoter starts its history here.
+	StartAfter string
+}
+
+func defaultConfig() Config {
+	return Config{
+		GitHubAPI:      "https://api.github.com",
+		UpstreamBranch: "master",
+		StateFile:      "/var/lib/promoter/state.json",
+		PollInterval:   2 * time.Minute,
+		// Health waits start high on purpose: a merge-to-rollout on the
+		// cluster can take far longer than the old 20-minute default, and a
+		// timeout here stops the release for good.
+		HealthTimeout:      60 * time.Minute,
+		MRTimeout:          30 * time.Minute,
+		ReleaseRunTimeout:  60 * time.Minute,
+		HealthPollInterval: 30 * time.Second,
+		MRPollInterval:     30 * time.Second,
+	}
+}
+
+// LoadConfig parses the key: value file. Unknown keys are an error: a typo in
+// a hold line must never silently do the opposite of what was meant.
+func LoadConfig(path string) (Config, error) {
+	cfg := defaultConfig()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	seen := map[string]bool{}
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			return cfg, fmt.Errorf("config %s:%d: not a key: value line: %q", path, i+1, line)
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if seen[key] {
+			return cfg, fmt.Errorf("config %s:%d: duplicate key %q", path, i+1, key)
+		}
+		seen[key] = true
+		var perr error
+		switch key {
+		case "github_repo":
+			cfg.GitHubRepo = val
+		case "github_api":
+			cfg.GitHubAPI = strings.TrimSuffix(val, "/")
+		case "gitlab_api":
+			cfg.GitLabAPI = strings.TrimSuffix(val, "/")
+		case "upstream_project":
+			cfg.UpstreamProject = val
+		case "fork_project":
+			cfg.ForkProject = val
+		case "upstream_branch":
+			cfg.UpstreamBranch = val
+		case "deploy_file":
+			cfg.DeployFile = val
+		case "staging_namespace":
+			cfg.StagingNamespace = val
+		case "production_namespace":
+			cfg.ProductionNamespace = val
+		case "staging_health_url":
+			cfg.StagingHealthURL = val
+		case "production_health_url":
+			cfg.ProductionHealthURL = val
+		case "suite_command":
+			cfg.SuiteCommand = val
+		case "state_file":
+			cfg.StateFile = val
+		case "poll_interval":
+			cfg.PollInterval, perr = parseDuration(val)
+		case "health_timeout":
+			cfg.HealthTimeout, perr = parseDuration(val)
+		case "mr_timeout":
+			cfg.MRTimeout, perr = parseDuration(val)
+		case "health_poll_interval":
+			cfg.HealthPollInterval, perr = parseDuration(val)
+		case "mr_poll_interval":
+			cfg.MRPollInterval, perr = parseDuration(val)
+		case "release_run_timeout":
+			cfg.ReleaseRunTimeout, perr = parseDuration(val)
+		case "hold_production":
+			cfg.HoldProduction, perr = strconv.ParseBool(val)
+		case "unhold_production":
+			cfg.UnholdProduction = val
+		case "start_after":
+			if _, ok := parseTag(val); !ok {
+				return cfg, fmt.Errorf("config %s:%d: start_after must be a full vX.Y.Z tag, got %q", path, i+1, val)
+			}
+			cfg.StartAfter = val
+		default:
+			return cfg, fmt.Errorf("config %s:%d: unknown key %q", path, i+1, key)
+		}
+		if perr != nil {
+			return cfg, fmt.Errorf("config %s:%d: bad value for %q: %v", path, i+1, key, perr)
+		}
+	}
+	for _, req := range []struct {
+		key, val string
+	}{
+		{"github_repo", cfg.GitHubRepo},
+		{"gitlab_api", cfg.GitLabAPI},
+		{"upstream_project", cfg.UpstreamProject},
+		{"fork_project", cfg.ForkProject},
+		{"deploy_file", cfg.DeployFile},
+		{"staging_namespace", cfg.StagingNamespace},
+		{"production_namespace", cfg.ProductionNamespace},
+		{"staging_health_url", cfg.StagingHealthURL},
+		{"production_health_url", cfg.ProductionHealthURL},
+		{"suite_command", cfg.SuiteCommand},
+		{"state_file", cfg.StateFile},
+		{"start_after", cfg.StartAfter},
+	} {
+		if req.val == "" {
+			return cfg, fmt.Errorf("config %s: missing required key %q", path, req.key)
+		}
+	}
+	// The health URL is the full endpoint; the suite gets the install base
+	// URL and appends /api/v1/health itself, so the suffix is what tells the
+	// two apart. Without this check the suite would get a health URL and
+	// query a path that does not exist.
+	for key, val := range map[string]string{
+		"staging_health_url":    cfg.StagingHealthURL,
+		"production_health_url": cfg.ProductionHealthURL,
+	} {
+		if !strings.HasSuffix(val, "/api/v1/health") {
+			return cfg, fmt.Errorf("config %s: %s must end in /api/v1/health, got %q", path, key, val)
+		}
+	}
+	if cfg.ReleaseRunTimeout == 0 {
+		cfg.ReleaseRunTimeout = 60 * time.Minute
+	}
+	// A zero health timeout would time out on the first poll and stop every
+	// release the moment its merge request landed, so it defaults like the
+	// release run timeout instead of taking the literal zero.
+	if cfg.HealthTimeout == 0 {
+		cfg.HealthTimeout = 60 * time.Minute
+	}
+	return cfg, nil
+}
+
+// baseURL turns a full health endpoint into the install base URL the staging
+// suite expects as ALCOVE_TARGET_URL (no trailing slash): the suite appends
+// /api/v1/health itself.
+func baseURL(healthURL string) string {
+	return strings.TrimSuffix(healthURL, "/api/v1/health")
+}
+
+// parseDuration accepts Go durations ("20m") and plain seconds ("1200").
+func parseDuration(s string) (time.Duration, error) {
+	if d, err := time.ParseDuration(s); err == nil {
+		return d, nil
+	}
+	if secs, err := strconv.ParseFloat(s, 64); err == nil {
+		return time.Duration(secs * float64(time.Second)), nil
+	}
+	return 0, fmt.Errorf("not a duration: %q", s)
+}
