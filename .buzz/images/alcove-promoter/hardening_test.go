@@ -196,10 +196,39 @@ func childReadEnvironment(t *testing.T) {
 
 // --- the deployment manifest runs in rehearsal only ---
 
+// checkRehearsalOnly reads a deployment manifest the way a strict reader
+// would: comments are ignored, there must be exactly one args line in the
+// whole file (a second container with its own arguments makes two), and it
+// must be exactly the rehearsal.
+func checkRehearsalOnly(data string) error {
+	var args []string
+	for _, line := range strings.Split(data, "\n") {
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "args:") {
+			args = append(args, strings.TrimSpace(strings.TrimPrefix(line, "args:")))
+		}
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("expected exactly one args line in the manifest, found %d", len(args))
+	}
+	if args[0] != `["-rehearse"]` {
+		return fmt.Errorf("the manifest args must be exactly [\"-rehearse\"], got %s", args[0])
+	}
+	return nil
+}
+
 // The manifest test is the guarantee that the running deployment is in
 // rehearsal: the promoter's own tests run whenever either its code or its
-// manifest changes, so turning on real writes means visibly deleting both
-// the -rehearse argument and this test in one reviewed pull request.
+// manifest changes, and the promoter refuses to start without an explicit
+// mode, so turning on real writes means visibly changing the manifest
+// argument, the Containerfile's flag and this test in one reviewed pull
+// request.
 func TestDeploymentManifestRehearsalOnly(t *testing.T) {
 	const manifest = "../../../deploy/buzz-agents/alcove-promoter-deployment.yaml"
 	data, err := os.ReadFile(manifest)
@@ -209,11 +238,55 @@ func TestDeploymentManifestRehearsalOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(data)
-	if !strings.Contains(s, "-rehearse") {
-		t.Fatal("the promoter deployment must run with -rehearse until real writes are approved")
+	if err := checkRehearsalOnly(string(data)); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(s, "-once") {
-		t.Fatal("the promoter deployment must not run with -once: that performs real writes")
+}
+
+func TestCheckRehearsalOnly(t *testing.T) {
+	const base = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alcove-promoter
+spec:
+  template:
+    spec:
+      containers:
+      - name: promoter
+        image: ghcr.io/pulp/alcove-promoter:dev@sha256:abc
+%s
+`
+	cases := []struct {
+		name    string
+		args    string
+		wantErr string
+	}{
+		{"rehearsal", `        args: ["-rehearse"]`, ""},
+		{"line removed", "", "found 0"},
+		{"only in a comment", "        # the promoter runs args: [\"-rehearse\"] in rehearsal", "found 0"},
+		{"write instead", `        args: ["-write"]`, "exactly"},
+		{"write once", `        args: ["-write", "-once"]`, "exactly"},
+		{
+			"second container",
+			`        args: ["-rehearse"]
+      - name: sidecar
+        image: ghcr.io/pulp/sidecar:dev
+        args: ["-write"]`,
+			"found 2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkRehearsalOnly(fmt.Sprintf(base, tc.args))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("this manifest must pass: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("this manifest must fail with %q: %v", tc.wantErr, err)
+			}
+		})
 	}
 }

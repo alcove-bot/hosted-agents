@@ -38,10 +38,22 @@ func main() {
 		log.Fatalf("non-dumpable: %v", err)
 	}
 	config := flag.String("config", "", "path to a config file (only when PROMOTER_CONFIG/PROMOTER_INTERNAL are unset)")
-	once := flag.Bool("once", false, "process the latest release once and exit")
+	once := flag.Bool("once", false, "process the latest release once and exit (requires -write)")
+	write := flag.Bool("write", false, "promote for real: perform the writes")
 	rehearse := flag.Bool("rehearse", false,
 		"do every read against the real endpoints and print every write (with the deploy file diff) without performing any; prints the verdict and waits for SIGTERM")
 	flag.Parse()
+	// Writing is the explicit choice, not the default: with neither flag the
+	// promoter refuses to start, so a lost or misspelled argument line can
+	// never turn it into a writer.
+	switch {
+	case *rehearse && *write:
+		log.Fatal("-rehearse and -write cannot be combined: the rehearsal performs no writes")
+	case *rehearse:
+	case *write:
+	default:
+		log.Fatal("refusing to start: pass -write to promote for real, or -rehearse to print every write without performing any")
+	}
 
 	// The configuration is split by who reviews it: PROMOTER_CONFIG (the
 	// public part, straight from the manifest, one reviewed pull request
@@ -108,6 +120,7 @@ func main() {
 		return
 	}
 
+	// Here only with -write.
 	if *once {
 		if err := p.Tick(); err != nil {
 			log.Fatalf("tick: %v", err)

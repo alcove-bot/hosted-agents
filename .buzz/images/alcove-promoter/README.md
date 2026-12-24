@@ -52,9 +52,14 @@ printed instead (with the full deploy file diff), and nothing is persisted.
 The rehearsal runs once, prints one clear final line (`REHEARSAL PASSED` or
 `REHEARSAL FAILED` with the reason), and then waits for SIGTERM — the same
 on a failure — so the pod stays Running until a person has read the output.
-A Go test holds the deployment manifest to `-rehearse` (and refuses
-`-once`), and the promoter's test workflow runs whenever the manifest
-changes, so turning on real writes means visibly deleting both in one
+Writing is the explicit `-write` choice: with neither `-write` nor
+`-rehearse` the promoter prints why and refuses to start, both together
+are an error, `-once` needs `-write`, and the image has no CMD, so a lost
+or misspelled argument line can never make it write. A Go test holds the
+deployment manifest to exactly one `args: ["-rehearse"]` line (comments
+ignored, a second container's arguments make it fail), and the promoter's
+test workflow runs whenever the manifest changes, so turning on real
+writes means visibly changing the manifest, the flag and the test in one
 reviewed pull request.
 
 Configuration on the pod is split by who reviews it: `PROMOTER_CONFIG`
