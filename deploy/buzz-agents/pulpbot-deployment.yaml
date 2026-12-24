@@ -33,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:e3315c3ecb9aec319dfde3784c1faba75378fa24ffaf9a74d87892cb903d0e49  # v0.1.26, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:993ea15fa38d4d3d91635218418b1c05210fa03834debd718918ee22032f8882  # v0.1.24, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -44,7 +44,7 @@ spec:
         - name: AGENT_SLUG
           value: pulpbot
         - name: AGENT_REVISION
-          value: v0.1.26
+          value: v0.1.24
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -70,13 +70,6 @@ spec:
             secretKeyRef:
               name: maas
               key: token
-        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
-        # mounted Secret; every other credential lives in the broker sidecar.
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-pulpbot
-              key: nsec
         - name: ANTHROPIC_MODEL
           value: rits/zai-org/glm-5-3
         - name: ANTHROPIC_DEFAULT_OPUS_MODEL
@@ -101,6 +94,8 @@ spec:
           value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
         - name: DISABLE_TELEMETRY
           value: '1'
+        - name: GITEA_TOKEN_FILE
+          value: /run/secrets/gitea/token
         - name: AGENT_PUBKEY
           value: 849e1ead3d5b32f9867673c57b4780cd4b5c9aa986496a712b5a79f3a1c3aa51
         - name: STAFF_CHANNEL
@@ -128,6 +123,45 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+        - name: gitea-token
+          mountPath: /run/secrets/gitea
+          readOnly: true
+        # The shared Pulp agents CloudWatch credential (log-consumer-pulp-agents,
+        # app-interface !223382 / PULP-3049). Optional so the pod still starts if
+        # the Secret is absent; cloudwatch-logs reports it missing until it lands.
+        - name: cloudwatch-logs
+          mountPath: /run/secrets/cloudwatch-logs
+          readOnly: true
+        # Durable read only RDS Performance Insights for both accounts
+        # (app-interface !223699, approved 73df3437). Shared pulp-agents
+        # credentials, not agent-specific; mounted optional so a sync lag
+        # cannot FailedMount the pod (reads report absent until present).
+        - name: pi-prod
+          mountPath: /run/secrets/performance-insights-prod
+          readOnly: true
+        - name: pi-stage
+          mountPath: /run/secrets/performance-insights-stage
+          readOnly: true
+        # Read only OpenShift tokens for the four Pulp namespaces
+        # (app-interface !224109): get/list/watch only, no secrets read.
+        # Secret names follow the integration default
+        # <cluster>-<namespace>-<serviceAccount>; each holds one key, token.
+        # Optional for the same sync-lag reason.
+        - name: ro-pulp-prod
+          mountPath: /run/secrets/readonly/pulp-prod
+          readOnly: true
+        - name: ro-pulp-prod-workers
+          mountPath: /run/secrets/readonly/pulp-prod-workers
+          readOnly: true
+        - name: ro-pulp-stage
+          mountPath: /run/secrets/readonly/pulp-stage
+          readOnly: true
+        - name: ro-pulp-stage-workers
+          mountPath: /run/secrets/readonly/pulp-stage-workers
+          readOnly: true
       # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.20 image
       # turns every credential wrapper into a broker stub, and this container
       # is the half that holds the credentials and serves the allowlisted
@@ -136,7 +170,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:e3315c3ecb9aec319dfde3784c1faba75378fa24ffaf9a74d87892cb903d0e49  # v0.1.26, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:993ea15fa38d4d3d91635218418b1c05210fa03834debd718918ee22032f8882  # v0.1.24, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -169,6 +203,8 @@ spec:
         # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
         - name: TRANSCRIPTS_ROOT
           value: /state
+        - name: GITEA_TOKEN_FILE
+          value: /run/secrets/gitea/token
         - name: BROKER_TOOLS
           value: gh,glitchtip,cloudwatch-logs,gabi-query,git-credential-broker,glab,jira-selftest,oc-ro,pulp-api,rds-pi,reach-selftest,sumo-search
         - name: BROKER_SPAWN_TOOLS
