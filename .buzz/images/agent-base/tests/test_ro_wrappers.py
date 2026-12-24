@@ -186,6 +186,18 @@ class TestROWrappers(unittest.TestCase):
                 (("pulp-prod", "get", "pods", "--output", "yaml"), "get pods --output yaml"),
                 (("pulp-prod", "get", "secret", "x", "-ojsonpath={.data}"), "get secret -ojsonpath attached"),
                 (("pulp-prod", "get", "secret/x", "--output", "jsonpath={.data}"), "get secret jsonpath"),
+                # staff 5e4de771: every structured -o form can select
+                # Environment values out of secrets and pod-template-carrying
+                # workloads, custom-columns included, and the type is read
+                # from the parsed positionals so it cannot hide behind the
+                # -o value.
+                (("pulp-prod", "get", "pods", "-o", "custom-columns=V:.spec.containers[*].env[*].value"), "get pods -o custom-columns (env values)"),
+                (("pulp-prod", "get", "pods", "-ocustom-columns=V:.spec.containers[*].env[*].value"), "get pods -ocustom-columns attached"),
+                (("pulp-prod", "get", "pods", "--output", "custom-columns=V:.spec.containers[*].env[*].value"), "get pods --output custom-columns"),
+                (("pulp-prod", "get", "deployment", "-o=custom-columns=E:.spec.template.spec.containers[*].env"), "get deployment -o=custom-columns"),
+                (("pulp-prod", "get", "-o", "json", "pods"), "get -o json pods (type after the flag)"),
+                (("pulp-prod", "get", "secrets", "-o", "custom-columns=X:.data"), "get secrets -o custom-columns"),
+                (("pulp-prod", "get", "pods", "-o", "go-template={{.spec.containers}}"), "get pods -o go-template"),
                 (("pulp-prod", "get", "pods", "--server", "https://evil.example"), "server flag"),
                 (("pulp-prod", "get", "pods", "--server=https://evil.example"), "server= flag"),
                 (("pulp-prod", "get", "pods", "-s", "https://evil.example"), "-s flag"),
@@ -243,6 +255,11 @@ class TestROWrappers(unittest.TestCase):
             ("pulp-prod", "get", "pods", "-lapp=x"),
             ("pulp-prod", "get", "pods", "-l", "app=x"),
             ("pulp-prod", "get", "namespaces", "-npulp-prod", "-ojsonpath={.status}"),
+            # staff 5e4de771: the table outputs stay allowed for the
+            # value-carrying types; only the structured forms are refused.
+            ("pulp-prod", "get", "pods", "-o", "wide"),
+            ("pulp-prod", "get", "pods", "-o", "name"),
+            ("pulp-prod", "get", "pods", "-owide"),
         ):
             with self.subTest(args=args):
                 proc = self.oc(*args)
@@ -306,6 +323,8 @@ class TestROWrappers(unittest.TestCase):
             (("pulp-stage-rosa", "delete", "pod", "x"), "delete verb"),
             (("pulp-stage-rosa", "get", "secret", "x", "-o", "yaml"), "get secret -o yaml"),
             (("pulp-stage-rosa", "get", "pods", "-o", "yaml"), "get pods -o yaml (pod env values)"),
+            (("pulp-stage-rosa", "get", "pods", "-o", "custom-columns=V:.spec.containers[*].env[*].value"), "get pods -o custom-columns (env values)"),
+            (("pulp-stage-rosa", "get", "-o", "json", "pods"), "get -o json pods (type after the flag)"),
             (("pulp-stage-rosa", "get", "pods", "--server", "https://evil.example"), "server flag"),
             (("pulp-stage-rosa", "get", "pods", "-s", "https://evil.example"), "-s flag"),
             (("pulp-stage-rosa", "get", "pods", "--token", "sha256~stolen"), "token flag"),

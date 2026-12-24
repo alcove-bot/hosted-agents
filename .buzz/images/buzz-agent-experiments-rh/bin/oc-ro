@@ -33,7 +33,10 @@
 # the transcripts but exhaustive per staff d3064931; anything
 # else is refused in every pflag form, grouped shorthands and attached
 # values included. The -o value is itself allowlisted: only the inline
-# formats, so the file-reading ones are refused for every resource type.
+# formats, so the file-reading ones are refused for every resource type, and
+# for secrets and pod-template-carrying workloads every -o beyond the table
+# outputs (wide, name, default) is refused, since the structured forms embed
+# or can select container Environment values (staff 5e4de771).
 # The kubeconfig is written
 # mode 600 into a temp file that is deleted when the command exits; the token
 # never reaches argv or the screen. stdout is whatever oc prints.
@@ -63,6 +66,17 @@ case "$verb" in
   *) echo "oc-ro: '$verb' is not a read verb; only get, describe, logs, top and events are allowed" >&2; exit 2 ;;
 esac
 shift 2
+# Value-carrying output guard (Brian's Claude, staff 5e4de771, 2026-12-24,
+# after a live credential reached a transcript through get): the -o value
+# allowlist below is only the format surface; whether a format may RUN is
+# decided per resource type. Secrets and pod-template-carrying workloads
+# embed container Environment values in every structured form, and
+# custom-columns/jsonpath/go-template can select them out of any of them, so
+# for those types get allows only the table outputs (default, wide, name) and
+# refuses every other -o value, in every pflag form, wherever the -o sits
+# (get -o json pods puts the type after the flag, so the type is read from
+# the parsed positionals, not from the first bare word). describe output has
+# its Environment values redacted on the way out instead (below).
 # Flag allowlist (staff review of PR 100, corrected in staff d3064931): oc
 # runs in the broker container, where the credential files are mounted, so a
 # flag that reads a local file there (-k/--kustomize, --client-key, the
@@ -111,8 +125,9 @@ shortb_ok() { case " $SHORTB "  in *" $1 "*) return 0 ;; esac; return 1; }
 # The -o value allowlist: inline formats only. custom-columns-file,
 # go-template-file, jsonpath-file, template and templatefile read a local
 # file (their own =value, or the --template flag beside them), so they are
-# refused for every type; yaml and json stay for the types the value rule
-# below does not refuse them for.
+# refused for every type. yaml, json and the template formats stay for types
+# that carry no Environment values; the per-type rule below refuses them for
+# the value-carrying ones.
 out_ok() {
   case "$1" in
     ""|wide|name|json|yaml|custom-columns=*|jsonpath=*|go-template=*) return 0 ;;
@@ -123,6 +138,11 @@ out_ok() {
 args=("$@")
 n=${#args[@]}
 i=0
+# Every -o value and every positional word, collected while the flags are
+# parsed so the per-type rules below see exactly what oc will see, whatever
+# pflag spelling or argument order carried it.
+OUTVALS=()
+POS=()
 while [ "$i" -lt "$n" ]; do
   a="${args[$i]}"; i=$((i+1))
   case "$a" in
@@ -131,8 +151,8 @@ while [ "$i" -lt "$n" ]; do
       long_ok "$flag" || oc_die "flag '$a' is not on the oc-ro allowlist for '$verb'"
       if [ "$flag" = "output" ]; then
         case "$a" in
-          *=*) out_ok "${a#*=}" ;;
-          *) [ "$i" -lt "$n" ] || oc_die "--output needs a value"; out_ok "${args[$i]}"; i=$((i+1)) ;;
+          *=*) out_ok "${a#*=}"; OUTVALS+=("${a#*=}") ;;
+          *) [ "$i" -lt "$n" ] || oc_die "--output needs a value"; out_ok "${args[$i]}"; OUTVALS+=("${args[$i]}"); i=$((i+1)) ;;
         esac
       elif [ "$flag" = "namespace" ]; then
         case "$a" in
@@ -155,7 +175,7 @@ while [ "$i" -lt "$n" ]; do
           rest="${chars:$((j+1))}"; rest="${rest#=}"
           if [ -n "$rest" ]; then val="$rest"
           else [ "$i" -lt "$n" ] || oc_die "flag '$a' needs a value"; val="${args[$i]}"; i=$((i+1)); fi
-          [ "$c" = "o" ] && out_ok "$val"
+          [ "$c" = "o" ] && { out_ok "$val"; OUTVALS+=("$val"); }
           [ "$c" = "n" ] && { [ "$val" = "$ns" ] || oc_die "-n '$val' is outside the fixed namespace '$ns'"; }
           break
         elif shortb_ok "$c"; then
@@ -164,27 +184,29 @@ while [ "$i" -lt "$n" ]; do
           oc_die "flag '$a' is not on the oc-ro allowlist for '$verb'"
         fi
       done ;;
+    *) POS+=("$a") ;;
   esac
 done
 
 if [ "$verb" = "get" ]; then
-  # The first non-flag word after get is the resource type. Secret values must
-  # not reach the screen even though RBAC already denies the read: the same
-  # rule secret-guard applies to a session's own oc calls.
-  res=""
-  for a in "$@"; do
-    case "$a" in -*) ;; *) res="$a"; break ;; esac
-  done
+  # The resource type is the first positional, so a -o value sitting between
+  # get and the type is not mistaken for the type. Secrets are refused
+  # because RBAC should be the only read path, and workload objects (pods
+  # and everything carrying a pod template) because every structured -o
+  # form embeds or can select their container Environment values raw
+  # (staff 5e4de771: a live credential reached a transcript through get);
+  # only the table outputs stay, and describe output is what the scrub
+  # below redacts.
+  res="${POS[0]:-}"
   case "${res%%/*}" in
     secret|secrets|pod|pods|po|deployment|deployments|deploy|statefulset|statefulsets|sts|daemonset|daemonsets|ds|job|jobs|cronjob|cronjobs|cj|deploymentconfig|deploymentconfigs|dc|replicaset|replicasets|rc)
-      # Secrets are refused because RBAC should be the only read path, and
-      # workload objects (pods and everything carrying a pod template)
-      # because their structured -o output embeds container Environment
-      # values raw; describe output is what the scrub below redacts.
-      # attached shorthand values (-ojsonpath=...) are the same pflag form,
-      # so match them too, not just the -o value and -o=value forms
-      if printf '%s ' "$@" | grep -Eq '(^|[[:space:]])(-o|--output)([[:space:]]|=)(yaml|json|jsonpath|go-template|template)\b|(^|[[:space:]])-o(yaml|json|jsonpath|go-template|template)\b'; then
-        echo "oc-ro: get $res with values in the output; run it without -o, or use describe" >&2; exit 2
+      if [ "${#OUTVALS[@]}" -gt 0 ]; then
+        for v in "${OUTVALS[@]}"; do
+          case "$v" in
+            ""|wide|name) ;;
+            *) oc_die "get $res with values in the output; only -o wide, -o name or no -o is allowed, use describe" ;;
+          esac
+        done
       fi ;;
   esac
 fi
