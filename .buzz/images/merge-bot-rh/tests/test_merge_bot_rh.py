@@ -337,6 +337,128 @@ class MixedPullRequests(unittest.TestCase):
         self.assertIn("old.md", self.comments[0][2])
 
 
+class CommitConflict(unittest.TestCase):
+    """A review line from a role that authored or committed inside the pull request is refused, whatever login
+    opened it (Brian's yes, 2026-12-24, staff d95a62cc): the author check alone only sees who opened the pull
+    request, and agent commits carry no GitHub login at all."""
+
+    def setUp(self):
+        self.comments = []
+        for x in [mock.patch.object(m, "api_paths", return_value=[".buzz/images/alcove-promoter/promote.go"]),
+                  mock.patch.object(m, "changed_files",
+                                    return_value=files(".buzz/images/alcove-promoter/promote.go")),
+                  mock.patch.object(m, "comment_once",
+                                    side_effect=lambda n, h, t: self.comments.append((n, h, t))),
+                  mock.patch.object(m, "merge", side_effect=lambda p, d: self.comments.append(("merge", p["number"])))]:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def run_with_commits(self, commits, events, author="alcove-bot"):
+        with mock.patch.object(m, "github_pages", return_value=commits):
+            return m.decide_one(pr(author=author), ORG, [CH], TYPES, events, True, None)
+
+    @staticmethod
+    def commit(login=None, author_email=None, committer_email=None):
+        c = {"author": {"login": login}, "committer": {"login": None}, "commit": {}}
+        c["commit"]["author"] = {"email": author_email}
+        c["commit"]["committer"] = {"email": committer_email}
+        return c
+
+    def test_cos_rhs_line_is_refused_when_its_agent_identity_committed_inside(self):
+        # The agent email maps to no GitHub login, so only the commit email names cos-rh here.
+        self.run_with_commits([self.commit(author_email="cos-rh@agents.pulpproject.org")], [review("cos-rh")])
+        self.assertEqual(len(self.comments), 1)
+        n, head, text = self.comments[0]
+        self.assertEqual((n, head), (7, SHA))
+        self.assertIn("not counted", text)
+        self.assertIn("cos-rh", text)
+        self.assertIn("authored or committed in this pull request", text)
+
+    def test_a_dropped_line_needs_two_different_approvers_to_merge(self):
+        # cos-rh committed inside, so its line does not count: one approver line is not enough, two different
+        # approvers are (Brian's decision, 2026-12-24, staff d95a62cc).
+        commits = [self.commit(author_email="cos-rh@agents.pulpproject.org")]
+        self.run_with_commits(commits, [review("cos-rh"), review("brians-claude")])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("not counted", self.comments[0][2])
+        self.run_with_commits(commits, [review("cos-rh"), review("brians-claude"), review("dkliban")])
+        self.assertEqual(self.comments[-1][0], "merge")
+
+    def test_a_clean_history_keeps_cos_rhs_line(self):
+        self.run_with_commits([self.commit(login="alcove-bot", author_email="dev@alcove.ai")],
+                              [review("cos-rh"), review("brians-claude")])
+        self.assertEqual(self.comments[-1][0], "merge")
+
+    def test_a_pushed_login_conflicts_even_when_the_emails_are_clean(self):
+        # cos-rh pushes as hosted-pulp-bot: the login alone conflicts, whatever the commit emails say.
+        self.run_with_commits([self.commit(login="hosted-pulp-bot", author_email="someone@example.com")],
+                              [review("cos-rh")])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("not counted", self.comments[0][2])
+
+    def test_the_noreply_and_squash_addresses_name_roles(self):
+        self.assertEqual(m.email_roles("123+hosted-pulp-bot@users.noreply.github.com", ORG), {"cos-rh"})
+        self.assertEqual(m.email_roles("bmbouter+hosted-pulp-bot@redhat.com", ORG), {"cos-rh", "brians-claude"})
+        self.assertEqual(m.email_roles("cos-rh@agents.pulpproject.org", ORG), {"cos-rh"})
+        self.assertEqual(m.email_roles("stranger@example.com", ORG), set())
+        self.assertEqual(m.email_roles(None, ORG), set())
+
+    def test_commits_are_only_fetched_when_a_review_line_exists(self):
+        # No line, no commits call: the commit check must not add an API call to every pass.
+        calls = []
+        with mock.patch.object(m, "github_pages", side_effect=lambda p: calls.append(p) or []):
+            m.decide_one(pr(), ORG, [CH], TYPES, [], True, None)
+        self.assertEqual(calls, [])
+
+
+class TwoApprovals(unittest.TestCase):
+    """The promoter type asks for two review lines from two different roles on the same head sha, one from cos-rh
+    and one from the approvers; when cos-rh's line does not count, two different approvers are needed (Brian's
+    decision, 2026-12-24, staff d95a62cc)."""
+
+    def d(self, events, author="alcove-bot", **kw):
+        p = pr(author=author, **kw)
+        return decide(p, files(".buzz/images/alcove-promoter/promote.go"), events)
+
+    def test_only_cos_rhs_line_does_not_merge(self):
+        d = self.d([review("cos-rh")])
+        self.assertFalse(d["merge"])
+        self.assertTrue(any("2 review lines" in w or "two" in w for w in d["why"]), d["why"])
+
+    def test_only_an_approvers_line_does_not_merge(self):
+        self.assertFalse(self.d([review("brians-claude")])["merge"])
+        self.assertFalse(self.d([review("dkliban")])["merge"])
+
+    def test_cos_rh_plus_an_approver_merges(self):
+        for approver in ("brian", "dkliban", "ddebrito", "brians-claude"):
+            d = self.d([review("cos-rh"), review(approver)])
+            self.assertTrue(d["merge"], approver)
+            self.assertEqual([r["role"] for r in d["reviews"]], ["cos-rh", approver])
+
+    def test_two_different_approvers_merge_without_cos_rh(self):
+        d = self.d([review("dkliban"), review("brians-claude")])
+        self.assertTrue(d["merge"])
+        self.assertEqual([r["role"] for r in d["reviews"]], ["dkliban", "brians-claude"])
+
+    def test_both_lines_but_on_different_heads(self):
+        # counted_reviews only keeps lines naming this head sha, so a line for an older head does not help.
+        d = self.d([review("cos-rh"), review("dkliban", sha="b" * 40)])
+        self.assertFalse(d["merge"])
+        self.assertEqual([r["role"] for r in d["reviews"]], [])
+
+    def test_one_persons_line_never_counts_twice(self):
+        d = self.d([review("dkliban"), review("dkliban", at=1_700_000_001)])
+        self.assertFalse(d["merge"])  # one key, one line, one role
+        d = self.d([review("cos-rh"), review("brians-claude"), review("brians-claude", at=1_700_000_001)])
+        self.assertTrue(d["merge"])
+        self.assertEqual(len(d["reviews"]), 2)
+
+    def test_the_why_names_the_requirement_and_the_author(self):
+        d = self.d([review("cos-rh")])
+        self.assertIn("one from brian or dkliban or ddebrito or brians-claude", " ".join(d["why"]))
+        self.assertIn("alcove-dev", " ".join(d["why"]))
+
+
 class Deployment(unittest.TestCase):
     def test_a_running_deployment_pins_the_image_by_digest(self):
         doc = m.yaml.safe_load(repo_file("deploy/buzz-agents/merge-bot-rh-deployment.yaml"))
@@ -643,7 +765,7 @@ class RepoConfig(unittest.TestCase):
         roster = m.yaml.safe_load(repo_file(".buzz/config/merge-bot/roster.yaml"))
         self.assertTrue(roster.get("review_channels"))
         self.assertIn(CH, roster["review_channels"])
-        self.assertEqual(roster["login_roles"], {"bmbouter": "brians-claude"})
+        self.assertEqual(roster["login_roles"], {"bmbouter": "brians-claude", "alcove-bot": "alcove-dev"})
 
     def test_the_real_org_chart_loads(self):
         org = m.load_org(repo_file(".buzz/config/org-chart.yaml"))
