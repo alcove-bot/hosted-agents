@@ -232,11 +232,11 @@ func checkRehearsalOnly(data string) error {
 func TestDeploymentManifestRehearsalOnly(t *testing.T) {
 	const manifest = "../../../deploy/buzz-agents/alcove-promoter-deployment.yaml"
 	data, err := os.ReadFile(manifest)
-	if os.IsNotExist(err) {
-		t.Skip("no promoter deployment manifest on this branch")
-	}
 	if err != nil {
-		t.Fatal(err)
+		// The manifest is in the repo now, so a missing or moved file is a
+		// failure, never a silent skip: this test is what holds the running
+		// deployment to rehearsal.
+		t.Fatalf("read %s: %v", manifest, err)
 	}
 	if err := checkRehearsalOnly(string(data)); err != nil {
 		t.Fatal(err)
