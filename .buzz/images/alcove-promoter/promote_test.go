@@ -1228,22 +1228,33 @@ func TestBC6_ProdMRSlowTakeoverPerTarget(t *testing.T) {
 }
 
 // v0.1.0's production merge request merged during the hold (the hold only
-// closes open ones): nothing is written in that tick, and the next one
-// re-reads the deploy file and goes ahead.
-func TestBC6_TakeoverMergedOlderWritesNothing(t *testing.T) {
+// closes open ones), so the deploy file already carries it. v0.1.1 still
+// writes: the takeover supersedes v0.1.0 whatever its merge request state,
+// re-reads the file, and the edit starts from that fresh content.
+func TestBC7_MergedOlderStillWritesFromFreshFile(t *testing.T) {
 	s := newStack(t, "v0.1.1", func(c *Config) { c.UnholdProduction = "v0.1.1" })
 	both(s, "v0.1.1", "v0.1.0")
 	s.state.ProductionHold, s.state.HoldTag = true, "v0.1.0"
-	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdHold})
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdHold, Note: "prod_unhealthy"})
 	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "merged")
-	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging", "Promote v0.1.1 to production"}
+	// Upstream serves the file with v0.1.0's production merge already in it.
+	s.gl.RawFile = deployFileProductionBumped
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging"}
 	s.p.Tick()
-	if mr := s.gl.mrByTitle("Promote v0.1.1 to production"); mr != nil {
-		t.Fatalf("the older merge request merged in the meantime; nothing should be written: %+v", mr)
+	mr := s.gl.mrByTitle("Promote v0.1.1 to production")
+	if mr == nil {
+		t.Fatalf("the merged older merge request kept the fix out: v0.1.0 %+v v0.1.1 %+v",
+			s.state.Get("v0.1.0"), s.state.Get("v0.1.1"))
 	}
-	s.p.Tick()
-	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
-		t.Fatal("the fix never went out after the deploy file was re-read")
+	if st := s.state.Get("v0.1.0"); st.Phase != PhaseSuperseded {
+		t.Fatalf("v0.1.0 not superseded: %+v", st)
+	}
+	want, err := BumpDeployFile(deployFileProductionBumped, "pulp-stage.b.yml", "v0.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.gl.FileContents["alcove-v0.1.1-production"]; got != want {
+		t.Fatalf("the edit did not start from the fresh file:\n got: %s\nwant: %s", got, want)
 	}
 }
 
@@ -1289,5 +1300,111 @@ func TestBC6_BrokenNewerKeepsOlder(t *testing.T) {
 	}
 	if s.state.Get("v0.1.1").Phase != PhaseStopped {
 		t.Fatalf("v0.1.1 should have stopped on its failed release run: %+v", s.state.Get("v0.1.1"))
+	}
+}
+
+// --- Brian's Claude round 7, take two (BC7): close first, then read, then write ---
+
+// v0.1.0 was merged to production and broke it, so production is on hold.
+// v0.1.1 is the fix and the reviewed unhold line names it. The merged
+// production merge request of v0.1.0 must not keep the fix out.
+func TestBC7_BrokenMergedProductionTakesTheFix(t *testing.T) {
+	s := newStack(t, "v0.1.1", func(c *Config) { c.UnholdProduction = "v0.1.1" })
+	both(s, "v0.1.1", "v0.1.0")
+	s.state.ProductionHold, s.state.HoldTag = true, "v0.1.0"
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdHold, Note: "prod_unhealthy"})
+	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "merged")
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging"}
+	s.prod.mu.Lock()
+	s.prod.Code = 503
+	s.prod.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		s.p.Tick()
+	}
+	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
+		t.Fatalf("the fix never reached production: hold=%v/%q consumed=%q v0.1.0=%+v v0.1.1=%+v",
+			s.state.ProductionHold, s.state.HoldTag, s.state.UnholdConsumed, s.state.Get("v0.1.0"), s.state.Get("v0.1.1"))
+	}
+}
+
+// v0.1.0 stopped, but closing its staging merge request failed and is still
+// owed. That merge request is open and carries /lgtm, so v0.1.1 must not
+// write until it is closed.
+func TestBC7_OwedCloseBlocksTheWrite(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped})
+	s.state.CloseOwed = []string{"v0.1.0:staging"}
+	seedMR(s, 1, "Promote v0.1.0 to staging", "alcove-v0.1.0-staging", "opened")
+	s.gl.mu.Lock()
+	s.gl.FailCloses = 100
+	s.gl.mu.Unlock()
+	s.p.Tick()
+	if mr := s.gl.mrByTitle("Promote v0.1.1 to staging"); mr != nil {
+		t.Fatalf("wrote !%d while v0.1.0's merge request is still open", mr.IID)
+	}
+}
+
+// Releases at or below start_after are ignored completely, their old merge
+// requests included.
+func TestBC7_TakeoverIgnoresStartAfter(t *testing.T) {
+	s := newStack(t, "v0.1.1", func(c *Config) { c.StartAfter = "v0.1.0" })
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	seedMR(s, 1, "Promote v0.1.0 to staging", "alcove-v0.1.0-staging", "merged")
+	s.p.Tick()
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatalf("an ignored release blocks v0.1.1: %+v", s.state.Get("v0.1.1"))
+	}
+}
+
+// v0.1.0 broke production and its merge request was closed for the hold.
+// v0.1.1 is allowed out, but its production merge request is slow to merge.
+// The promoter must not go back to v0.1.0 and reopen the broken one.
+func TestBC7_SlowFixDoesNotReviveTheBrokenRelease(t *testing.T) {
+	s := newStack(t, "v0.1.1", func(c *Config) { c.UnholdProduction = "v0.1.1" })
+	both(s, "v0.1.1", "v0.1.0")
+	s.state.ProductionHold, s.state.HoldTag = true, "v0.1.0"
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdHold, HoldClosedMR: 1})
+	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "closed")
+	s.prod.set("0.0.9")
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging"}
+	for i := 0; i < 3; i++ {
+		s.p.Tick()
+		if mr := s.gl.mrByTitle("Promote v0.1.0 to production"); mr.State != "closed" {
+			t.Fatalf("tick %d: the broken release came back: %+v", i, mr)
+		}
+	}
+	if mr := s.gl.mrByTitle("Promote v0.1.0 to production"); mr.State != "closed" {
+		t.Fatalf("the broken release came back: %+v, state %+v", mr, s.state.Get("v0.1.0"))
+	}
+	if mr := s.gl.mrByTitle("Promote v0.1.1 to production"); mr == nil || mr.State != "opened" {
+		t.Fatalf("the fix is not waiting to merge: %+v", mr)
+	}
+}
+
+// cos-rh's break case: v0.1.0 is past staging (production pending, its
+// production merge request open with /lgtm) and v0.1.1 takes over staging.
+// A staging write must not supersede it or touch its production merge
+// request; only v0.1.1's own production write may.
+func TestBC7_StagingWriteDoesNotTouchPastStaging(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	s.prod.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdPending})
+	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "opened")
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatalf("the staging write never happened: v0.1.0 %+v v0.1.1 %+v",
+			s.state.Get("v0.1.0"), s.state.Get("v0.1.1"))
+	}
+	if st := s.state.Get("v0.1.0"); st.Phase != PhaseProdPending {
+		t.Fatalf("a staging write superseded an older release past staging: %+v", st)
+	}
+	if mr := s.gl.mrByTitle("Promote v0.1.0 to production"); mr == nil || mr.State != "opened" {
+		t.Fatalf("v0.1.0's production merge request must stay open: %+v", mr)
 	}
 }

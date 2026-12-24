@@ -35,7 +35,9 @@ itself: staging was green for the release that broke production too. It
 ends with a reviewed one-line pull request (`unhold_production: <tag>` in
 the config), effective only once that named release — strictly newer than
 the one that broke production — is green on staging. The line works once.
-Nothing is ever rolled back.
+Nothing is ever rolled back. When the release the unhold line names stays
+slow, the promoter does not go back to an older held release: a person
+decides — get that merge request merged, or name a newer release.
 
 Every step is idempotent: state persists atomically per release phase, merge
 requests are found by title before being created, and a restart never
