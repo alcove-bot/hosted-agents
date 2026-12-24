@@ -1,0 +1,44 @@
+# Example promoter config. Keys are flat key:value lines; unknown and
+# duplicate keys are errors. The real values (health URLs, project paths)
+# live only in the pod's config, never in this public repo.
+
+github_repo: alcove-ai/alcove
+github_api: https://api.github.com
+gitlab_api: https://gitlab.example/api/v4
+upstream_project: service/app-interface
+fork_project: fork/app-interface
+upstream_branch: master
+deploy_file: data/services/pulp/deploy-alcove.yml
+
+# Namespace basenames pick the target block in the deploy file.
+staging_namespace: example-stage.yml
+production_namespace: example-prod.yml
+
+# Bridge /api/v1/health endpoints. Unauthenticated on purpose: the promoter
+# holds no Bridge credentials.
+staging_health_url: https://staging.example/api/v1/health
+production_health_url: https://production.example/api/v1/health
+
+# Runs from the product repo at the release tag with ALCOVE_TARGET_URL and
+# ALCOVE_EXPECTED_VERSION in the environment.
+suite_command: ./staging-tests/run.sh
+
+state_file: /var/lib/promoter/state.json
+
+# Timing. The MR timeout also bounds waiting for the tag's required checks.
+poll_interval: 30s
+health_timeout: 10m
+health_poll_interval: 15s
+mr_timeout: 30m
+mr_poll_interval: 30s
+
+# True only until the first real production deploy is approved; then the line
+# is removed and production promotions run on their own.
+hold_production: true
+
+# A hold set by a production failure never lifts by itself: staging was green
+# for the release that broke production too. It ends with this reviewed
+# one-line pull request, naming the release that may lift it, and it takes
+# effect only once that release is green on staging. Remove the line after it
+# has done its job (leaving it is harmless: it names one release).
+# unhold_production: v0.0.0

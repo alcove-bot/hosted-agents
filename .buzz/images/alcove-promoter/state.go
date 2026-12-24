@@ -1,0 +1,82 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Release phases, in order. A release is only skipped when its phase is
+// done or stopped; everything else is re-derived or re-run on restart.
+const (
+	PhaseNew         = ""             // seen for the first time
+	PhaseStagingMR   = "staging_mr"   // staging MR open or merging
+	PhaseStagingUp   = "staging_up"   // staging reports the new version
+	PhaseProdPending = "prod_pending" // staging tests passed, production not done
+	PhaseProdHold    = "prod_hold"    // waiting behind the production hold
+	PhaseDone        = "done"         // production healthy on the new version
+	PhaseStopped     = "stopped"      // staging failure: this release is over for good
+)
+
+type ReleaseState struct {
+	Phase string `json:"phase"`
+	Note  string `json:"note,omitempty"`
+}
+
+// State is everything the promoter persists. Written atomically after every
+// phase transition, so a restart loses at most the transition it died in,
+// and every step is idempotent (MRs are found by title before being created,
+// tests always re-run, health is re-polled).
+type State struct {
+	Releases map[string]ReleaseState `json:"releases"`
+	// ProductionHold is set when a production deploy came up unhealthy;
+	// HoldTag is the release it happened on. The hold never lifts by
+	// itself: staging was green for the release that broke production too.
+	// It lifts only by the reviewed one-line pull request
+	// (unhold_production: <tag>), once that release is green on staging.
+	// Nothing rolls back.
+	ProductionHold bool   `json:"production_hold"`
+	HoldTag        string `json:"hold_tag,omitempty"`
+}
+
+func LoadState(path string) (State, error) {
+	st := State{Releases: map[string]ReleaseState{}}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return st, fmt.Errorf("state %s: %w", path, err)
+	}
+	if st.Releases == nil {
+		st.Releases = map[string]ReleaseState{}
+	}
+	return st, nil
+}
+
+func (st *State) Save(path string) error {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (st *State) Get(tag string) ReleaseState {
+	return st.Releases[tag]
+}
+
+func (st *State) Set(tag string, rs ReleaseState) {
+	st.Releases[tag] = rs
+}
