@@ -316,6 +316,26 @@ func newFakeGL(t *testing.T) *fakeGL {
 			f.MRs = append(f.MRs, mr)
 			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
 				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+		// MR close, on the upstream project
+		case strings.Contains(path, "/merge_requests/") && r.Method == http.MethodPut:
+			var iid int
+			fmt.Sscanf(mrPath(path), "/merge_requests/%d", &iid)
+			mr := f.mrByIIDLocked(iid)
+			if mr == nil {
+				w.WriteHeader(404)
+				return
+			}
+			var body struct {
+				StateEvent string `json:"state_event"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			if body.StateEvent != "close" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, "only state_event=close is supported")
+				return
+			}
+			mr.State = "closed"
+			fmt.Fprint(w, `{}`)
 		// one MR: notes listing, note posting, changes, poll state
 		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/notes"):
 			var iid int

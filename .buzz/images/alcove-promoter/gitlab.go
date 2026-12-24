@@ -354,6 +354,27 @@ func (g *GitLabClient) note(iid int, body string) error {
 	return nil
 }
 
+// closeMR closes an open merge request: a release that is superseded or
+// stopped must never leave an open promotion MR behind, because it already
+// carries /lgtm and the self-service merge bot can land it later and
+// downgrade the target.
+func (g *GitLabClient) closeMR(iid int) error {
+	if g.DryRun {
+		g.logf("DRY: would close MR !%d", iid)
+		return nil
+	}
+	payload := map[string]any{"state_event": "close"}
+	code, err := g.do(http.MethodPut,
+		fmt.Sprintf("/projects/%s/merge_requests/%d", encPath(g.Upstream), iid), payload, nil)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("close MR !%d: HTTP %d", iid, code)
+	}
+	return nil
+}
+
 // getMR fetches one merge request's current state.
 func (g *GitLabClient) getMR(iid int) (*mrInfo, error) {
 	var mr mrInfo
@@ -426,6 +447,40 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		return "", fmt.Errorf("expected 4 edits in target %s, made %d: deploy file layout changed?", namespace, changed)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// CurrentTargetImageTag reads the version the target block pins in
+// BRIDGE_IMAGE_TAG (without the v). ok is false when the target is not in
+// the file or carries no tag: while the ref is still "main" it says nothing
+// about the version, and BRIDGE_IMAGE_TAG is what does.
+func CurrentTargetImageTag(content, namespace string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	start := -1
+	for i, ln := range lines {
+		last := lastField(ln)
+		if last != "" && strings.HasSuffix(last, "/namespaces/"+namespace) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "- ") && indentOf(lines[i]) <= indentOf(lines[start]) {
+			end = i
+			break
+		}
+	}
+	for i := start + 1; i < end; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if v, ok := strings.CutPrefix(trimmed, "BRIDGE_IMAGE_TAG:"); ok {
+			return strings.Trim(strings.TrimSpace(v), `"`), true
+		}
+	}
+	return "", false
 }
 
 // CurrentTargetRef reads the ref the named target block pins now: "main"

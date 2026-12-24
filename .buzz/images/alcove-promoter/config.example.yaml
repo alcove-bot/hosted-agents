@@ -40,6 +40,11 @@ mr_poll_interval: 30s
 # building the images (the release page appears before they exist).
 release_run_timeout: 60m
 
+# Releases at or below this tag are ignored completely: a first start must
+# not grind through dozens of old releases that predate the functional
+# checks. The promoter's history starts here.
+start_after: v0.63.5
+
 # True only until the first real production deploy is approved; then the line
 # is removed and production promotions run on their own.
 hold_production: true

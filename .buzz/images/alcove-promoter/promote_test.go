@@ -840,3 +840,206 @@ func TestBC_G_RehearseNewest(t *testing.T) {
 		t.Fatalf("%v", l[:1])
 	}
 }
+
+// The round-5 tests: a first start that must not grind through old
+// releases, a health endpoint that cannot be read, a rehearsal under the
+// first-deploy hold, an already-pinned target, open merge requests closed
+// when a release is superseded, slow steps that keep the release, and
+// start_after fencing off history.
+
+func seedMR(s *stack, iid int, title, branch, state string) {
+	s.gl.mu.Lock()
+	s.gl.MRs = append(s.gl.MRs, &glMR{
+		IID: iid, Title: title, State: state, SourceBranch: branch,
+		Author: "bot", Files: []string{"data/deploy.yml"},
+	})
+	s.gl.mu.Unlock()
+}
+
+func TestBC2_FirstStartOldRelease(t *testing.T) {
+	// v0.1.0 predates the functional checks; staging already runs v0.1.1.
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.gh.mu.Lock()
+	s.gh.Checks = s.gh.Checks[:1]
+	s.gh.mu.Unlock()
+	s.p.Tick()
+	if st := s.state.Get("v0.1.0"); st.Phase != PhaseSuperseded {
+		t.Fatalf("%+v statuses=%v", st, s.gh.statuses())
+	}
+}
+
+func TestBC2_HealthDown(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.staging.mu.Lock()
+	s.staging.Code = 503
+	s.staging.mu.Unlock()
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.0 to staging") != nil {
+		t.Fatalf("health unreadable, opened %v", s.gl.titles())
+	}
+	// Unreadable health is retried, not a stop or a supersede.
+	if ph := s.phase("v0.1.0"); ph == PhaseStopped || ph == PhaseSuperseded {
+		t.Fatalf("health unreadable must not end the release, got %q", ph)
+	}
+}
+
+func TestBC2_RehearseWithHoldConfig(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.HoldProduction = true })
+	if err := s.p.Rehearse(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBC2_AlreadyPinned(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	s.gl.RawFile = deployFileStagingBumped
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.0 to staging") != nil {
+		t.Fatal("opened an MR with an empty diff")
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseDone {
+		t.Fatalf("an already-pinned target must still finish, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+}
+
+func TestBC2_FoundMRStagingDowngradeClosed(t *testing.T) {
+	// v0.1.0 sits in staging_mr with its MR open; staging already runs
+	// v0.1.1. One tick: superseded, and the open MR is closed, because it
+	// carries /lgtm and the merge bot could land it.
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	seedMR(s, 1, "Promote v0.1.0 to staging", "alcove-v0.1.0-staging", "opened")
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStagingMR})
+	s.state.Save(s.cfg.StateFile)
+	s.reload()
+	s.p.Tick()
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("want superseded, got %q (note %q)", ph, s.state.Get("v0.1.0").Note)
+	}
+	mr := s.gl.mrByTitle("Promote v0.1.0 to staging")
+	if mr == nil || mr.State != "closed" {
+		t.Fatalf("the open staging MR must be closed, got %+v", mr)
+	}
+}
+
+func TestBC2_FoundMRProductionDowngradeClosed(t *testing.T) {
+	// Same rule on the found production MR: production already runs v0.1.1.
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "opened")
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdPending})
+	s.state.Save(s.cfg.StateFile)
+	s.reload()
+	s.p.Tick()
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("want superseded, got %q (note %q)", ph, s.state.Get("v0.1.0").Note)
+	}
+	mr := s.gl.mrByTitle("Promote v0.1.0 to production")
+	if mr == nil || mr.State != "closed" {
+		t.Fatalf("the open production MR must be closed, got %+v", mr)
+	}
+}
+
+func TestBC2_SlowMRKeepsRelease(t *testing.T) {
+	// The merge bot never merges: after the timeout the release keeps its
+	// place, one slow wake goes out, and no second wake follows.
+	s := newStack(t, "v0.1.0", nil) // no MergeTitles: the MR stays open
+	s.p.Tick()
+	if ph := s.phase("v0.1.0"); ph == PhaseStopped || ph == PhaseSuperseded {
+		t.Fatalf("a slow MR must not end the release, got %q", ph)
+	}
+	slow := 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "PROMOTER slow") {
+			slow++
+		}
+	}
+	if slow != 1 {
+		t.Fatalf("want exactly one slow wake, got %d: %v", slow, s.gh.statuses())
+	}
+	s.p.Tick()
+	slow = 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "PROMOTER slow") {
+			slow++
+		}
+	}
+	if slow != 1 {
+		t.Fatalf("the slow wake must not repeat every tick, got %d", slow)
+	}
+}
+
+func TestBC2_ClosedMRStops(t *testing.T) {
+	// Someone closed the merge request: a decision, not a delay.
+	s := newStack(t, "v0.1.0", nil)
+	seedMR(s, 1, "Promote v0.1.0 to staging", "alcove-v0.1.0-staging", "closed")
+	s.p.Tick()
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("a closed MR must stop the release, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+}
+
+func TestBC2_SlowReleaseRunKeepsRelease(t *testing.T) {
+	// The release run is still building: slow, not failed.
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	s.gh.mu.Lock()
+	s.gh.ReleaseRunStatus = "in_progress"
+	s.gh.mu.Unlock()
+	s.p.Tick()
+	if ph := s.phase("v0.1.0"); ph == PhaseStopped || ph == PhaseSuperseded {
+		t.Fatalf("a slow release run must not end the release, got %q", ph)
+	}
+	slow := 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "PROMOTER slow") {
+			slow++
+		}
+	}
+	if slow != 1 {
+		t.Fatalf("want exactly one slow wake, got %d: %v", slow, s.gh.statuses())
+	}
+}
+
+func TestBC2_FailedReleaseRunStops(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	s.gh.mu.Lock()
+	s.gh.ReleaseRunStatus = "completed"
+	s.gh.ReleaseRunConclusion = "failure"
+	s.gh.mu.Unlock()
+	s.p.Tick()
+	st := s.state.Get("v0.1.0")
+	if st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "release_run_not_done") {
+		t.Fatalf("a failed release run must stop the release, got %+v", st)
+	}
+}
+
+func TestBC2_StartAfterIgnoresOlder(t *testing.T) {
+	// Releases at or below start_after are ignored completely: no state,
+	// no merge request, no wait.
+	s := newStack(t, "v0.1.1", func(c *Config) { c.StartAfter = "v0.1.0" })
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.1"); ph != PhaseDone {
+		t.Fatalf("v0.1.1 must still promote, got %q", ph)
+	}
+	if st := s.state.Get("v0.1.0"); st.Phase != "" {
+		t.Fatalf("v0.1.0 must be ignored completely, got %+v", st)
+	}
+	for _, title := range s.gl.titles() {
+		if strings.Contains(title, "v0.1.0") {
+			t.Fatalf("ignored release opened %q", title)
+		}
+	}
+}

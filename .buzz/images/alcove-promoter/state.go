@@ -31,6 +31,10 @@ type ReleaseState struct {
 	// holds) and alcove-dev is woken, instead of failing silently in the
 	// pod log forever.
 	FailCount int `json:"fail_count,omitempty"`
+	// SlowWarned records that the one-time slow wake for this release has
+	// been posted: slow is not failed, and the nudge must not repeat every
+	// tick.
+	SlowWarned bool `json:"slow_warned,omitempty"`
 	// LastError is the most recent tick error, for the person reading the
 	// state file. Detail lives here and in the pod log, never in a status.
 	LastError string `json:"last_error,omitempty"`
@@ -112,15 +116,21 @@ func (st *State) Set(tag string, rs ReleaseState) {
 	st.Releases[tag] = rs
 }
 
-// releasesOlderThan lists the tracked releases older than tag that are still
-// waiting on production: once tag ships, promoting any of them would be a
-// downgrade, so they are superseded instead.
+// releasesOlderThan lists the tracked releases older than tag that are not
+// finished (done, stopped or already superseded): once tag ships, promoting
+// any of them would be a downgrade, so they are superseded instead —
+// wherever they stopped, including with a staging merge request still open.
 func (st *State) releasesOlderThan(tag string) []string {
 	var out []string
 	for t, rs := range st.Releases {
-		if newerTag(tag, t) && (rs.Phase == PhaseProdPending || rs.Phase == PhaseProdHold) {
-			out = append(out, t)
+		if !newerTag(tag, t) {
+			continue
 		}
+		switch rs.Phase {
+		case PhaseDone, PhaseStopped, PhaseSuperseded, "":
+			continue
+		}
+		out = append(out, t)
 	}
 	sort.Strings(out)
 	return out

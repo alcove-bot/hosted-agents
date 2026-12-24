@@ -50,6 +50,11 @@ type Config struct {
 	// by a production failure, once that release is green on staging. A hold
 	// never lifts by itself.
 	UnholdProduction string
+	// start_after: releases at or below this tag are ignored completely.
+	// A first start must not grind through dozens of old releases — half an
+	// hour of check-waiting each — that predate the functional checks; the
+	// promoter starts its history here.
+	StartAfter string
 }
 
 func defaultConfig() Config {
@@ -137,6 +142,11 @@ func LoadConfig(path string) (Config, error) {
 			cfg.HoldProduction, perr = strconv.ParseBool(val)
 		case "unhold_production":
 			cfg.UnholdProduction = val
+		case "start_after":
+			if !strings.HasPrefix(val, "v") {
+				return cfg, fmt.Errorf("config %s:%d: start_after must be a v-tag, got %q", path, i+1, val)
+			}
+			cfg.StartAfter = val
 		default:
 			return cfg, fmt.Errorf("config %s:%d: unknown key %q", path, i+1, key)
 		}
@@ -158,6 +168,7 @@ func LoadConfig(path string) (Config, error) {
 		{"production_health_url", cfg.ProductionHealthURL},
 		{"suite_command", cfg.SuiteCommand},
 		{"state_file", cfg.StateFile},
+		{"start_after", cfg.StartAfter},
 	} {
 		if req.val == "" {
 			return cfg, fmt.Errorf("config %s: missing required key %q", path, req.key)

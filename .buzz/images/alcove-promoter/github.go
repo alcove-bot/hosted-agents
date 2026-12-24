@@ -292,10 +292,13 @@ func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) e
 			}
 		}
 		if time.Now().After(deadline) {
+			// Slow, not failed: the run has not been dispatched yet (the
+			// stranded-tag case) or is still building. The release keeps
+			// its place; the caller nudges once and keeps waiting.
 			if !seen {
-				return fmt.Errorf("no release workflow run for %s after %s", tag, timeout)
+				return fmt.Errorf("%w: no release workflow run for %s after %s", errSlow, tag, timeout)
 			}
-			return fmt.Errorf("release run for %s still not done after %s", tag, timeout)
+			return fmt.Errorf("%w: release run for %s still not done after %s", errSlow, tag, timeout)
 		}
 		time.Sleep(poll)
 	}
