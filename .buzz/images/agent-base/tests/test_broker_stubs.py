@@ -758,12 +758,12 @@ class ForwardingTest(unittest.TestCase):
             # What the agents use still passes: the screening runs before
             # the token read, which fails here (no mount) with exit 3.
             for argv in (
-                ["pulp-prod", "get", "routes", "-o", "wide"],
-                ["pulp-prod", "get", "routes", "-ojsonpath={.items}"],
-                ["pulp-prod", "get", "routes", "-o", "name"],
-                ["pulp-prod", "get", "routes",
+                ["pulp-prod", "get", "svc", "-o", "wide"],
+                ["pulp-prod", "get", "svc", "-ojsonpath={.items}"],
+                ["pulp-prod", "get", "svc", "-o", "name"],
+                ["pulp-prod", "get", "svc",
                  "-o", "custom-columns=HOST:.spec.host"],
-                ["pulp-prod", "get", "routes", "-o", "go-template=x"],
+                ["pulp-prod", "get", "svc", "-o", "go-template=x"],
                 ["pulp-prod", "get", "pods", "-l", "app=x", "-n", "pulp-prod"],
                 ["pulp-prod", "get", "pods", "-A", "--no-headers"],
                 ["pulp-prod", "describe", "pod", "x", "-l", "app=x",
