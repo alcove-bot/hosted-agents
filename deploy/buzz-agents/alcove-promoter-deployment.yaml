@@ -58,13 +58,14 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.2.0 (6aa3ff56, PR 138 at f7f79a0), registry digest. Pinned by
-        # digest, never a tag. This build carries the split config loader,
-        # the single-pass rehearsal that waits for SIGTERM, the explicit
-        # -write mode (no flag refuses to start) and the non-dumpable
-        # process, and the Containerfile has no CMD, so the args line below
-        # is the only way the promoter starts.
-        image: ghcr.io/pulp/alcove-promoter@sha256:b0a661d14094a2c53a41c5e64d6eb277d4b107333d44997dbf61646bae5b1d3d
+        # v0.3.0 (94a0aa8, PR 140 at dbfff4b), registry digest. Pinned by
+        # digest, never a tag. On top of v0.2.0's split config loader,
+        # single-pass rehearsal, explicit -write and non-dumpable process,
+        # this build bakes Red Hat's internal root CA into the system trust
+        # store (its GitLab calls must trust the internal chain) and a
+        # rehearsal passes over a release tag that predates the staging
+        # suite, printing ASSUMED; a real run still fails on it.
+        image: ghcr.io/pulp/alcove-promoter@sha256:f2609d9275e9411492f66e53eebb941c24f39f2a9f1b0b8b4be4a2ce60a13571
         imagePullPolicy: IfNotPresent
         args: ["-rehearse"]
         securityContext:
