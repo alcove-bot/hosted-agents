@@ -262,6 +262,18 @@ class TestROWrappers(unittest.TestCase):
                 ((cluster, "get", "Pods", "-o", "yaml"), "capitalized"),
                 ((cluster, "get", "pods.v1.", "-o", "yaml"), "version suffix"),
                 ((cluster, "get", "deployments.apps", "-o", "json"), "group suffix"),
+                # staff f37b09d9, 2026-12-24: a dotted type name is refused
+                # outright, so no other API group can borrow a safe name
+                # (get services.serving.knative.dev carried a pod template).
+                ((cluster, "get", "services.serving.knative.dev", "-o", "yaml"), "dotted name borrowing a safe type"),
+                ((cluster, "get", "services.serving.knative.dev/x", "-o", "yaml"), "dotted slash form"),
+                ((cluster, "get", "services,services.serving.knative.dev", "-o", "yaml"), "dotted name inside a comma list"),
+                ((cluster, "get", "horizontalpodautoscalers.autoscaling", "-o", "json"), "dotted safe type with a group"),
+                # routes are off the safe list: spec.tls.key can hold the
+                # route's private TLS key (staff f37b09d9, 2026-12-24).
+                ((cluster, "get", "routes", "-o", "yaml"), "routes off the safe list"),
+                ((cluster, "get", "route", "-o", "json"), "route off the safe list"),
+                ((cluster, "get", "routes", "-o", "jsonpath={.items}"), "routes jsonpath"),
                 ((cluster, "get", "rs", "-o", "json"), "replicaset alias"),
                 ((cluster, "get", "all", "-o", "yaml"), "all"),
                 ((cluster, "get", "replicationcontrollers", "-o", "yaml"), "long spelling"),
@@ -281,7 +293,7 @@ class TestROWrappers(unittest.TestCase):
                 ((cluster, "get", "svc", "-o", "json"), "svc json"),
                 ((cluster, "get", "svc", "mysvc", "-o", "yaml"), "name after a safe type"),
                 ((cluster, "get", "svc/x", "-o", "yaml"), "slash form"),
-                ((cluster, "get", "routes", "-o", "jsonpath={.items}"), "routes jsonpath"),
+                ((cluster, "get", "svc", "my.name", "-o", "yaml"), "dotted resource name after a safe type"),
                 ((cluster, "get", "endpoints", "-o", "custom-columns=NAME:.metadata.name"), "endpoints custom-columns"),
                 ((cluster, "get", "pvc", "-o", "json"), "pvc json"),
                 ((cluster, "get", "hpa", "-o", "yaml"), "hpa yaml"),

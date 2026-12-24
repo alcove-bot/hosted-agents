@@ -74,8 +74,10 @@ shift 2
 # list of types that carry no pod template and no secret data; every other
 # type gets the table outputs (default, wide, name) only. Every positional is
 # checked: comparison is lower case, comma lists are checked part by part,
-# the type is the word before a slash (svc/x), and a version or group suffix
-# is stripped (pods.v1., deployments.apps). A bare word after a type that
+# the type is the word before a slash (svc/x), and a dotted type name
+# (services.serving.knative.dev, pods.v1., horizontalpodautoscalers.autoscaling)
+# is refused outright, so no other API group can borrow a safe name by suffix
+# (staff f37b09d9). A bare word after a type that
 # matches no known type spelling is a resource name; anything unrecognized in
 # the type position is refused the structured formats. describe output has
 # its Environment values redacted on the way out instead (below).
@@ -137,11 +139,14 @@ out_ok() {
 }
 
 # The structured-output safe types (staff f37b09d9): no pod template, no
-# secret data. Deliberately short; extend it only with types proven to carry
-# neither. configmaps are not on it: ours may hold credentials.
+# secret data, no private key material. Deliberately short; extend it only
+# with types proven to carry none of those. configmaps are not on it: ours
+# may hold credentials. routes are not on it either (staff f37b09d9,
+# 2026-12-24): a route can hold its private TLS key in spec.tls.key, so
+# routes get the table outputs and describe only.
 safe_type() {
   case "$1" in
-    service|services|svc|route|routes|endpoint|endpoints|event|events|ev|persistentvolumeclaim|persistentvolumeclaims|pvc|pvcs|horizontalpodautoscaler|horizontalpodautoscalers|hpa|ingress|ingresses|namespace|namespaces|ns|node|nodes|no|networkpolicy|networkpolicies|netpol|poddisruptionbudget|poddisruptionbudgets|pdb) return 0 ;;
+    service|services|svc|endpoint|endpoints|event|events|ev|persistentvolumeclaim|persistentvolumeclaims|pvc|pvcs|horizontalpodautoscaler|horizontalpodautoscalers|hpa|ingress|ingresses|namespace|namespaces|ns|node|nodes|no|networkpolicy|networkpolicies|netpol|poddisruptionbudget|poddisruptionbudgets|pdb) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -150,7 +155,7 @@ safe_type() {
 # resource name (get svc rs -o yaml).
 known_type() {
   case "$1" in
-    secret|secrets|pod|pods|po|deployment|deployments|deploy|statefulset|statefulsets|sts|daemonset|daemonsets|ds|job|jobs|cronjob|cronjobs|cj|deploymentconfig|deploymentconfigs|dc|replicaset|replicasets|rs|replicationcontroller|replicationcontrollers|rc|controllerrevision|controllerrevisions|configmap|configmaps|cm|serviceaccount|serviceaccounts|sa|role|roles|rolebinding|rolebindings|all) return 0 ;;
+    secret|secrets|pod|pods|po|deployment|deployments|deploy|statefulset|statefulsets|sts|daemonset|daemonsets|ds|job|jobs|cronjob|cronjobs|cj|deploymentconfig|deploymentconfigs|dc|replicaset|replicasets|rs|replicationcontroller|replicationcontrollers|rc|controllerrevision|controllerrevisions|configmap|configmaps|cm|route|routes|serviceaccount|serviceaccounts|sa|role|roles|rolebinding|rolebindings|all) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -231,17 +236,29 @@ if [ "$verb" = "get" ]; then
           # A comma list is all types; every part is checked.
           IFS=',' read -r -a cparts <<< "$pl"
           for t in "${cparts[@]}"; do
-            t="${t%%/*}"; t="${t%%.*}"
+            t="${t%%/*}"
+            case "$t" in *.*) oc_die "get '$t' has a dotted type name; a structured -o needs an undotted type on the structured-output list" ;; esac
+            t="${t%%.*}"
             [ -n "$t" ] || continue
             safe_type "$t" || oc_die "get '$t' is not on the structured-output type list; only -o wide, -o name or no -o is allowed, use describe"
           done
           sawtype=1 ;;
         */*)
           # svc/x: the type is the word before the slash.
-          t="${pl%%/*}"; t="${t%%.*}"
+          t="${pl%%/*}"
+          case "$t" in *.*) oc_die "get '$t' has a dotted type name; a structured -o needs an undotted type on the structured-output list" ;; esac
+          t="${t%%.*}"
           safe_type "$t" || oc_die "get '$t' is not on the structured-output type list; only -o wide, -o name or no -o is allowed, use describe"
           sawtype=1 ;;
         *)
+          case "$pl" in
+            *.*)
+              # In the type position (no safe type seen yet) a dotted name is
+              # refused: services.serving.knative.dev would borrow the safe
+              # name "services" after the suffix strip. After a safe type a
+              # dotted word is a resource name.
+              [ "$sawtype" = 0 ] && oc_die "get '$pl' has a dotted type name; a structured -o needs an undotted type on the structured-output list" ;;
+          esac
           t="${pl%%.*}"
           if safe_type "$t"; then sawtype=1
           elif known_type "$t"; then
