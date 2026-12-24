@@ -218,6 +218,20 @@ class Decide(unittest.TestCase):
         for p in ("pulp_service/app/models.py", ".github/workflows/ci.yml", ".gitignore", "deploy/clowdapp.yaml"):
             self.assertFalse(m.on_buzz_path(p), p)
 
+    def test_unknown_keys_in_change_types_are_an_error(self):
+        # An image older than a config that grew a key must refuse the whole config, not ignore the key
+        # (Brian's Claude, staff d95a62cc, 2026-12-24). The live config must keep loading, and each kind of
+        # unknown key must raise.
+        m.load_types(repo_file(".buzz/config/merge-bot/change-types.yaml"))
+        good = "types:\n- name: t\n  paths: [.buzz/**]\n  review: {roles: [brian], count: 2, one_of: [cos-rh]}\n"
+        m.load_types(good)
+        for bad in ["new_top_level: [x]\n" + good,
+                    good.replace("paths:", "extra: y\n  paths:"),
+                    good.replace("roles: [brian],", "roles: [brian], extra: y,"),
+                    good.replace("review: {roles: [brian], count: 2, one_of: [cos-rh]}", "review: [not a mapping]")]:
+            with self.assertRaises(ValueError):
+                m.load_types(bad)
+
     def test_every_change_type_path_is_a_buzz_path(self):
         # The bot's scope and its config's must agree (staff 9446c9af, 2026-12-18): a path change-types.yaml types
         # that BUZZ_PATHS misses makes the bot skip those pull requests silently. Every pattern, read as a path,
