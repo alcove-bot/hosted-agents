@@ -9,14 +9,20 @@
 # silently. Mirrors agent-entrypoint's own setup. Call only once the definition
 # is present (after buzz-acp is up, or at shutdown); returns non-zero if the key
 # or definition is missing so the caller can log and skip. The key value is read
-# from the mounted file straight into the variable and never printed.
+# from the mounted file straight into the variable and never printed. The nsec
+# reaches these helpers either way the pod provides it, mirroring agent-entrypoint:
+# from the mounted Secret file (the pre-broker pods), or already exported as
+# BUZZ_PRIVATE_KEY by a secretKeyRef env (the secret-broker split, where the
+# session container mounts no credential Secret; the preStop exec and the
+# staff-entrypoint fork both inherit the container env).
 _agent_runtime_env() {
   local state def_dir sec
   state=${AGENT_STATE_DIR:-/state}
   def_dir=$state/definition/.buzz/agents/${AGENT_SLUG:?}
   sec=${AGENT_SECRET_DIR:-/run/secrets/agent}
   if [ -s "$sec/nsec" ]; then export BUZZ_PRIVATE_KEY="$(cat "$sec/nsec")"
-  else echo "agent-runtime-env: nsec missing" >&2; return 1; fi
+  elif [ -n "${BUZZ_PRIVATE_KEY:-}" ]; then :
+  else echo "agent-runtime-env: nsec missing and BUZZ_PRIVATE_KEY unset" >&2; return 1; fi
   [ -f "$def_dir/agent.yaml" ] || { echo "agent-runtime-env: no definition at $def_dir" >&2; return 1; }
   eval "$(definition-env "$def_dir/agent.yaml")" || { echo "agent-runtime-env: definition-env failed" >&2; return 1; }
   if [ -s "$def_dir/auth-tag" ]; then export BUZZ_AUTH_TAG="$(tr -d '\n' < "$def_dir/auth-tag")"
