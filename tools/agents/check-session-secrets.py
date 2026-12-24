@@ -7,7 +7,10 @@ phase 2 pair of secretKeyRef env vars: BUZZ_PRIVATE_KEY from agent-<slug>/nsec
 and ANTHROPIC_API_KEY from maas/token. Every other credential lives in the
 secret-broker sidecar, which serves the allowlisted wrappers on
 127.0.0.1:8787. The transcripts sidecar keeps its own mounts; only the
-container named `agent` (the session) is checked.
+container named `agent` (the session) is checked. A Secret also reaches a
+container through envFrom, projected volumes and init containers, so those
+fail too: no deployment uses them today (verified 2026-12-24), and the
+checker must stay ahead of the next edit that does.
 
 Red on a deployment whose session still mounts a Secret, green once the
 mounts move to the sidecar. Verified both ways when first authored.
@@ -38,23 +41,39 @@ def session_violations(path):
     slug = name.removeprefix("buzz-agent-")
     template = doc["spec"]["template"]["spec"]
     volumes = {v["name"]: v for v in template.get("volumes", [])}
+    allowed = allowed_refs(slug)
+
+    def container_violations(container, label):
+        out = []
+        for m in container.get("volumeMounts", []):
+            vol = volumes.get(m["name"], {})
+            if "secret" in vol:
+                out.append(f"{name}: {label} mounts Secret volume {m['name']} "
+                           f"({vol['secret'].get('secretName')}) at {m['mountPath']}")
+            for src in vol.get("projected", {}).get("sources", []):
+                if "secret" in src:
+                    out.append(f"{name}: {label} mounts projected Secret "
+                               f"{src['secret'].get('name')} in volume {m['name']} "
+                               f"at {m['mountPath']}")
+        for env in container.get("env", []):
+            ref = env.get("valueFrom", {}).get("secretKeyRef")
+            if ref and (env["name"], ref["name"], ref.get("key")) not in {
+                    (k, v[0], v[1]) for k, v in allowed.items()}:
+                out.append(f"{name}: {label} env {env['name']} uses secretKeyRef "
+                           f"{ref['name']}/{ref.get('key')} outside the phase 2 pair")
+        for env_from in container.get("envFrom", []):
+            ref = env_from.get("secretRef")
+            if ref:
+                out.append(f"{name}: {label} envFrom pulls every key of Secret "
+                           f"{ref.get('name')}")
+        return out
+
     session = next((c for c in template["containers"] if c["name"] == "agent"), None)
     if session is None:
         return slug, [f"{name}: no container named 'agent'"]
-
-    out = []
-    for m in session.get("volumeMounts", []):
-        vol = volumes.get(m["name"], {})
-        if "secret" in vol:
-            out.append(f"{name}: session mounts Secret volume {m['name']} "
-                       f"({vol['secret'].get('secretName')}) at {m['mountPath']}")
-    allowed = allowed_refs(slug)
-    for env in session.get("env", []):
-        ref = env.get("valueFrom", {}).get("secretKeyRef")
-        if ref and (env["name"], ref["name"], ref.get("key")) not in {
-            (k, v[0], v[1]) for k, v in allowed.items()}:
-            out.append(f"{name}: session env {env['name']} uses secretKeyRef "
-                       f"{ref['name']}/{ref.get('key')} outside the phase 2 pair")
+    out = container_violations(session, "session")
+    for init in template.get("initContainers", []):
+        out += container_violations(init, f"init container {init['name']}")
     return slug, out
 
 
