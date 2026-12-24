@@ -246,6 +246,53 @@ class TestROWrappers(unittest.TestCase):
         self.assertIn("verb=get args=secret", proc.stdout)
         self.assertIn("NS=pulp-prod", proc.stdout)
 
+    def test_oc_ro_structured_output_type_allowlist(self):
+        # staff f37b09d9: the structured -o formats run only for the safe
+        # types (no pod template, no secret data); everything else gets the
+        # table outputs. All three copies, and every bypass shape Brian's
+        # Claude listed: comma lists, a second object, and the other
+        # spellings.
+        for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
+            cluster = "pulp-stage-rosa" if image == "buzz-agent-alcove-dev" else "pulp-prod"
+            for args, why in (
+                ((cluster, "get", "pods,services", "-o", "yaml"), "comma list, dangerous part"),
+                ((cluster, "get", "services,pods", "-o", "yaml"), "comma list, dangerous part second"),
+                ((cluster, "get", "svc/x", "pod/y", "-o", "yaml"), "second object by slash"),
+                ((cluster, "get", "svc", "pods", "-o", "yaml"), "second type spelled out"),
+                ((cluster, "get", "Pods", "-o", "yaml"), "capitalized"),
+                ((cluster, "get", "pods.v1.", "-o", "yaml"), "version suffix"),
+                ((cluster, "get", "deployments.apps", "-o", "json"), "group suffix"),
+                ((cluster, "get", "rs", "-o", "json"), "replicaset alias"),
+                ((cluster, "get", "all", "-o", "yaml"), "all"),
+                ((cluster, "get", "replicationcontrollers", "-o", "yaml"), "long spelling"),
+                ((cluster, "get", "controllerrevisions", "-o", "json"), "controllerrevisions"),
+                ((cluster, "get", "po", "-o", "json"), "pod alias"),
+                ((cluster, "get", "secret", "x", "-o", "json"), "secrets stay refused"),
+                ((cluster, "get", "configmap", "-o", "yaml"), "configmaps stay table-only"),
+                ((cluster, "get", "configmaps", "-o", "json"), "configmaps plural"),
+                ((cluster, "get", "somecrd", "-o", "yaml"), "unknown word in the type position"),
+                ((cluster, "get", "-o", "json"), "no type at all"),
+            ):
+                with self.subTest(image=image, why=why):
+                    proc = self.oc(*args, image=image)
+                    self.assertEqual(proc.returncode, 2, f"{args}: {proc.stderr}")
+            for args, why in (
+                ((cluster, "get", "services", "-o", "yaml"), "services yaml"),
+                ((cluster, "get", "svc", "-o", "json"), "svc json"),
+                ((cluster, "get", "svc", "mysvc", "-o", "yaml"), "name after a safe type"),
+                ((cluster, "get", "svc/x", "-o", "yaml"), "slash form"),
+                ((cluster, "get", "routes", "-o", "jsonpath={.items}"), "routes jsonpath"),
+                ((cluster, "get", "endpoints", "-o", "custom-columns=NAME:.metadata.name"), "endpoints custom-columns"),
+                ((cluster, "get", "pvc", "-o", "json"), "pvc json"),
+                ((cluster, "get", "hpa", "-o", "yaml"), "hpa yaml"),
+                ((cluster, "get", "events", "-o", "yaml"), "events yaml"),
+                ((cluster, "get", "pods", "-o", "wide"), "table outputs stay allowed"),
+                ((cluster, "get", "pods", "-o", "name"), "table outputs stay allowed (name)"),
+            ):
+                with self.subTest(image=image, why=why):
+                    proc = self.oc(*args, image=image)
+                    self.assertEqual(proc.returncode, 0, f"{args}: {proc.stderr}")
+
     def test_oc_ro_value_taking_shorthands_still_pass(self):
         # pflag attached values that do not touch the server flag. pods is a
         # workload object, so its -o forms are refused above; namespaces
