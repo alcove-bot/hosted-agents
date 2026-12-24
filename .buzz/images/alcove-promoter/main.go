@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -17,16 +19,51 @@ import (
 // Credentials arrive as environment variables (GITLAB_TOKEN, GH_TOKEN) from
 // single-key Secret mounts; nothing else is standing.
 
+// prSetDumpable is the prctl option that marks the process non-dumpable:
+// the process environment then denies reads even from the same user, so the
+// staging suite the promoter spawns can never reach its tokens.
+const prSetDumpable = 4
+
+func makeNonDumpable() error {
+	if _, _, errno := syscall.Syscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func main() {
-	config := flag.String("config", "/etc/promoter/config.yaml", "path to the config file")
+	// Before anything else: the suite runs as the same user, and without
+	// this it could read this process's environment, tokens included.
+	if err := makeNonDumpable(); err != nil {
+		log.Fatalf("non-dumpable: %v", err)
+	}
+	config := flag.String("config", "", "path to a config file (only when PROMOTER_CONFIG/PROMOTER_INTERNAL are unset)")
 	once := flag.Bool("once", false, "process the latest release once and exit")
 	rehearse := flag.Bool("rehearse", false,
-		"do every read against the real endpoints and print every write (with the deploy file diff) without performing any; exits 0 only if the whole pass succeeds")
+		"do every read against the real endpoints and print every write (with the deploy file diff) without performing any; prints the verdict and waits for SIGTERM")
 	flag.Parse()
 
-	cfg, err := LoadConfig(*config)
-	if err != nil {
-		log.Fatalf("config: %v", err)
+	// The configuration is split by who reviews it: PROMOTER_CONFIG (the
+	// public part, straight from the manifest, one reviewed pull request
+	// and one pod restart) and PROMOTER_INTERNAL (the four install keys,
+	// from a single-key Secret mount). The -config file is the one-file
+	// form for running by hand.
+	var cfg Config
+	if os.Getenv("PROMOTER_CONFIG") != "" || os.Getenv("PROMOTER_INTERNAL") != "" {
+		var err error
+		cfg, err = LoadEnvConfig()
+		if err != nil {
+			log.Fatalf("config: %v", err)
+		}
+	} else {
+		if *config == "" {
+			log.Fatal("config: set PROMOTER_CONFIG and PROMOTER_INTERNAL, or pass -config")
+		}
+		var err error
+		cfg, err = LoadConfig(*config)
+		if err != nil {
+			log.Fatalf("config: %v", err)
+		}
 	}
 	st, err := LoadState(cfg.StateFile)
 	if err != nil {
@@ -63,10 +100,11 @@ func main() {
 	}
 
 	if *rehearse {
-		if err := p.Rehearse(); err != nil {
-			log.Fatalf("rehearsal: %v", err)
-		}
-		log.Printf("rehearsal passed: every read answered and every write printed above; the promoter may write for real")
+		// A Deployment restarts a process that exits, so the rehearsal
+		// runs once and then waits: the final line is the verdict, and
+		// the pod stays Running (no crash loop) until the cluster stops
+		// it. The same on a failure.
+		rehearseAndWait(p.Rehearse(), log.Printf)
 		return
 	}
 
@@ -82,4 +120,18 @@ func main() {
 		}
 		time.Sleep(cfg.PollInterval)
 	}
+}
+
+// rehearseAndWait prints the rehearsal's verdict as one clear final line
+// and then blocks until SIGTERM or SIGINT: the same on a failure, so the
+// pod never crash-loops while a person has not read the output yet.
+func rehearseAndWait(err error, logf func(format string, args ...any)) {
+	if err != nil {
+		logf("REHEARSAL FAILED: %v; no write was performed; the promoter stays in rehearsal", err)
+	} else {
+		logf("REHEARSAL PASSED: every read answered and every write printed above; real writes need their own reviewed pull request")
+	}
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, os.Interrupt)
+	<-ch
 }

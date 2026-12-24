@@ -49,6 +49,21 @@ Before the promoter is allowed to write anything on the pod, a rehearsal
 (`-rehearse`) of the current release must pass: every read goes against the
 real GitHub, GitLab, health endpoints and deploy file, every write is
 printed instead (with the full deploy file diff), and nothing is persisted.
+The rehearsal runs once, prints one clear final line (`REHEARSAL PASSED` or
+`REHEARSAL FAILED` with the reason), and then waits for SIGTERM — the same
+on a failure — so the pod stays Running until a person has read the output.
+A Go test holds the deployment manifest to `-rehearse` (and refuses
+`-once`), and the promoter's test workflow runs whenever the manifest
+changes, so turning on real writes means visibly deleting both in one
+reviewed pull request.
+
+Configuration on the pod is split by who reviews it: `PROMOTER_CONFIG`
+holds the public part as one env value in the deployment manifest, and
+`PROMOTER_INTERNAL` holds exactly the four install keys from a single-key
+Secret mount; the loader refuses each part's keys in the other. The
+process is non-dumpable from its first instruction, so the staging suite
+it spawns — same user, clean environment — still cannot read its
+environment where the tokens live.
 
 Credentials: `GH_TOKEN` and `GITLAB_TOKEN` env vars from single-key Secret
 mounts. No Bridge credentials; the health endpoints answer without login.

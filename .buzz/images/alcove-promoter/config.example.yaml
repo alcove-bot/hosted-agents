@@ -1,6 +1,19 @@
 # Example promoter config. Keys are flat key:value lines; unknown and
 # duplicate keys are errors. The real values (health URLs, project paths)
 # live only in the pod's config, never in this public repo.
+#
+# On the pod the config is split in two by who reviews it:
+#   PROMOTER_CONFIG   the public part below (everything except the four
+#                     install keys), one env value in the deployment
+#                     manifest, so a change is one reviewed pull request
+#                     and one pod restart.
+#   PROMOTER_INTERNAL exactly the four keys staging_namespace,
+#                     production_namespace, staging_health_url,
+#                     production_health_url, one env value from a
+#                     single-key Secret mount.
+# The loader refuses the four in PROMOTER_CONFIG and anything else in
+# PROMOTER_INTERNAL, so neither part can quietly grow the other's keys.
+# The one-file form below is for running by hand with -config.
 
 github_repo: alcove-ai/alcove
 github_api: https://api.github.com

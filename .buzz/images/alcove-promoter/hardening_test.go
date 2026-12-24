@@ -1,0 +1,219 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// --- the split config loader ---
+
+const envConfigPublic = `github_repo: alcove-ai/alcove
+gitlab_api: https://gitlab.example/api/v4
+upstream_project: service/app-interface
+fork_project: hosted-pulp/app-interface
+deploy_file: data/services/pulp/deploy-alcove.yml
+suite_command: ./staging-tests/run.sh
+state_file: /var/lib/promoter/state.json
+start_after: v0.63.5
+hold_production: true
+`
+
+const envConfigInternal = `staging_namespace: pulp-stage.example-a.yml
+production_namespace: pulp-stage.example-b.yml
+staging_health_url: https://stage.example/api/v1/health
+production_health_url: https://prod.example/api/v1/health
+`
+
+func TestLoadEnvConfig(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.HoldProduction || cfg.StartAfter != "v0.63.5" {
+		t.Fatalf("public part wrong: %+v", cfg)
+	}
+	if cfg.StagingNamespace != "pulp-stage.example-a.yml" ||
+		cfg.ProductionHealthURL != "https://prod.example/api/v1/health" {
+		t.Fatalf("internal part wrong: %+v", cfg)
+	}
+}
+
+// One of the four install keys in the public part: refused, because the
+// public part is reviewed and the internal part is not, and the split must
+// stay exactly that.
+func TestLoadEnvConfigRefusesInternalKeyInPublic(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"staging_namespace: pulp-stage.example-a.yml\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "staging_namespace") {
+		t.Fatalf("the public part must refuse staging_namespace: %v", err)
+	}
+}
+
+// Anything but the four install keys in the internal part: refused, so the
+// unreviewed part can never quietly grow a hold or start_after line.
+func TestLoadEnvConfigRefusesPublicKeyInInternal(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"hold_production: false\n")
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "hold_production") {
+		t.Fatalf("the internal part must refuse hold_production: %v", err)
+	}
+}
+
+func TestLoadEnvConfigMissingKey(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", strings.Replace(envConfigInternal, "production_health_url: https://prod.example/api/v1/health\n", "", 1))
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "production_health_url") {
+		t.Fatalf("a missing internal key must fail: %v", err)
+	}
+}
+
+func TestLoadEnvConfigNothingSet(t *testing.T) {
+	_, err := LoadEnvConfig()
+	if err == nil {
+		t.Fatal("no environment at all must fail, not fall back to defaults")
+	}
+}
+
+// --- the rehearsal waits for SIGTERM ---
+
+func TestRehearseAndWaitPassesThenWaitsForSignal(t *testing.T) {
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	done := make(chan struct{})
+	go func() {
+		rehearseAndWait(nil, logf)
+		close(done)
+	}()
+	waitForLine(t, &lines, "REHEARSAL PASSED")
+	select {
+	case <-done:
+		t.Fatal("rehearseAndWait returned without a signal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SIGTERM did not end the wait")
+	}
+}
+
+func TestRehearseAndWaitFailsThenWaitsForSignal(t *testing.T) {
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	done := make(chan struct{})
+	go func() {
+		rehearseAndWait(fmt.Errorf("staging health never answered"), logf)
+		close(done)
+	}()
+	waitForLine(t, &lines, "REHEARSAL FAILED")
+	if !strings.Contains(lines[0], "staging health never answered") {
+		t.Fatalf("the verdict must say why it failed: %q", lines[0])
+	}
+	select {
+	case <-done:
+		t.Fatal("rehearseAndWait returned without a signal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SIGTERM did not end the wait")
+	}
+}
+
+func waitForLine(t *testing.T, lines *[]string, want string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		if len(*lines) > 0 {
+			if !strings.Contains((*lines)[0], want) {
+				t.Fatalf("wrong verdict line: %q", (*lines)[0])
+			}
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the verdict line never printed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// --- the non-dumpable process ---
+
+// The child re-runs this test binary and tries to read its parent's
+// environment through the proc filesystem; with the parent non-dumpable
+// that must fail even though both run as the same user.
+func TestNonDumpableHidesEnvironment(t *testing.T) {
+	if os.Getenv("GO_PROMOTER_CHILD") == "1" {
+		childReadEnvironment(t)
+		return
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any process environment regardless of the flag")
+	}
+	if err := makeNonDumpable(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestNonDumpableHidesEnvironment", "-test.v")
+	cmd.Env = append(os.Environ(), "GO_PROMOTER_CHILD=1", "GO_PROMOTER_CANARY=secret-canary")
+	out, err := cmd.CombinedOutput()
+	// The child exits 3 when it managed to read, 0 when denied.
+	if err != nil {
+		t.Fatalf("the child read the parent environment: %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "denied") {
+		t.Fatalf("the child failed for another reason: %s", out)
+	}
+}
+
+func childReadEnvironment(t *testing.T) {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(os.Getppid()) + "/environ")
+	if err == nil {
+		fmt.Printf("child read %d bytes, canary present: %v\n", len(data), strings.Contains(string(data), "secret-canary"))
+		os.Exit(3)
+	}
+	fmt.Printf("denied: %v\n", err)
+	os.Exit(0)
+}
+
+// --- the deployment manifest runs in rehearsal only ---
+
+// The manifest test is the guarantee that the running deployment is in
+// rehearsal: the promoter's own tests run whenever either its code or its
+// manifest changes, so turning on real writes means visibly deleting both
+// the -rehearse argument and this test in one reviewed pull request.
+func TestDeploymentManifestRehearsalOnly(t *testing.T) {
+	const manifest = "../../../deploy/buzz-agents/alcove-promoter-deployment.yaml"
+	data, err := os.ReadFile(manifest)
+	if os.IsNotExist(err) {
+		t.Skip("no promoter deployment manifest on this branch")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(data)
+	if !strings.Contains(s, "-rehearse") {
+		t.Fatal("the promoter deployment must run with -rehearse until real writes are approved")
+	}
+	if strings.Contains(s, "-once") {
+		t.Fatal("the promoter deployment must not run with -once: that performs real writes")
+	}
+}
