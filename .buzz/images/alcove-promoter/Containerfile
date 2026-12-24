@@ -17,5 +17,8 @@ RUN microdnf install -y git-core && microdnf clean all
 # The staging suite clones the product repo at the release tag.
 COPY --from=build /out/promoter /usr/local/bin/promoter
 USER 1000
+# No CMD and no default flags: writing is the explicit -write choice, so a
+# lost or misspelled argument line can never make the promoter write. The
+# deployment manifest must name the mode itself, and a Go test holds it to
+# -rehearse.
 ENTRYPOINT ["promoter"]
-CMD ["-config", "/etc/promoter/config.yaml"]

@@ -3,7 +3,12 @@ on:
   push:
     tags: ['alcove-promoter-v*']
   pull_request:
-    paths: ['.buzz/images/alcove-promoter/**']
+    paths:
+      - '.buzz/images/alcove-promoter/**'
+      # The manifest is tested too: the rehearsal-only assertion in the
+      # promoter's Go tests must run whenever the deployment changes.
+      - 'deploy/buzz-agents/alcove-promoter*'
+      - 'deploy/buzz-agents/alcove-promoter-*' 
   workflow_dispatch:
 
 jobs:

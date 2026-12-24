@@ -74,6 +74,44 @@ func defaultConfig() Config {
 	}
 }
 
+// internalKeys are the four keys that point at the staging and production
+// installs. They are the only keys allowed in PROMOTER_INTERNAL (a
+// secretKeyRef), and the only keys refused in PROMOTER_CONFIG: nobody
+// reviews a Vault write, so hold_production and start_after must always be
+// in the reviewed public part, and the internal part must never grow
+// anything that moves production.
+var internalKeys = map[string]bool{
+	"staging_namespace":     true,
+	"production_namespace":  true,
+	"staging_health_url":    true,
+	"production_health_url": true,
+}
+
+// LoadEnvConfig reads the split configuration: PROMOTER_CONFIG holds the
+// public part straight from the deployment manifest (one reviewed pull
+// request, one pod restart), PROMOTER_INTERNAL the four install keys from a
+// single-key Secret mount. The loader refuses the four in the public part
+// and anything else in the internal part, so neither side can quietly grow
+// the other's keys.
+func LoadEnvConfig() (Config, error) {
+	cfg := defaultConfig()
+	pub, internal := os.Getenv("PROMOTER_CONFIG"), os.Getenv("PROMOTER_INTERNAL")
+	if pub == "" && internal == "" {
+		return cfg, fmt.Errorf("neither PROMOTER_CONFIG nor PROMOTER_INTERNAL is set")
+	}
+	if err := parseConfig(&cfg, "PROMOTER_CONFIG", pub, func(key string) bool {
+		return !internalKeys[key]
+	}); err != nil {
+		return cfg, err
+	}
+	if err := parseConfig(&cfg, "PROMOTER_INTERNAL", internal, func(key string) bool {
+		return internalKeys[key]
+	}); err != nil {
+		return cfg, err
+	}
+	return validateConfig(cfg, "PROMOTER_CONFIG")
+}
+
 // LoadConfig parses the key: value file. Unknown keys are an error: a typo in
 // a hold line must never silently do the opposite of what was meant.
 func LoadConfig(path string) (Config, error) {
@@ -82,20 +120,33 @@ func LoadConfig(path string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	if err := parseConfig(&cfg, path, string(data), func(string) bool { return true }); err != nil {
+		return cfg, err
+	}
+	return validateConfig(cfg, path)
+}
+
+// parseConfig reads one key: value text into cfg. allowed decides whether a
+// key belongs in this part at all; unknown keys are an error either way: a
+// typo in a hold line must never silently do the opposite of what was meant.
+func parseConfig(cfg *Config, source, data string, allowed func(string) bool) error {
 	seen := map[string]bool{}
-	for i, line := range strings.Split(string(data), "\n") {
+	for i, line := range strings.Split(data, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		key, val, ok := strings.Cut(line, ":")
 		if !ok {
-			return cfg, fmt.Errorf("config %s:%d: not a key: value line: %q", path, i+1, line)
+			return fmt.Errorf("config %s:%d: not a key: value line: %q", source, i+1, line)
 		}
 		key = strings.TrimSpace(key)
 		val = strings.TrimSpace(val)
+		if !allowed(key) {
+			return fmt.Errorf("config %s:%d: key %q does not belong in this part", source, i+1, key)
+		}
 		if seen[key] {
-			return cfg, fmt.Errorf("config %s:%d: duplicate key %q", path, i+1, key)
+			return fmt.Errorf("config %s:%d: duplicate key %q", source, i+1, key)
 		}
 		seen[key] = true
 		var perr error
@@ -144,16 +195,22 @@ func LoadConfig(path string) (Config, error) {
 			cfg.UnholdProduction = val
 		case "start_after":
 			if _, ok := parseTag(val); !ok {
-				return cfg, fmt.Errorf("config %s:%d: start_after must be a full vX.Y.Z tag, got %q", path, i+1, val)
+				return fmt.Errorf("config %s:%d: start_after must be a full vX.Y.Z tag, got %q", source, i+1, val)
 			}
 			cfg.StartAfter = val
 		default:
-			return cfg, fmt.Errorf("config %s:%d: unknown key %q", path, i+1, key)
+			return fmt.Errorf("config %s:%d: unknown key %q", source, i+1, key)
 		}
 		if perr != nil {
-			return cfg, fmt.Errorf("config %s:%d: bad value for %q: %v", path, i+1, key, perr)
+			return fmt.Errorf("config %s:%d: bad value for %q: %v", source, i+1, key, perr)
 		}
 	}
+	return nil
+}
+
+// validateConfig checks the required keys and the health URL shapes on a
+// fully parsed config, from whichever part the pieces came.
+func validateConfig(cfg Config, source string) (Config, error) {
 	for _, req := range []struct {
 		key, val string
 	}{
@@ -171,7 +228,7 @@ func LoadConfig(path string) (Config, error) {
 		{"start_after", cfg.StartAfter},
 	} {
 		if req.val == "" {
-			return cfg, fmt.Errorf("config %s: missing required key %q", path, req.key)
+			return cfg, fmt.Errorf("config %s: missing required key %q", source, req.key)
 		}
 	}
 	// The health URL is the full endpoint; the suite gets the install base
@@ -183,7 +240,7 @@ func LoadConfig(path string) (Config, error) {
 		"production_health_url": cfg.ProductionHealthURL,
 	} {
 		if !strings.HasSuffix(val, "/api/v1/health") {
-			return cfg, fmt.Errorf("config %s: %s must end in /api/v1/health, got %q", path, key, val)
+			return cfg, fmt.Errorf("config %s: %s must end in /api/v1/health, got %q", source, key, val)
 		}
 	}
 	if cfg.ReleaseRunTimeout == 0 {
