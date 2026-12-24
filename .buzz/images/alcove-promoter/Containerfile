@@ -13,7 +13,20 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/promoter .
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
-RUN microdnf install -y git-core && microdnf clean all
+RUN microdnf install -y git-core ca-certificates p11-kit-trust && microdnf clean all
+# gitlab.cee.redhat.com serves a chain under Red Hat IT's Internal Root CA,
+# which UBI's trust store lacks, so every GitLab call from this image would
+# fail. The file is byte for byte the one agent-base bakes (Red Hat's
+# published Current-IT-Root-CAs.pem); CI cannot fetch it, so it is committed
+# and the build fails unless its sha256 matches the pin. It goes into the
+# system trust store, never SSL_CERT_FILE: the staging suite runs with a
+# scrubbed environment on purpose, and an env-var bundle would be dropped
+# there, while the system store survives it.
+COPY rh-internal-root-ca.crt /etc/pki/ca-trust/source/anchors/rh-internal-root-ca.crt
+RUN echo "e9713aed04b4ef3003edd10fc9c4f8ab875436e4a44195f0cbafcdf95e9bad2c  /etc/pki/ca-trust/source/anchors/rh-internal-root-ca.crt" | sha256sum -c - \
+ && chmod 0644 /etc/pki/ca-trust/source/anchors/rh-internal-root-ca.crt \
+ && update-ca-trust \
+ && grep -qF "$(sed -n '5p' /etc/pki/ca-trust/source/anchors/rh-internal-root-ca.crt)" /etc/pki/tls/certs/ca-bundle.crt
 # The staging suite clones the product repo at the release tag.
 COPY --from=build /out/promoter /usr/local/bin/promoter
 USER 1000

@@ -52,6 +52,16 @@ printed instead (with the full deploy file diff), and nothing is persisted.
 The rehearsal runs once, prints one clear final line (`REHEARSAL PASSED` or
 `REHEARSAL FAILED` with the reason), and then waits for SIGTERM — the same
 on a failure — so the pod stays Running until a person has read the output.
+A release tag older than the staging suite directory cannot run it; in
+rehearsal that is printed as an `ASSUMED` line and passed over, while a
+real promotion still fails on it.
+
+The image bakes Red Hat's internal root CA into the system trust store
+(the same committed `rh-internal-root-ca.crt` and sha256 pin agent-base
+uses), so its GitLab calls trust the internal chain; the system store, not
+an env var, because the suite's scrubbed environment would drop the
+variable. Pull request jobs build the image without pushing and run it
+once with no flag: it must refuse to start.
 Writing is the explicit `-write` choice: with neither `-write` nor
 `-rehearse` the promoter prints why and refuses to start, both together
 are an error, `-once` needs `-write`, and the image has no CMD, so a lost

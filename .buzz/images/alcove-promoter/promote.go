@@ -519,7 +519,14 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			p.logf("ASSUMED: staging would come up on %s (it reports %+v now)", tag, h)
 			p.logf("ASSUMED: staging suite green on %s", tag)
 		} else if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
-			return p.stop(rel, "suite_failed", err.Error())
+			// In rehearsal only, a release older than the staging suite
+			// cannot run it; the assumption is printed and the pass goes
+			// on. A real promotion still fails on it below.
+			if errors.Is(err, errSuiteMissing) {
+				p.logf("ASSUMED: %s predates the staging suite", tag)
+			} else {
+				return p.stop(rel, "suite_failed", err.Error())
+			}
 		}
 	} else {
 		// After the merge, unreadable health for the whole timeout is the
