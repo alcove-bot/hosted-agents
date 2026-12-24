@@ -45,6 +45,18 @@ func (p *HealthPoller) fetch() (Health, error) {
 	return h, json.NewDecoder(resp.Body).Decode(&h)
 }
 
+// CheckVersion fetches the health endpoint once and reports whether the
+// install runs exactly ver. The rehearsal uses it to check the live version
+// only where the install already runs it, instead of polling for a rollout
+// that a dry run never triggered.
+func (p *HealthPoller) CheckVersion(ver string) (Health, bool, error) {
+	h, err := p.fetch()
+	if err != nil {
+		return h, false, err
+	}
+	return h, h.Status == "healthy" && h.DB && h.Version == strings.TrimPrefix(ver, "v"), nil
+}
+
 // WaitVersion polls until the install reports exactly the promoted version
 // and is healthy, or the timeout runs out. A healthy install on an older
 // version is normal during a rollout; anything else is logged.

@@ -188,8 +188,10 @@ func TestHoldLiftedByReviewedUnholdLine(t *testing.T) {
 	if ph := s.phase("v0.1.1"); ph != PhaseDone {
 		t.Fatalf("want v0.1.1 done, got %q (note %q)", ph, s.state.Get("v0.1.1").Note)
 	}
-	if ph := s.phase("v0.1.0"); ph != PhaseProdHold {
-		t.Fatalf("v0.1.0 must stay on hold, got %q", ph)
+	// v0.1.1 shipping supersedes the older v0.1.0: promoting it afterwards
+	// would be a downgrade.
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("v0.1.0 must be superseded by v0.1.1, got %q", ph)
 	}
 }
 
@@ -720,5 +722,121 @@ func TestRehearsePassesAfterRealPromotion(t *testing.T) {
 	}
 	if _, err := os.Stat(s.cfg.StateFile + ".rehearse"); !os.IsNotExist(err) {
 		t.Fatal("rehearsal left its scratch state behind")
+	}
+}
+
+// The review-round tests from Brian's Claude, kept under the BC_ names so the
+// fault each one pins stays findable: a second release after a first one
+// shipped, a first start that must not downgrade staging, an older held
+// release never shipping after a newer one, a wake posted on the tag's real
+// commit, a rehearsal on an unpromoted release, and a rehearsal that picks
+// the newest release, not the first in the list.
+
+func both(s *stack, tags ...string) {
+	s.gh.mu.Lock()
+	s.gh.Releases = nil
+	for _, t := range tags {
+		s.gh.Releases = append(s.gh.Releases, Release{Tag: t, Sha: "sha123"})
+	}
+	s.gh.mu.Unlock()
+}
+
+func mergeAll(s *stack, tags ...string) {
+	for _, t := range tags {
+		s.gl.MergeTitles = append(s.gl.MergeTitles, "Promote "+t+" to staging", "Promote "+t+" to production")
+	}
+}
+
+func TestBC_A_SecondRelease(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	// The deploy file after the first promotion pins the tag, not main: the
+	// second release must bump whatever ref it finds.
+	r, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.b.yml", "v0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.gl.RawFile = r
+	both(s, "v0.1.1", "v0.1.0")
+	s.staging.set("0.1.1")
+	s.prod.set("0.1.1")
+	err = s.p.Tick()
+	if s.phase("v0.1.1") != PhaseDone {
+		t.Fatalf("second release: err=%v phase=%q note=%q wakes=%v", err, s.phase("v0.1.1"), s.state.Get("v0.1.1").Note, s.state.WakeOwed)
+	}
+}
+
+func TestBC_B_FirstStartDowngrade(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.0 to staging") != nil {
+		t.Fatalf("staging already on v0.1.1, promoter opened %v", s.gl.titles())
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("v0.1.0 phase %q, want superseded", ph)
+	}
+}
+
+func TestBC_C_OldHeldAfterNewer(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.HoldProduction = true })
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.p.Tick()
+	both(s, "v0.1.1", "v0.1.0")
+	s.staging.set("0.1.1")
+	s.p.Tick()
+	s.p.Cfg.HoldProduction = false
+	s.prod.set("0.1.1")
+	s.p.Tick()
+	a := s.phase("v0.1.1")
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.0 to production") != nil {
+		t.Fatalf("v0.1.1 is %q in production, then promoter opened: %v", a, s.gl.titles())
+	}
+}
+
+func TestBC_E_WakeSha(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gh.mu.Lock()
+	s.gh.Releases = []Release{{Tag: "v0.1.0", Sha: "main"}}
+	s.gh.mu.Unlock()
+	mergeAll(s, "v0.1.0")
+	s.prod.setUnhealthy()
+	s.p.Tick()
+	if w := s.state.WakeOwed; len(w) > 0 {
+		t.Fatalf("wake never posted, sha=%q", w[0].Sha)
+	}
+	// The wake must name the tag's real commit, not the literal string the
+	// release page carries in target_commitish.
+	var found bool
+	for _, sha := range s.gh.PostSHAs {
+		if sha == "sha123" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("wake posted on %v, want the tag's real commit sha123", s.gh.PostSHAs)
+	}
+}
+
+func TestBC_F_RehearseUnpromoted(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	if err := s.p.Rehearse(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBC_G_RehearseNewest(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	both(s, "v0.0.9", "v0.1.0")
+	var l []string
+	s.p.Logf = func(f string, a ...any) { l = append(l, fmt.Sprintf(f, a...)) }
+	s.p.Rehearse()
+	if len(l) == 0 || !strings.Contains(l[0], "v0.1.0") {
+		t.Fatalf("%v", l[:1])
 	}
 }

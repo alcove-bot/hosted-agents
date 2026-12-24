@@ -14,6 +14,14 @@ import (
 // The fakes are strict on purpose: they reject unknown parameters, wrong
 // types and overlong texts, so a client change that would break against the
 // real API fails in tests, not on the pod.
+//
+// The JSON shapes are recorded from the live APIs, not invented:
+//   - GitHub /releases: tag_name, target_commitish "main", a draft entry
+//     without a tag leading the list (v0.39.2 today);
+//   - GitHub git/ref/tags: {"object": {"sha", "type": "commit"|"tag"}};
+//   - GitLab merge_requests: the author is nested, {"author":
+//     {"username": ...}} — there is no author_username field. Anything
+//     internal (hosts, project paths, ids, account names) is stripped.
 
 // --- fake GitHub ---
 
@@ -36,6 +44,8 @@ type fakeGH struct {
 	Releases []Release
 	// Statuses posted, one "context state description" per post.
 	Statuses []string
+	// SHAs statuses were posted to, in order.
+	PostSHAs []string
 	// FailStatuses: the next N status posts fail with 500 (then succeed).
 	FailStatuses int
 	// FailChecks: the next N check-runs reads fail with 500 (then succeed).
@@ -130,6 +140,9 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				fmt.Fprint(w, "description over 140 characters")
 			default:
 				f.Statuses = append(f.Statuses, body.Context+" "+body.State+" "+body.Description)
+				if i := strings.Index(r.URL.Path, "/statuses/"); i >= 0 {
+					f.PostSHAs = append(f.PostSHAs, r.URL.Path[i+len("/statuses/"):])
+				}
 				w.WriteHeader(201)
 			}
 		default:
@@ -255,7 +268,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 			}
 			out := "[]"
 			if len(found) > 0 {
-				out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}]`,
+				out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}]`,
 					found[0].IID, found[0].State, found[0].Title, found[0].SourceBranch, found[0].Author)
 			}
 			fmt.Fprint(w, out)
@@ -301,7 +314,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 				}
 			}
 			f.MRs = append(f.MRs, mr)
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}`,
+			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
 				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
 		// one MR: notes listing, note posting, changes, poll state
 		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/notes"):
@@ -353,7 +366,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 				w.WriteHeader(404)
 				return
 			}
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author_username":%q}`,
+			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
 				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
 		// raw deploy file from upstream
 		case strings.HasSuffix(path, "/raw"):

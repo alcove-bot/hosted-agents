@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // Release phases, in order. A release is only skipped when its phase is
@@ -18,11 +19,21 @@ const (
 	PhaseProdHold     = "prod_hold"     // waiting behind the production hold
 	PhaseDone         = "done"          // production healthy on the new version
 	PhaseStopped      = "stopped"       // staging failure: this release is over for good
+	PhaseSuperseded   = "superseded"    // a newer release already shipped; never promoted
 )
 
 type ReleaseState struct {
 	Phase string `json:"phase"`
 	Note  string `json:"note,omitempty"`
+	// FailCount is how many ticks in a row ended in an error for this
+	// release. A blip is retried; a streak means something will not fix
+	// itself, and after maxTickFailures the release stops (or production
+	// holds) and alcove-dev is woken, instead of failing silently in the
+	// pod log forever.
+	FailCount int `json:"fail_count,omitempty"`
+	// LastError is the most recent tick error, for the person reading the
+	// state file. Detail lives here and in the pod log, never in a status.
+	LastError string `json:"last_error,omitempty"`
 }
 
 // WakeSignal is a commit status the promoter owes alcove-dev: a release that
@@ -52,8 +63,12 @@ type State struct {
 	HoldTag        string `json:"hold_tag,omitempty"`
 	// UnholdConsumed records the tag the unhold line already lifted a hold
 	// with; the line works once and is then ignored until it is removed.
-	UnholdConsumed string      `json:"unhold_consumed,omitempty"`
-	WakeOwed       *WakeSignal `json:"wake_owed,omitempty"`
+	UnholdConsumed string `json:"unhold_consumed,omitempty"`
+	// WakeOwed holds every status that could not be posted when it was
+	// owed, in order; each is retried on every tick until it lands. A list,
+	// not one entry: a second stop before the first wake posts must not
+	// erase the first.
+	WakeOwed []WakeSignal `json:"wake_owed,omitempty"`
 }
 
 func LoadState(path string) (State, error) {
@@ -95,4 +110,18 @@ func (st *State) Get(tag string) ReleaseState {
 
 func (st *State) Set(tag string, rs ReleaseState) {
 	st.Releases[tag] = rs
+}
+
+// releasesOlderThan lists the tracked releases older than tag that are still
+// waiting on production: once tag ships, promoting any of them would be a
+// downgrade, so they are superseded instead.
+func (st *State) releasesOlderThan(tag string) []string {
+	var out []string
+	for t, rs := range st.Releases {
+		if newerTag(tag, t) && (rs.Phase == PhaseProdPending || rs.Phase == PhaseProdHold) {
+			out = append(out, t)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

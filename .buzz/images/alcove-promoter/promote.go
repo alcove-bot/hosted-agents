@@ -13,6 +13,16 @@ import (
 // terminal state for the tick, not an error to log and retry.
 var errStopped = errors.New("release stopped")
 
+// errSuperseded is the sentinel a downgrade refusal returns: the release is
+// over because a newer one already shipped, without a wake.
+var errSuperseded = errors.New("release superseded")
+
+// maxTickFailures is how many ticks in a row may end in an error for one
+// release before it stops (staging phases) or puts production on hold
+// (production phases) and wakes alcove-dev. Blips are retried well past a
+// GitHub hiccup; a streak this long will not fix itself.
+const maxTickFailures = 10
+
 // Promoter drives one release at a time through the promotion flow, oldest
 // unfinished release first, so a green release waiting on production is
 // never orphaned by a newer one. Every step is idempotent: merge requests
@@ -29,6 +39,11 @@ type Promoter struct {
 	State      *State
 	StatePath  string
 	Logf       func(format string, args ...any)
+
+	// rehearsing is set by Rehearse: every write is printed instead of
+	// performed, and steps that need the write to have happened (an MR
+	// merging, a rollout landing) are assumed and said so in the log.
+	rehearsing bool
 }
 
 func (p *Promoter) logf(format string, args ...any) {
@@ -51,7 +66,7 @@ func (p *Promoter) Tick() error {
 	// A wake that could not be posted when it was owed is retried on every
 	// tick until it lands; GitHub statuses are the only channel that wakes
 	// alcove-dev, so losing one silences the promoter for good.
-	p.postOwedWake()
+	p.postOwedWakes()
 
 	rels, err := p.GH.ListReleases()
 	if err != nil {
@@ -66,19 +81,71 @@ func (p *Promoter) Tick() error {
 	var held Release
 	for _, rel := range rels {
 		st := p.State.Get(rel.Tag)
-		if st.Phase == PhaseDone || st.Phase == PhaseStopped {
+		if st.Phase == PhaseDone || st.Phase == PhaseStopped || st.Phase == PhaseSuperseded {
 			continue
 		}
 		if st.Phase == PhaseProdHold {
 			held = rel // remember the newest held one
 			continue
 		}
-		return p.process(rel, st.Phase)
+		return p.finishTick(p.tickOne(rel, st.Phase))
 	}
 	if held.Tag != "" {
-		return p.process(held, PhaseProdHold)
+		return p.finishTick(p.tickOne(held, PhaseProdHold))
 	}
 	return nil
+}
+
+// finishTick hides a terminal outcome from the caller: a release that
+// stopped or was superseded is a recorded decision, not a failed tick.
+func (p *Promoter) finishTick(err error) error {
+	if errors.Is(err, errStopped) || errors.Is(err, errSuperseded) {
+		return nil
+	}
+	return err
+}
+
+// tickOne runs one release's turn and counts failures: a streak of errored
+// ticks means something will not fix itself, and it must not fail silently
+// in the pod log while blocking every later release.
+func (p *Promoter) tickOne(rel Release, phase string) error {
+	err := p.process(rel, phase)
+	if err == nil || errors.Is(err, errStopped) || errors.Is(err, errSuperseded) {
+		st := p.State.Get(rel.Tag)
+		if st.FailCount != 0 || st.LastError != "" {
+			st.FailCount, st.LastError = 0, ""
+			p.State.Set(rel.Tag, st)
+			if serr := p.save(); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}
+	st := p.State.Get(rel.Tag)
+	st.FailCount++
+	st.LastError = err.Error()
+	p.State.Set(rel.Tag, st)
+	p.logf("tick failed for %s (%d/%d): %v", rel.Tag, st.FailCount, maxTickFailures, err)
+	if st.FailCount >= maxTickFailures {
+		// Past staging a stop would strand a green release; production
+		// holds instead, and staging keeps running.
+		if phase == PhaseStagingGreen || phase == PhaseProdPending || phase == PhaseProdHold {
+			if herr := p.holdProduction(rel, "tick_failures",
+				fmt.Sprintf("%d ticks failed in a row, last: %v", st.FailCount, err)); herr != nil {
+				return herr
+			}
+			return err
+		}
+		if serr := p.stop(rel, "tick_failures",
+			fmt.Sprintf("%d ticks failed in a row, last: %v", st.FailCount, err)); serr != nil {
+			return serr
+		}
+		return err
+	}
+	if serr := p.save(); serr != nil {
+		return serr
+	}
+	return err
 }
 
 // compareTags orders vX.Y.Z tags; a non-parseable tag sorts last.
@@ -109,6 +176,12 @@ func newerTag(a, b string) bool {
 	return compareTags(a, b) > 0
 }
 
+// newerVersion reports whether the install's plain version ("0.1.1") is
+// strictly newer than the tag's ("v0.1.0").
+func newerVersion(ver, tag string) bool {
+	return newerTag("v"+strings.TrimPrefix(ver, "v"), tag)
+}
+
 func parseTag(t string) ([3]int, bool) {
 	var v [3]int
 	if !strings.HasPrefix(t, "v") {
@@ -126,6 +199,15 @@ func (p *Promoter) setPhase(tag, phase, note string) error {
 	return p.save()
 }
 
+// supersede ends a release without a wake: a newer one already shipped, so
+// promoting this one would be a downgrade. Its record says where it stopped.
+func (p *Promoter) supersede(rel Release, where, live string) error {
+	p.logf("superseding %s: %s already runs %s", rel.Tag, where, live)
+	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseSuperseded,
+		Note: "a newer release already ships; " + where + " runs " + live})
+	return p.save()
+}
+
 // stop ends a release for good and wakes alcove-dev: a machine-formatted
 // commit status on the release commit. The status carries a short fixed
 // reason code (it is public and capped at 140 characters); the detail goes
@@ -138,7 +220,7 @@ func (p *Promoter) stop(rel Release, code, detail string) error {
 	if err := p.save(); err != nil {
 		return err
 	}
-	p.postOwedWake()
+	p.postOwedWakes()
 	return errStopped
 }
 
@@ -153,7 +235,7 @@ func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 	if err := p.save(); err != nil {
 		return err
 	}
-	p.postOwedWake()
+	p.postOwedWakes()
 	return nil
 }
 
@@ -161,41 +243,57 @@ func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 // state file BEFORE any post is attempted, so a post that never lands is
 // retried on later ticks instead of being lost.
 func (p *Promoter) oweWake(sha, state, description string) {
-	p.State.WakeOwed = &WakeSignal{
+	p.State.WakeOwed = append(p.State.WakeOwed, WakeSignal{
 		Sha:         sha,
 		Context:     "alcove-promoter/wake",
 		State:       state,
 		Description: description,
-	}
+	})
 }
 
-// postOwedWake tries to post the owed wake status; on success the debt is
-// cleared and saved, on failure it stays owed for the next tick.
-func (p *Promoter) postOwedWake() {
-	w := p.State.WakeOwed
-	if w == nil {
+// postOwedWakes tries the owed wake statuses in order; each one that lands
+// is dropped. Ones that fail stay owed for the next tick.
+func (p *Promoter) postOwedWakes() {
+	if len(p.State.WakeOwed) == 0 {
 		return
 	}
-	if err := p.GH.PostStatus(w.Sha, w.Context, w.State, w.Description); err != nil {
-		p.logf("wake status still owed: %v", err)
-		return
+	var still []WakeSignal
+	for _, w := range p.State.WakeOwed {
+		if err := p.GH.PostStatus(w.Sha, w.Context, w.State, w.Description); err != nil {
+			p.logf("wake status still owed: %v", err)
+			still = append(still, w)
+		}
 	}
-	p.State.WakeOwed = nil
+	if len(still) == 0 {
+		p.State.WakeOwed = nil
+	} else {
+		p.State.WakeOwed = still
+	}
 	if err := p.save(); err != nil {
-		p.logf("clearing owed wake: %v", err)
+		p.logf("updating owed wakes: %v", err)
 	}
 }
 
 func (p *Promoter) process(rel Release, phase string) error {
 	tag := rel.Tag
 
+	// The release's commit is resolved once, here, for every phase: the
+	// GitHub release's target_commitish is the text "main" on our releases
+	// and must never be used as a status target. A wake posted on "main"
+	// is refused by GitHub and retried forever.
+	sha, err := p.GH.TagCommit(tag)
+	if err != nil {
+		return fmt.Errorf("resolve tag %s: %w", tag, err)
+	}
+	rel.Sha = sha
+
 	// Releases past staging keep their place: re-running the staging suite
 	// every tick would hammer staging while a hold lasts, and the suite
 	// already passed for this release (persisted as its own phase).
 	if phase != PhaseStagingGreen && phase != PhaseProdPending && phase != PhaseProdHold {
 		if err := p.staging(rel, phase); err != nil {
-			if errors.Is(err, errStopped) {
-				return nil
+			if errors.Is(err, errStopped) || errors.Is(err, errSuperseded) {
+				return err
 			}
 			return err
 		}
@@ -249,6 +347,8 @@ func (p *Promoter) process(rel Release, phase string) error {
 	return p.promoteProduction(rel)
 }
 
+// staging takes a release through the pre-promotion gate and the staging
+// deploy, and runs the suite once it is live.
 func (p *Promoter) staging(rel Release, phase string) error {
 	tag := rel.Tag
 
@@ -256,19 +356,14 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	// by hand and the release workflow will build it. Before anything is
 	// promoted, the tag's commit must be on main with the required checks
 	// green on it.
-	sha, err := p.GH.TagCommit(tag)
+	onMain, err := p.GH.CommitIsOnMain(rel.Sha)
 	if err != nil {
-		return fmt.Errorf("resolve tag %s: %w", tag, err)
-	}
-	rel.Sha = sha
-	onMain, err := p.GH.CommitIsOnMain(sha)
-	if err != nil {
-		return fmt.Errorf("is %s on main: %w", sha, err)
+		return fmt.Errorf("is %s on main: %w", rel.Sha, err)
 	}
 	if !onMain {
-		return p.stop(rel, "not_on_main", fmt.Sprintf("%s's commit %s is not on main", tag, sha))
+		return p.stop(rel, "not_on_main", fmt.Sprintf("%s's commit %s is not on main", tag, rel.Sha))
 	}
-	if err := p.GH.WaitChecksGreen(sha, p.Cfg.MRTimeout, p.Cfg.HealthPollInterval); err != nil {
+	if err := p.GH.WaitChecksGreen(rel.Sha, p.Cfg.MRTimeout, p.Cfg.HealthPollInterval); err != nil {
 		return p.stop(rel, "checks_red", err.Error())
 	}
 	// The release page appears before the images are built; wait for the
@@ -278,7 +373,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	}
 
 	// --- staging merge request, idempotent ---
-	mr, created, err := p.ensureMR("staging", tag, p.Cfg.StagingNamespace)
+	mr, created, err := p.ensureMR(rel, "staging", p.Cfg.StagingNamespace, p.Staging)
 	if err != nil {
 		return err
 	}
@@ -292,17 +387,25 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	}
 
 	// --- wait for staging to run the new version ---
-	if _, err := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
-		return p.stop(rel, "staging_never_up", err.Error())
-	}
-	if phase != PhaseStagingUp {
-		p.setPhase(tag, PhaseStagingUp, "")
-	}
-
-	// --- the staging suite. Runs once per release; a restart before it
-	// passed runs it, a restart after does not. ---
-	if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
-		return p.stop(rel, "suite_failed", err.Error())
+	if p.rehearsing {
+		if h, ok, herr := p.Staging.CheckVersion(tag); herr != nil || !ok {
+			p.logf("ASSUMED: staging would come up on %s (it reports %+v now)", tag, h)
+			p.logf("ASSUMED: staging suite green on %s", tag)
+		} else if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+			return p.stop(rel, "suite_failed", err.Error())
+		}
+	} else {
+		if _, err := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
+			return p.stop(rel, "staging_never_up", err.Error())
+		}
+		if phase != PhaseStagingUp {
+			p.setPhase(tag, PhaseStagingUp, "")
+		}
+		// --- the staging suite. Runs once per release; a restart before it
+		// passed runs it, a restart after does not. ---
+		if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+			return p.stop(rel, "suite_failed", err.Error())
+		}
 	}
 	p.GH.PostStatus(rel.Sha, "alcove-promoter/staging", "success",
 		"staging green on "+trimV(tag))
@@ -312,7 +415,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 
 func (p *Promoter) promoteProduction(rel Release) error {
 	tag := rel.Tag
-	mr, created, err := p.ensureMR("production", tag, p.Cfg.ProductionNamespace)
+	mr, created, err := p.ensureMR(rel, "production", p.Cfg.ProductionNamespace, p.Production)
 	if err != nil {
 		return err
 	}
@@ -324,16 +427,41 @@ func (p *Promoter) promoteProduction(rel Release) error {
 			return p.holdProduction(rel, "prod_mr_not_merged", err.Error())
 		}
 	}
-	if _, err := p.Production.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
+	if p.rehearsing {
+		if h, ok, herr := p.Production.CheckVersion(tag); herr != nil || !ok {
+			p.logf("ASSUMED: production would come up on %s (it reports %+v now)", tag, h)
+		}
+	} else if _, err := p.Production.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
 		return p.holdProduction(rel, "prod_unhealthy", err.Error())
 	}
 	p.GH.PostStatus(rel.Sha, "alcove-promoter/production", "success",
 		"production green on "+trimV(tag))
-	return p.setPhase(tag, PhaseDone, "")
+	if err := p.setPhase(tag, PhaseDone, ""); err != nil {
+		return err
+	}
+	// A release that shipped ends every older release still waiting on
+	// production: promoting any of them would be a downgrade, so they are
+	// superseded, without a wake.
+	for _, other := range p.State.releasesOlderThan(tag) {
+		if st := p.State.Get(other); st.Phase == PhaseProdPending || st.Phase == PhaseProdHold {
+			p.State.Set(other, ReleaseState{Phase: PhaseSuperseded,
+				Note: "superseded by " + tag + " shipping to production first"})
+			p.logf("%s superseded: %s shipped to production first", other, tag)
+		}
+	}
+	return p.save()
 }
 
 // waitMR polls until the merge request merges or the timeout runs out.
 func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
+	// A rehearsal's merge requests are prints, so they never merge; go on
+	// as if they had and say so.
+	if p.rehearsing {
+		if mr.State != "merged" {
+			p.logf("ASSUMED: MR !%d (%s) would merge", mr.IID, mr.Title)
+		}
+		return nil
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		if mr.State == "merged" {
@@ -358,7 +486,12 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 // it; the promoter never merges. A found merge request is trusted only
 // after its author, branch and changed file are verified, and its /lgtm is
 // re-posted if a restart landed between the create and the note.
-func (p *Promoter) ensureMR(target, tag, namespace string) (*mrInfo, bool, error) {
+//
+// Right before the write, the release is refused as a downgrade when either
+// the target's health endpoint or the deploy file already names something
+// newer: an old release in the list must never roll a target back.
+func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthPoller) (*mrInfo, bool, error) {
+	tag := rel.Tag
 	title := "Promote " + tag + " to " + target
 	branch := "alcove-" + tag + "-" + target
 	if mr, err := p.GL.findMR(title); err != nil {
@@ -387,6 +520,25 @@ func (p *Promoter) ensureMR(target, tag, namespace string) (*mrInfo, bool, error
 	edited, err := BumpDeployFile(raw, namespace, tag)
 	if err != nil {
 		return nil, false, err
+	}
+	// The downgrade refusal, right before the write: whatever the target
+	// runs now (its health endpoint) and whatever the deploy file's own
+	// target block already pins (its ref) must not be newer than this tag.
+	if live != nil {
+		if h, err := live.fetch(); err == nil && newerVersion(h.Version, tag) {
+			if serr := p.supersede(rel, target, h.Version); serr != nil {
+				return nil, false, serr
+			}
+			return nil, false, fmt.Errorf("%w: %s already runs %s, refusing to promote %s",
+				errSuperseded, target, h.Version, tag)
+		}
+	}
+	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" && newerTag(cur, tag) {
+		if serr := p.supersede(rel, "the deploy file for "+namespace, cur); serr != nil {
+			return nil, false, serr
+		}
+		return nil, false, fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
+			errSuperseded, cur, namespace, tag)
 	}
 	if p.GL.DryRun {
 		p.logf("DRY: deploy file write for %s, diff:\n%s", target, lineDiff(raw, edited))
@@ -422,9 +574,9 @@ func (p *Promoter) verifyMR(mr *mrInfo, branch, title string) error {
 	if err != nil {
 		return err
 	}
-	if mr.Author != login {
+	if mr.Author.Username != login {
 		return fmt.Errorf("MR !%d titled %q is authored by %q, not the promoter (%s)",
-			mr.IID, title, mr.Author, login)
+			mr.IID, title, mr.Author.Username, login)
 	}
 	if mr.SourceBranch != branch {
 		return fmt.Errorf("MR !%d titled %q is on branch %q, expected %q",
@@ -447,9 +599,16 @@ func (p *Promoter) verifyMR(mr *mrInfo, branch, title string) error {
 // must pass on the pod for the current release before the promoter is
 // allowed to write anything for real. State changes go to a scratch file,
 // never to the real one, and no wake is ever owed.
+//
+// A release that has not been promoted yet is the rehearsal's whole point,
+// so the steps that need a write to have happened (an MR merging, a rollout
+// landing, the suite against a version staging does not run yet) are
+// assumed and marked ASSUMED in the output; the live version is checked
+// only where the install already runs it.
 func (p *Promoter) Rehearse() error {
 	p.GH.DryRun = true
 	p.GL.DryRun = true
+	p.rehearsing = true
 
 	rels, err := p.GH.ListReleases()
 	if err != nil {
@@ -458,7 +617,12 @@ func (p *Promoter) Rehearse() error {
 	if len(rels) == 0 {
 		return fmt.Errorf("no releases found")
 	}
-	rel := rels[0]
+	// The API lists releases by created_at, not by version; the rehearsal
+	// is for the newest version, whatever order the list came in.
+	sort.SliceStable(rels, func(i, j int) bool {
+		return compareTags(rels[i].Tag, rels[j].Tag) < 0
+	})
+	rel := rels[len(rels)-1]
 	p.logf("rehearsing the promotion of %s with every write printed and none performed", rel.Tag)
 
 	// Scratch state: the real file is never touched, and the release is run

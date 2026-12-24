@@ -22,6 +22,9 @@ jobs:
           go vet ./...
 
   build:
+    # Never on pull requests: it logs into ghcr and pushes an image tagged
+    # from the merge ref; a PR only needs the test job above.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read

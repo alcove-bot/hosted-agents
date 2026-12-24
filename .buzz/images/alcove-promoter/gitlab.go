@@ -80,7 +80,11 @@ type mrInfo struct {
 	State        string `json:"state"`
 	Title        string `json:"title"`
 	SourceBranch string `json:"source_branch"`
-	Author       string `json:"author_username"`
+	// GitLab nests the author: {"author": {"username": ...}}. There is no
+	// author_username field on the MR endpoints.
+	Author struct {
+		Username string `json:"username"`
+	} `json:"author"`
 }
 
 // forkProjectID resolves the fork's numeric project id once.
@@ -401,7 +405,10 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		trimmed := strings.TrimSpace(ln)
 		prefix := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
 		switch {
-		case trimmed == "ref: main":
+		// Whatever the ref is now — main, or the previous release's tag
+		// after the last promotion — it becomes this release's tag, so a
+		// second promotion in a row finds and replaces it.
+		case strings.HasPrefix(trimmed, "ref: "):
 			lines[i] = prefix + "ref: " + tag
 			changed++
 		case strings.HasPrefix(trimmed, "BRIDGE_IMAGE_TAG:"):
@@ -419,6 +426,38 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		return "", fmt.Errorf("expected 4 edits in target %s, made %d: deploy file layout changed?", namespace, changed)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// CurrentTargetRef reads the ref the named target block pins now: "main"
+// or a vX.Y.Z tag. ok is false when the target is not in the file.
+func CurrentTargetRef(content, namespace string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	start := -1
+	for i, ln := range lines {
+		last := lastField(ln)
+		if last != "" && strings.HasSuffix(last, "/namespaces/"+namespace) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "- ") && indentOf(lines[i]) <= indentOf(lines[start]) {
+			end = i
+			break
+		}
+	}
+	for i := start + 1; i < end; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if ref, ok := strings.CutPrefix(trimmed, "ref: "); ok {
+			return strings.TrimSpace(ref), true
+		}
+	}
+	return "", false
 }
 
 func lastField(ln string) string {

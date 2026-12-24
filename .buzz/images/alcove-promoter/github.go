@@ -10,9 +10,16 @@ import (
 	"time"
 )
 
+// Release is the subset of the GitHub answer the promoter reads. Sha holds
+// target_commitish, which is the text "main" on our releases (recorded from
+// the live API); it is never used as a commit — TagCommit resolves the real
+// one — and exists only so the JSON decodes.
 type Release struct {
-	Tag    string `json:"tag_name"`
-	Sha    string `json:"target_commitish"`
+	Tag string `json:"tag_name"`
+	Sha string `json:"target_commitish"`
+	// Draft releases sit in /releases without a tag (a draft v0.39.2 leads
+	// the live list today); they are not releases and are filtered out.
+	Draft  bool `json:"draft"`
 	Assets []struct {
 		Name string `json:"name"`
 	} `json:"assets"`
@@ -63,9 +70,15 @@ func (g *GitHubClient) LatestRelease() (Release, error) {
 // The promoter processes them in version order, oldest unfinished first, so
 // a green release waiting on production is never orphaned by a newer one.
 func (g *GitHubClient) ListReleases() ([]Release, error) {
-	var rels []Release
-	if _, err := g.getJSON("/repos/"+g.Repo+"/releases?per_page=50", &rels); err != nil {
+	var all []Release
+	if _, err := g.getJSON("/repos/"+g.Repo+"/releases?per_page=50", &all); err != nil {
 		return nil, err
+	}
+	var rels []Release
+	for _, r := range all {
+		if !r.Draft {
+			rels = append(rels, r)
+		}
 	}
 	return rels, nil
 }
