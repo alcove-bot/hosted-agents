@@ -272,12 +272,18 @@ func (p *Promoter) supersede(rel Release, where, live string) error {
 // in the state file and the pod log. Statuses are one-way signals; the
 // promoter never reads them as input.
 func (p *Promoter) stop(rel Release, code, detail string) error {
+	return p.stopWake(rel, code, detail, "PROMOTER stopped: "+code)
+}
+
+// stopWake is stop with a wake description of its own: the staging_never_up
+// wake says whether health never answered at all or named a version.
+func (p *Promoter) stopWake(rel Release, code, detail, wake string) error {
 	p.logf("stopping %s: %s: %s", rel.Tag, code, detail)
 	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail})
 	// A stopped release never leaves an open promotion MR behind: it
 	// carries /lgtm and the merge bot can land it later.
 	p.closePromotionMRs(rel.Tag)
-	p.oweWake(rel.Sha, "failure", "PROMOTER stopped: "+code)
+	p.oweWake(rel.Sha, "failure", wake)
 	if err := p.save(); err != nil {
 		return err
 	}
@@ -522,8 +528,16 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		// and the next release gets its turn. (Before the write, in
 		// deployedVersion, unreadable health says nothing about this
 		// release and is skipped.)
-		if _, err := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
-			return p.stop(rel, "staging_never_up", err.Error())
+		h, werr := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval)
+		if werr != nil {
+			// The wake says which of the two it was: health that never
+			// answered at all, or an install that answered with something
+			// else. Both are public fixed wordings, no error detail.
+			wake := "PROMOTER stopped: staging_never_up: health never answered"
+			if h.Status != "" || h.Version != "" {
+				wake = "PROMOTER stopped: staging_never_up: staging stayed on " + h.Version
+			}
+			return p.stopWake(rel, "staging_never_up", werr.Error(), wake)
 		}
 		if phase != PhaseStagingUp {
 			p.setPhase(tag, PhaseStagingUp, "")
@@ -783,6 +797,14 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		return mr, false, nil
 	}
 
+	// Pin the upstream head first: the deploy file is read at this exact
+	// sha and the branch is cut from the same one, so a merge that lands
+	// in between can conflict with this merge request but never be undone
+	// by its commit.
+	ref, err := p.GL.upstreamBranchSHA()
+	if err != nil {
+		return nil, false, err
+	}
 	// Close first: end every older unfinished release on this target
 	// before reading the deploy file for the write, so an open merge
 	// request of theirs can never land on top of this release's edit.
@@ -790,9 +812,9 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		return nil, false, err
 	}
 	// Then read: an older merge request that merged in the meantime has
-	// changed the file, so the edit must start from what upstream points
-	// at now, not from what this tick read before the takeover.
-	if raw, err = p.GL.rawFile(p.Cfg.UpstreamBranch, p.Cfg.DeployFile); err != nil {
+	// changed the file, so the edit must start from what the pinned sha
+	// holds, not from what this tick read before the takeover.
+	if raw, err = p.GL.rawFile(ref, p.Cfg.DeployFile); err != nil {
 		return nil, false, err
 	}
 	edited, err := BumpDeployFile(raw, namespace, tag)
@@ -813,13 +835,9 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	if p.GL.DryRun {
 		p.logf("DRY: deploy file write for %s, diff:\n%s", target, lineDiff(raw, edited))
 	}
-	// Branch from what upstream points at now, not from the fork's own
-	// branch: forks lag, and a lagging base would leak reversions into
-	// the merge request.
-	ref, err := p.GL.upstreamBranchSHA()
-	if err != nil {
-		return nil, false, err
-	}
+	// Branch from the pinned sha, not from the fork's own branch: forks
+	// lag, and a lagging base would leak reversions into the merge
+	// request.
 	if err := p.GL.ensureBranch(branch, ref); err != nil {
 		return nil, false, err
 	}

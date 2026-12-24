@@ -207,11 +207,13 @@ func (g *GitLabClient) hasLGTM(iid int) (bool, error) {
 	return false, nil
 }
 
-// rawFile reads a file from the upstream branch.
-func (g *GitLabClient) rawFile(branch, path string) (string, error) {
+// rawFile reads a file from the upstream at the given ref, a branch name or
+// a pinned sha: the write path pins the sha so the file it edits and the
+// branch it cuts cannot move apart.
+func (g *GitLabClient) rawFile(ref, path string) (string, error) {
 	req, _ := http.NewRequest(http.MethodGet,
 		fmt.Sprintf("%s/projects/%s/repository/files/%s/raw?ref=%s",
-			g.API, encPath(g.Upstream), url.PathEscape(path), url.QueryEscape(branch)), nil)
+			g.API, encPath(g.Upstream), url.PathEscape(path), url.QueryEscape(ref)), nil)
 	req.Header.Set("PRIVATE-TOKEN", g.Token)
 	resp, err := g.client().Do(req)
 	if err != nil {
@@ -219,7 +221,7 @@ func (g *GitLabClient) rawFile(branch, path string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("raw %s@%s: HTTP %d", path, branch, resp.StatusCode)
+		return "", fmt.Errorf("raw %s@%s: HTTP %d", path, ref, resp.StatusCode)
 	}
 	b, err := io.ReadAll(resp.Body)
 	return string(b), err

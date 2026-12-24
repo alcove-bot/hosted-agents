@@ -189,6 +189,12 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.ReleaseRunTimeout == 0 {
 		cfg.ReleaseRunTimeout = 60 * time.Minute
 	}
+	// A zero health timeout would time out on the first poll and stop every
+	// release the moment its merge request landed, so it defaults like the
+	// release run timeout instead of taking the literal zero.
+	if cfg.HealthTimeout == 0 {
+		cfg.HealthTimeout = 60 * time.Minute
+	}
 	return cfg, nil
 }
 

@@ -1,5 +1,2 @@
 __pycache__/
 *.pyc
-
-# go build drops the binary in the package dir; never commit it
-.buzz/images/alcove-promoter/alcove-promoter

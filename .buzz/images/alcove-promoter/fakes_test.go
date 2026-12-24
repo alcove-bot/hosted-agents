@@ -238,7 +238,10 @@ type fakeGL struct {
 	MergeTitles []string
 	// RawFile is what the upstream serves for the deploy file.
 	RawFile string
-	nextIID int
+	// RawFiles, when set, is served per ref instead: what a branch name
+	// and a pinned sha return can differ, as after a merge.
+	RawFiles map[string]string
+	nextIID  int
 	// FailCloses: the next N MR close requests fail with 500 (then succeed).
 	FailCloses int
 }
@@ -412,7 +415,11 @@ func newFakeGL(t *testing.T) *fakeGL {
 				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
 		// raw deploy file from upstream
 		case strings.HasSuffix(path, "/raw"):
-			fmt.Fprint(w, f.RawFile)
+			if c, ok := f.RawFiles[r.URL.Query().Get("ref")]; ok {
+				fmt.Fprint(w, c)
+			} else {
+				fmt.Fprint(w, f.RawFile)
+			}
 		// upstream branch head
 		case path == "/projects/up/app/repository/branches/master" && r.Method == "GET":
 			fmt.Fprint(w, `{"commit": {"id": "upsha"}}`)

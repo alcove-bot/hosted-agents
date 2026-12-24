@@ -1408,3 +1408,68 @@ func TestBC7_StagingWriteDoesNotTouchPastStaging(t *testing.T) {
 		t.Fatalf("v0.1.0's production merge request must stay open: %+v", mr)
 	}
 }
+
+// --- Brian's Claude round 8 follow-ups (BC8) ---
+
+// A merge lands on the upstream branch between the pinned sha and the
+// commit: the deploy file is read at the pinned sha and the branch is cut
+// from the same one, so the edit starts from the content that sha holds.
+// The merge request may conflict with the newer merge; it can never undo it.
+func TestBC8_WriteBranchStartsFromThePinnedSHA(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	s.gl.mu.Lock()
+	s.gl.RawFiles = map[string]string{
+		// The branch has moved on: someone merged a promotion to 0.1.1.
+		"master": strings.ReplaceAll(deployFileSample, "0.0.9", "0.1.1"),
+		// The pinned sha still holds what the promoter read to edit.
+		"upsha": deployFileSample,
+	}
+	s.gl.mu.Unlock()
+	s.p.Tick()
+	want, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.gl.FileContents["alcove-v0.1.1-staging"]; got != want {
+		t.Fatalf("the edit did not start from the pinned sha's content:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// Health never answered at all after the merge: the staging_never_up wake
+// says so instead of hinting staging sat on some version.
+func TestBC8_StagingNeverUpWakeNeverAnswered(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	mergeAll(s, "v0.1.1")
+	s.staging.mu.Lock()
+	s.staging.Code = 503
+	s.staging.mu.Unlock()
+	s.p.Tick()
+	found := false
+	for _, st := range s.gh.Statuses {
+		if strings.Contains(st, "staging_never_up: health never answered") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the wake does not say health never answered: %q", s.gh.Statuses)
+	}
+}
+
+// Health answered the whole time, but with a different version: the
+// staging_never_up wake names the version it saw.
+func TestBC8_StagingNeverUpWakeNamesTheVersion(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	mergeAll(s, "v0.1.1")
+	s.staging.set("0.0.9")
+	s.p.Tick()
+	found := false
+	for _, st := range s.gh.Statuses {
+		if strings.Contains(st, "staging_never_up: staging stayed on 0.0.9") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the wake does not name the version it saw: %q", s.gh.Statuses)
+	}
+}
