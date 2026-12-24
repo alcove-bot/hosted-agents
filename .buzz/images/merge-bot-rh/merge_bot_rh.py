@@ -179,12 +179,30 @@ def above(org, role):
     return out
 
 
+_TYPE_KEYS = {"name", "paths", "review", "authors", "author_alone", "auto"}
+_REVIEW_KEYS = {"roles", "count", "one_of"}
+_TOP_KEYS = {"people", "approvers", "auto", "definition_reviewers", "types"}
+
+
 def load_types(text):
-    """[{"name", "paths", "roles", "authors", "author_alone", "auto"}], first match wins."""
+    """[{"name", "paths", "roles", "authors", "author_alone", "auto"}], first match wins. Unknown keys raise, so
+    an image older than a config that grew a key refuses the whole config on every pass instead of silently
+    ignoring the new key (Brian's Claude, staff d95a62cc, 2026-12-24); a new config key forces an image bump."""
     doc = yaml.safe_load(text) or {}
+    unknown = set(doc) - _TOP_KEYS
+    if unknown:
+        raise ValueError(f"change-types.yaml: unknown top-level keys {sorted(unknown)}")
     out = []
     for t in doc.get("types") or []:
-        review = t.get("review")
+        unknown = set(t) - _TYPE_KEYS
+        if unknown:
+            raise ValueError(f"change-types.yaml: type {t.get('name')}: unknown keys {sorted(unknown)}")
+        review = t.get("review") or {}
+        if not isinstance(review, dict):
+            raise ValueError(f"change-types.yaml: type {t['name']}: review must be a mapping")
+        unknown = set(review) - _REVIEW_KEYS
+        if unknown:
+            raise ValueError(f"change-types.yaml: type {t['name']}: review: unknown keys {sorted(unknown)}")
         out.append({"name": str(t["name"]), "paths": [str(p) for p in t.get("paths") or []],
                     "roles": [str(r) for r in (review or {}).get("roles") or []],
                     # A type may ask for two lines instead of one (Brian's decision, 2026-12-24, staff d95a62cc):
