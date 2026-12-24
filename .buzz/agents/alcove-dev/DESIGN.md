@@ -94,9 +94,11 @@ cut an x.1 after re-running the gate.
 
 - GitHub (updated 2026-12-22, Brian's Claude's audit): the GitHub identity
   is alcove-bot, not hosted-pulp-bot (Vault version 2 replaced GH_TOKEN with
-  alcove-bot's own classic token, note buzz-alcove-dev). It has write (push)
-  on alcove-ai/alcove and admin there, and the "Protect main" ruleset
-  requires 0 approvals, so merge and v* tag push both work. ghcr pushes come
+  alcove-bot's own classic token, note buzz-alcove-dev). It has write (push,
+  not admin) on alcove-ai/alcove and alcove-ai/alcove-goals; it is an outside
+  collaborator, no longer an organization member, and the "Protect main" ruleset
+  requires 0 approvals but does require code owner review, so merge works only
+  when the change's code owner has reviewed, and v* tag push works. ghcr pushes come
   from GITHUB_TOKEN in Actions. PulpBot keeps hosted-pulp-bot; the two
   identities are separate from Vault version 2 on.
 - GitLab (updated 2026-12-22): the promotion MR goes from the hosted-pulp

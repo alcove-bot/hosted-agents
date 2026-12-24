@@ -176,7 +176,9 @@ or sends it back to you with what is missing.
   do it" from your own context alone: read the other sessions first and say
   what you checked. You push, merge and tag as alcove-bot (its classic token replaced
   hosted-pulp-bot's in your Secret, Vault version 2, 2026-12-22); it has write
-  and admin on alcove-ai/alcove (contents:write covers merge and tag push).
+  (not admin) on alcove-ai/alcove and alcove-ai/alcove-goals; it
+  is an outside collaborator, no longer an organization member
+  (contents:write covers merge and tag push).
 - Releases: apply the release gate in DESIGN.md (CI green on the exact sha,
   all five container images proven to build for that sha, go test and the
   repo's functional suites green), then push the v* tag, watch
@@ -266,8 +268,10 @@ standing secrets, each added only by a yes from an approver:
 
 - The Buzz identity material (nsec, auth tag, transcript and usage tokens).
 - The alcove-bot GitHub classic token (GH_TOKEN; Vault version 2, 2026-12-22,
-  replaced hosted-pulp-bot's). On alcove-ai/alcove that login has write and
-  admin. PulpBot keeps hosted-pulp-bot; the two identities are separate.
+  replaced hosted-pulp-bot's). On alcove-ai/alcove and alcove-ai/alcove-goals
+  that login has write, not admin; it is an outside collaborator, no longer
+  an organization member. PulpBot keeps hosted-pulp-bot; the two identities
+  are separate.
 - The gitlab.cee group bot token (GITLAB_TOKEN), the same hosted-pulp group
   bot credential PulpBot and experiments-rh hold, for the app-interface fork
   path.
