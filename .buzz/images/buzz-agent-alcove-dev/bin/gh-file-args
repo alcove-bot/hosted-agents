@@ -114,7 +114,7 @@ def _cmd(flags, value_flags, shorts="", value_shorts="", max_pos=None):
 
 _API = _cmd(
     ["input", "field", "raw-field", "method", "header", "hostname", "repo",
-     "jq", "template", "paginate"],
+     "jq", "template", "paginate", "body-shrink-intended"],
     ["input", "field", "raw-field", "method", "header", "hostname", "repo",
      "jq", "template"],
     "iFfXHpqtR", "FfXHqtR")
@@ -140,7 +140,7 @@ _GH = {
         "RtbFalm", "RtbFal"),
     ("issue", "edit"): _cmd(
         ["repo", "title", "body", "body-file", "label", "assignee",
-         "milestone", "add-label", "remove-label"],
+         "milestone", "add-label", "remove-label", "body-shrink-intended"],
         ["repo", "title", "body", "body-file", "label", "assignee",
          "milestone", "add-label", "remove-label"],
         "RtbFalm", "RtbFal"),
