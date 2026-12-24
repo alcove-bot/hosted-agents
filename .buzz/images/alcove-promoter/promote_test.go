@@ -873,18 +873,38 @@ func TestBC2_FirstStartOldRelease(t *testing.T) {
 func TestBC2_HealthDown(t *testing.T) {
 	s := newStack(t, "v0.1.1", nil)
 	both(s, "v0.1.1", "v0.1.0")
-	mergeAll(s, "v0.1.0", "v0.1.1")
+	// The deploy file says staging runs 0.1.1 (the file is the source of
+	// truth); health is down, which must not block the fix.
+	s.gl.mu.Lock()
+	s.gl.RawFile = strings.Replace(deployFileStagingBumped, "0.1.0", "0.1.1", -1)
+	s.gl.mu.Unlock()
 	s.staging.mu.Lock()
 	s.staging.Code = 503
 	s.staging.mu.Unlock()
 	s.p.Tick()
-	if s.gl.mrByTitle("Promote v0.1.0 to staging") != nil {
-		t.Fatalf("health unreadable, opened %v", s.gl.titles())
+	// v0.1.0 is superseded by the deploy file, not by unreadable health.
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("expected the deploy file to supersede v0.1.0, got %q", ph)
 	}
-	// Unreadable health is retried, not a stop or a supersede.
-	if ph := s.phase("v0.1.0"); ph == PhaseStopped || ph == PhaseSuperseded {
+	s.p.Tick()
+	// Unreadable health is retried, not a stop or a supersede: the fix is
+	// already pinned by the deploy file, so the promoter keeps waiting for
+	// the rollout and nudges once instead of stopping the release.
+	if ph := s.phase("v0.1.1"); ph == PhaseStopped || ph == PhaseSuperseded {
 		t.Fatalf("health unreadable must not end the release, got %q", ph)
 	}
+	if !containsSubstr(s.gh.statuses(), "PROMOTER slow: staging_up_slow") {
+		t.Fatalf("expected a staging_up_slow wake, got %v", s.gh.statuses())
+	}
+}
+
+func containsSubstr(list []string, want string) bool {
+	for _, s := range list {
+		if strings.Contains(s, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestBC2_RehearseWithHoldConfig(t *testing.T) {
@@ -1075,9 +1095,11 @@ func TestBC3_HoldLeavesNoOpenProductionMR(t *testing.T) {
 	s := newStack(t, "v0.1.0", func(c *Config) { c.MRTimeout = c.MRPollInterval })
 	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
 	s.p.Tick()
-	s.prod.mu.Lock()
-	s.prod.Code = 503
-	s.prod.mu.Unlock()
+	// The production deploy file no longer gives a usable version, so every
+	// tick fails and the ten-failure rule holds production.
+	s.gl.mu.Lock()
+	s.gl.RawFile = strings.Replace(deployFileSample, "0.0.9", "dev", -1)
+	s.gl.mu.Unlock()
 	for i := 0; i < maxTickFailures; i++ {
 		s.p.Tick()
 	}
@@ -1097,5 +1119,35 @@ func TestBC3_SlowWakeHasNoDetail(t *testing.T) {
 		if strings.Contains(st, "merge request") {
 			t.Fatalf("public status carries detail: %q", st)
 		}
+	}
+}
+
+// --- Brian's Claude round 5 (BC4) ---
+
+// Staging is down because v0.1.0 broke it. The release that fixes it must
+// still be promoted: the deploy file says what is deployed.
+func TestBC4_BrokenStagingTakesTheFix(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.mu.Lock()
+	s.staging.Code = 503
+	s.staging.mu.Unlock()
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatalf("no staging MR for the fix: %+v", s.state.Get("v0.1.1"))
+	}
+}
+
+// Same for production: the reviewed unhold line names the fix, production is
+// down, and the fix must still go out.
+func TestBC4_BrokenProductionTakesTheFix(t *testing.T) {
+	s := newStack(t, "v0.1.1", func(c *Config) { c.UnholdProduction = "v0.1.1" })
+	s.state.ProductionHold, s.state.HoldTag = true, "v0.1.0"
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging"}
+	s.prod.mu.Lock()
+	s.prod.Code = 503
+	s.prod.mu.Unlock()
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
+		t.Fatalf("no production MR for the fix: %+v", s.state.Get("v0.1.1"))
 	}
 }

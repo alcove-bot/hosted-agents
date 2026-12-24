@@ -351,15 +351,16 @@ func (p *Promoter) process(rel Release, phase string) error {
 	// failure streak escalates it. Past staging the production target
 	// decides, and its check runs at the write.
 	if phase != PhaseStagingGreen && phase != PhaseProdPending && phase != PhaseProdHold {
-		h, herr := p.Staging.fetch()
-		if herr != nil {
-			return fmt.Errorf("read staging health: %w", herr)
+		raw, rerr := p.GL.rawFile(p.Cfg.UpstreamBranch, p.Cfg.DeployFile)
+		if rerr != nil {
+			return fmt.Errorf("read the deploy file: %w", rerr)
 		}
-		if !usableVersion(h.Version) {
-			return fmt.Errorf("staging health reports an unusable version %q; nothing written", h.Version)
+		live, verr := p.deployedVersion("staging", p.Cfg.StagingNamespace, p.Staging, raw)
+		if verr != nil {
+			return verr
 		}
-		if newerVersion(h.Version, tag) {
-			if serr := p.supersede(rel, "staging", h.Version); serr != nil {
+		if newerVersion(live, tag) {
+			if serr := p.supersede(rel, "staging", live); serr != nil {
 				return serr
 			}
 			return errSuperseded
@@ -496,8 +497,17 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			return p.stop(rel, "suite_failed", err.Error())
 		}
 	} else {
-		if _, err := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
-			return p.stop(rel, "staging_never_up", err.Error())
+		h, werr := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval)
+		if werr != nil {
+			// Health that never answered is a broken install, not a
+			// failed rollout: the merge request is merged and the deploy
+			// file pins the release, so the promoter keeps waiting and
+			// nudges once. An install that answered with a different
+			// version after the timeout rolled out nothing: a stop.
+			if h == (Health{}) {
+				return p.slowWake(rel, "staging_up_slow", werr.Error())
+			}
+			return p.stop(rel, "staging_never_up", werr.Error())
 		}
 		if phase != PhaseStagingUp {
 			p.setPhase(tag, PhaseStagingUp, "")
@@ -631,13 +641,16 @@ func (p *Promoter) closeOwnMR(tag, target string) (int, error) {
 		return 0, err
 	}
 	if mr.Author.Username != login {
-		return 0, fmt.Errorf("MR !%d titled %q is authored by %q, not the promoter",
-			mr.IID, title, mr.Author.Username)
+		// Someone else's merge request is not ours to close: say so once
+		// and treat it as nothing to close, so it never lands in the owed
+		// list to be retried forever.
+		p.logf("not closing MR !%d (%s): authored by %q, not the promoter", mr.IID, title, mr.Author.Username)
+		return 0, nil
 	}
 	branch := "alcove-" + tag + "-" + target
 	if mr.SourceBranch != branch {
-		return 0, fmt.Errorf("MR !%d titled %q is on branch %q, expected %q",
-			mr.IID, title, mr.SourceBranch, branch)
+		p.logf("not closing MR !%d (%s): on branch %q, expected %q", mr.IID, title, mr.SourceBranch, branch)
+		return 0, nil
 	}
 	if err := p.GL.closeMR(mr.IID); err != nil {
 		return mr.IID, err
@@ -668,9 +681,20 @@ func (p *Promoter) postOwedCloses() {
 	var still []string
 	for _, key := range p.State.CloseOwed {
 		tag, target, _ := strings.Cut(key, ":")
-		if _, err := p.closeOwnMR(tag, target); err != nil {
+		iid, err := p.closeOwnMR(tag, target)
+		if err != nil {
 			p.logf("closing the %s MR for %s still owed: %v", target, tag, err)
 			still = append(still, key)
+			continue
+		}
+		// A hold that could not close its production merge request at the
+		// time records it here once the owed close lands, so the release
+		// still resumes by reopening that same one.
+		if iid != 0 && target == "production" {
+			if st := p.State.Get(tag); st.Phase == PhaseProdHold && st.HoldClosedMR == 0 {
+				st.HoldClosedMR = iid
+				p.State.Set(tag, st)
+			}
 		}
 	}
 	if len(still) == 0 {
@@ -697,6 +721,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	tag := rel.Tag
 	title := "Promote " + tag + " to " + target
 	branch := "alcove-" + tag + "-" + target
+	raw, err := p.GL.rawFile(p.Cfg.UpstreamBranch, p.Cfg.DeployFile)
+	if err != nil {
+		return nil, false, err
+	}
 	if mr, err := p.GL.findMR(title); err != nil {
 		return nil, false, err
 	} else if mr != nil {
@@ -704,7 +732,7 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		// already carries /lgtm, so the merge bot can land it any moment.
 		// A found merge request is verified only after the version check,
 		// so an old one can never be merged into a downgrade.
-		if err := p.downgradeCheck(rel, target, namespace, live, nil); err != nil {
+		if err := p.downgradeCheck(rel, target, namespace, live, raw); err != nil {
 			return nil, false, err
 		}
 		if err := p.verifyMR(mr, branch, title); err != nil {
@@ -739,19 +767,12 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		return mr, false, nil
 	}
 
-	raw, err := p.GL.rawFile(p.Cfg.UpstreamBranch, p.Cfg.DeployFile)
-	if err != nil {
-		return nil, false, err
-	}
 	edited, err := BumpDeployFile(raw, namespace, tag)
 	if err != nil {
 		return nil, false, err
 	}
-	// The downgrade refusal, right before the write: whatever the target
-	// runs now (its health endpoint) and whatever the deploy file's own
-	// target block already pins (its ref and its BRIDGE_IMAGE_TAG) must not
-	// be newer than this tag.
-	if err := p.downgradeCheck(rel, target, namespace, live, &raw); err != nil {
+	// The downgrade refusal, right before the write.
+	if err := p.downgradeCheck(rel, target, namespace, live, raw); err != nil {
 		return nil, false, err
 	}
 	// The target block already pins this release: there is nothing to
@@ -787,54 +808,65 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	return mr, true, nil
 }
 
-// downgradeCheck refuses to promote a release older than what the target
-// already runs: its health endpoint, and — only on the create path, where
-// the deploy file is in hand — the target block's own pinned ref and
-// BRIDGE_IMAGE_TAG, because ref: main says nothing about the version. A
-// health endpoint that cannot be read is never a silent pass: nothing is
-// written and the error is retried next tick.
-func (p *Promoter) downgradeCheck(rel Release, target, namespace string, live *HealthPoller, raw *string) error {
-	if live != nil {
-		h, err := live.fetch()
-		if err != nil {
-			return fmt.Errorf("read %s health: %w", target, err)
-		}
-		if !usableVersion(h.Version) {
-			return fmt.Errorf("%s health reports an unusable version %q; nothing written", target, h.Version)
-		}
-		if newerVersion(h.Version, rel.Tag) {
-			if serr := p.supersede(rel, target, h.Version); serr != nil {
-				return serr
-			}
-			return fmt.Errorf("%w: %s already runs %s, refusing to promote %s",
-				errSuperseded, target, h.Version, rel.Tag)
+// deployedVersion reads what the target already runs from two sources: the
+// deploy file, which is the source of truth (its target block's ref and
+// BRIDGE_IMAGE_TAG), and the health endpoint, which only adds. Health that
+// does not answer, or answers without a usable version, is logged and
+// skipped: a broken install is exactly the case where health cannot be
+// read, and the release that fixes it must still go through. Only a deploy
+// file whose target block gives no usable version at all is an error:
+// nothing is written and the tick retries.
+func (p *Promoter) deployedVersion(target, namespace string, live *HealthPoller, raw string) (string, error) {
+	var newest string
+	// The deploy file first: the source of truth for what is deployed.
+	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" {
+		if usableVersion(cur) {
+			newest = cur
+		} else {
+			p.logf("the deploy file pins ref %q for %s, not a vX.Y.Z tag; ignoring it", cur, namespace)
 		}
 	}
-	if raw != nil {
-		if cur, ok := CurrentTargetRef(*raw, namespace); ok && cur != "main" {
-			if !usableVersion(cur) {
-				return fmt.Errorf("the deploy file pins ref %q for %s, not a vX.Y.Z tag; nothing written", cur, namespace)
+	if v, ok := CurrentTargetImageTag(raw, namespace); ok {
+		if usableVersion(v) {
+			if vv := "v" + strings.TrimPrefix(v, "v"); newest == "" || newerTag(vv, newest) {
+				newest = vv
 			}
-			if newerTag(cur, rel.Tag) {
-				if serr := p.supersede(rel, "the deploy file for "+namespace, cur); serr != nil {
-					return serr
-				}
-				return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
-					errSuperseded, cur, namespace, rel.Tag)
-			}
+		} else {
+			p.logf("the deploy file pins BRIDGE_IMAGE_TAG %q for %s, not a vX.Y.Z version; ignoring it", v, namespace)
 		}
-		if v, ok := CurrentTargetImageTag(*raw, namespace); ok {
-			if !usableVersion(v) {
-				return fmt.Errorf("the deploy file pins BRIDGE_IMAGE_TAG %q for %s, not a vX.Y.Z version; nothing written", v, namespace)
-			}
-			if newerVersion(v, rel.Tag) {
-				if serr := p.supersede(rel, "the deploy file for "+namespace, "v"+v); serr != nil {
-					return serr
-				}
-				return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
-					errSuperseded, v, namespace, rel.Tag)
-			}
+	}
+	if newest == "" {
+		return "", fmt.Errorf("the deploy file gives no version for %s; nothing written", namespace)
+	}
+	// Health only adds: a usable version there that is newer than the file
+	// counts too, but an unreadable endpoint never blocks the release.
+	if live != nil {
+		if h, err := live.fetch(); err != nil {
+			p.logf("%s health unreadable (%v); the deploy file decides", target, err)
+		} else if !usableVersion(h.Version) {
+			p.logf("%s health reports an unusable version %q; the deploy file decides", target, h.Version)
+		} else if newerVersion(h.Version, newest) {
+			newest = h.Version
 		}
+	}
+	return newest, nil
+}
+
+// downgradeCheck refuses to promote a release older than what the target
+// already runs, per deployedVersion: the deploy file decides, health only
+// adds. It runs on the found-merge-request path too — that one already
+// carries /lgtm, so the merge bot can land it any moment.
+func (p *Promoter) downgradeCheck(rel Release, target, namespace string, live *HealthPoller, raw string) error {
+	live2, err := p.deployedVersion(target, namespace, live, raw)
+	if err != nil {
+		return err
+	}
+	if newerVersion(live2, rel.Tag) {
+		if serr := p.supersede(rel, target, live2); serr != nil {
+			return serr
+		}
+		return fmt.Errorf("%w: %s already runs %s, refusing to promote %s",
+			errSuperseded, target, live2, rel.Tag)
 	}
 	return nil
 }
