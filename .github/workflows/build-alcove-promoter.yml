@@ -25,6 +25,20 @@ jobs:
           cd .buzz/images/alcove-promoter
           go test ./...
           go vet ./...
+      - name: Build (no push on pull requests)
+        run: podman build -t alcove-promoter:pr .buzz/images/alcove-promoter
+      - name: The image must refuse to start with no flag
+        # No test runs the image anywhere else; this proves the built
+        # artifact refuses to become a writer without an explicit flag, and
+        # that the CA steps in the Containerfile actually build.
+        run: |
+          set +e
+          out=$(podman run --rm alcove-promoter:pr 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          [ "$rc" -ne 0 ] || { echo "the image started with no flag"; exit 1; }
+          echo "$out" | grep -q "refusing to start" || { echo "unexpected refusal output"; exit 1; }
 
   build:
     # Never on pull requests: it logs into ghcr and pushes an image tagged

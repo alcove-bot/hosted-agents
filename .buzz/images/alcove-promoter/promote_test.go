@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The scenarios Brian's Claude asked for, run against fakes: a failed test,
@@ -87,6 +89,93 @@ func TestFailedSuiteStopsRelease(t *testing.T) {
 	}
 	if s.suite.Calls != calls {
 		t.Fatal("stopped release was retried")
+	}
+}
+
+// The newest release can be older than the staging suite (the suite landed
+// after it). In rehearsal only that is an assumption, printed and passed
+// over; a real promotion still fails on it. One test for each, plus the
+// SuiteRunner's own detection of the missing file.
+
+func TestRehearseAssumesTagPredatesSuite(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.suite.Err = fmt.Errorf("%w: v0.1.0 has no ./staging-tests/run.sh", errSuiteMissing)
+	var logs []string
+	collect := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	s.p.Logf = collect
+	s.p.GH.Logf = collect
+	s.p.GL.Logf = collect
+	if err := s.p.Rehearse(); err != nil {
+		t.Fatalf("rehearsal must assume a tag that predates the suite: %v", err)
+	}
+	found := false
+	for _, l := range logs {
+		if l == "ASSUMED: v0.1.0 predates the staging suite" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing the assumption line; logs:\n%s", strings.Join(logs, "\n"))
+	}
+}
+
+func TestRealRunFailsWhenTagPredatesSuite(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = fmt.Errorf("%w: v0.1.0 has no ./staging-tests/run.sh", errSuiteMissing)
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	st := s.state.Get("v0.1.0")
+	if st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "suite_failed") {
+		t.Fatalf("want stopped on suite_failed, got %+v", st)
+	}
+	if !strings.Contains(st.Note, "predates the staging suite") {
+		t.Fatalf("the stop note must say the tag predates the suite, got %q", st.Note)
+	}
+	if s.gl.mrByTitle("Promote v0.1.0 to production") != nil {
+		t.Fatal("a tag that predates the suite must never reach production")
+	}
+}
+
+func TestSuiteRunnerReportsMissingSuiteFile(t *testing.T) {
+	// A local repo tagged before the suite directory existed.
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.WriteFile(repo+"/README", []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README")
+	run("commit", "-qm", "init")
+	run("tag", "v0.1.0")
+
+	s := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
+	err := s.Run("v0.1.0", "http://example.invalid")
+	if !errors.Is(err, errSuiteMissing) {
+		t.Fatalf("want errSuiteMissing, got %v", err)
+	}
+	// The same repo with the suite file present gets past the check.
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "add suite")
+	run("tag", "-f", "v0.1.0")
+	s2 := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
+	if err := s2.Run("v0.1.0", "http://example.invalid"); err != nil {
+		t.Fatalf("suite with the file present must run: %v", err)
 	}
 }
 
