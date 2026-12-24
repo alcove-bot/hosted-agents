@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -73,6 +74,7 @@ func (p *Promoter) Tick() error {
 	// tick until it lands; GitHub statuses are the only channel that wakes
 	// alcove-dev, so losing one silences the promoter for good.
 	p.postOwedWakes()
+	p.postOwedCloses()
 
 	rels, err := p.GH.ListReleases()
 	if err != nil {
@@ -207,6 +209,15 @@ func newerVersion(ver, tag string) bool {
 	return newerTag("v"+strings.TrimPrefix(ver, "v"), tag)
 }
 
+// usableVersion reports whether a version read from an install or a deploy
+// file parses as a full vX.Y.Z tag, with or without the v prefix. One that
+// does not ("", "dev", "latest") is unreadable, never silently older: the
+// caller writes nothing, returns the error and retries next tick.
+func usableVersion(v string) bool {
+	_, ok := parseTag("v" + strings.TrimPrefix(v, "v"))
+	return ok
+}
+
 func parseTag(t string) ([3]int, bool) {
 	var v [3]int
 	if !strings.HasPrefix(t, "v") {
@@ -259,9 +270,23 @@ func (p *Promoter) stop(rel Release, code, detail string) error {
 // Staging keeps running new releases; nothing is rolled back.
 func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 	p.logf("production hold on %s: %s: %s", rel.Tag, code, detail)
+	st := ReleaseState{Phase: PhaseProdHold, Note: code + ": " + detail}
+	// The open production merge request already carries /lgtm, and a hold
+	// can last for days: the merge bot must not land it while nobody is
+	// watching. The promoter closes it itself, records that it did, and
+	// reopens the same one when the release resumes. One closed by a person
+	// is a decision and is never reopened.
+	iid, err := p.closeOwnMR(rel.Tag, "production")
+	if err != nil {
+		p.logf("closing the production MR for the hold: %v; keeping it owed", err)
+		p.State.CloseOwed = append(p.State.CloseOwed, rel.Tag+":production")
+	} else if iid != 0 {
+		st.HoldClosedMR = iid
+		st.Note = st.Note + "; the promoter closed production MR !" + strconv.Itoa(iid)
+	}
 	p.State.ProductionHold = true
 	p.State.HoldTag = rel.Tag
-	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseProdHold, Note: code + ": " + detail})
+	p.State.Set(rel.Tag, st)
 	p.oweWake(rel.Sha, "failure", "PROMOTER production hold: "+code)
 	if err := p.save(); err != nil {
 		return err
@@ -329,6 +354,9 @@ func (p *Promoter) process(rel Release, phase string) error {
 		h, herr := p.Staging.fetch()
 		if herr != nil {
 			return fmt.Errorf("read staging health: %w", herr)
+		}
+		if !usableVersion(h.Version) {
+			return fmt.Errorf("staging health reports an unusable version %q; nothing written", h.Version)
 		}
 		if newerVersion(h.Version, tag) {
 			if serr := p.supersede(rel, "staging", h.Version); serr != nil {
@@ -435,7 +463,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	// with a failure stops the release.
 	if err := p.GH.WaitReleaseRun(tag, p.Cfg.ReleaseRunTimeout, p.Cfg.HealthPollInterval); err != nil {
 		if errors.Is(err, errSlow) {
-			return p.slowWake(rel, err.Error())
+			return p.slowWake(rel, "release_run_slow", err.Error())
 		}
 		return p.stop(rel, "release_run_not_done", err.Error())
 	}
@@ -452,7 +480,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
 				if errors.Is(err, errSlow) {
-					return p.slowWake(rel, err.Error())
+					return p.slowWake(rel, "staging_mr_slow", err.Error())
 				}
 				return p.stop(rel, "staging_mr_not_merged", err.Error())
 			}
@@ -499,7 +527,7 @@ func (p *Promoter) promoteProduction(rel Release) error {
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
 				if errors.Is(err, errSlow) {
-					return p.slowWake(rel, err.Error())
+					return p.slowWake(rel, "prod_mr_slow", err.Error())
 				}
 				return p.holdProduction(rel, "prod_mr_not_merged", err.Error())
 			}
@@ -566,41 +594,92 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 
 // slowWake nudges alcove-dev once about a slow step and reports the release
 // as slow: it keeps its place and its failure streak, and the next tick
-// checks again. The wake is posted once per release, not every tick.
-func (p *Promoter) slowWake(rel Release, what string) error {
+// checks again. The wake is posted once per release, not every tick. The
+// status is public, so it carries the fixed reason code only; the detail
+// goes in the pod log.
+func (p *Promoter) slowWake(rel Release, code, detail string) error {
 	st := p.State.Get(rel.Tag)
 	if !st.SlowWarned {
 		st.SlowWarned = true
 		p.State.Set(rel.Tag, st)
-		p.oweWake(rel.Sha, "pending", "PROMOTER slow: "+what)
+		p.oweWake(rel.Sha, "pending", "PROMOTER slow: "+code)
 		if err := p.save(); err != nil {
 			return err
 		}
 		p.postOwedWakes()
 	}
-	p.logf("%s is slow (%s); keeping it and checking again next tick", rel.Tag, what)
+	p.logf("%s is slow (%s: %s); keeping it and checking again next tick", rel.Tag, code, detail)
 	return errSlow
+}
+
+// closeOwnMR finds the release's still-open promotion merge request for one
+// target, verifies it is the promoter's own — same author and branch, as
+// verifyMR checks — closes it and returns its IID. A merge request carrying
+// the same title by anyone else, or on any other branch, stays untouched.
+// A zero IID means nothing was open.
+func (p *Promoter) closeOwnMR(tag, target string) (int, error) {
+	title := "Promote " + tag + " to " + target
+	mr, err := p.GL.findMR(title)
+	if err != nil {
+		return 0, err
+	}
+	if mr == nil || mr.State != "opened" {
+		return 0, nil
+	}
+	login, err := p.GL.botLogin()
+	if err != nil {
+		return 0, err
+	}
+	if mr.Author.Username != login {
+		return 0, fmt.Errorf("MR !%d titled %q is authored by %q, not the promoter",
+			mr.IID, title, mr.Author.Username)
+	}
+	branch := "alcove-" + tag + "-" + target
+	if mr.SourceBranch != branch {
+		return 0, fmt.Errorf("MR !%d titled %q is on branch %q, expected %q",
+			mr.IID, title, mr.SourceBranch, branch)
+	}
+	if err := p.GL.closeMR(mr.IID); err != nil {
+		return mr.IID, err
+	}
+	p.logf("closed MR !%d (%s)", mr.IID, title)
+	return mr.IID, nil
 }
 
 // closePromotionMRs closes the release's still-open promotion merge
 // requests, both targets: a superseded or stopped release must never leave
 // one behind, because it carries /lgtm and the merge bot can land it later.
+// A close that fails stays owed, like a wake, and is retried every tick.
 func (p *Promoter) closePromotionMRs(tag string) {
 	for _, target := range []string{"staging", "production"} {
-		title := "Promote " + tag + " to " + target
-		mr, err := p.GL.findMR(title)
-		if err != nil {
-			p.logf("find %q to close it: %v", title, err)
-			continue
+		if _, err := p.closeOwnMR(tag, target); err != nil {
+			p.logf("close the %s MR for %s: %v; keeping it owed", target, tag, err)
+			p.State.CloseOwed = append(p.State.CloseOwed, tag+":"+target)
 		}
-		if mr == nil || mr.State != "opened" {
-			continue
+	}
+}
+
+// postOwedCloses retries the merge requests whose close failed: each one
+// that lands is dropped from the list.
+func (p *Promoter) postOwedCloses() {
+	if len(p.State.CloseOwed) == 0 {
+		return
+	}
+	var still []string
+	for _, key := range p.State.CloseOwed {
+		tag, target, _ := strings.Cut(key, ":")
+		if _, err := p.closeOwnMR(tag, target); err != nil {
+			p.logf("closing the %s MR for %s still owed: %v", target, tag, err)
+			still = append(still, key)
 		}
-		if err := p.GL.closeMR(mr.IID); err != nil {
-			p.logf("close MR !%d (%s): %v", mr.IID, title, err)
-			continue
-		}
-		p.logf("closed MR !%d (%s): the release is over", mr.IID, title)
+	}
+	if len(still) == 0 {
+		p.State.CloseOwed = nil
+	} else {
+		p.State.CloseOwed = still
+	}
+	if err := p.save(); err != nil {
+		p.logf("updating owed closes: %v", err)
 	}
 }
 
@@ -630,6 +709,22 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		}
 		if err := p.verifyMR(mr, branch, title); err != nil {
 			return nil, false, err
+		}
+		// A hold that closed this very merge request reopens the same one
+		// when the release resumes: the promoter closed it itself and
+		// recorded the IID. One closed by a person is a decision; it stays
+		// closed and waitMR reports it.
+		if st := p.State.Get(tag); st.HoldClosedMR != 0 && st.HoldClosedMR == mr.IID && mr.State == "closed" {
+			if err := p.GL.reopenMR(mr.IID); err != nil {
+				return nil, false, err
+			}
+			mr.State = "opened"
+			st.HoldClosedMR = 0
+			p.State.Set(tag, st)
+			if err := p.save(); err != nil {
+				return nil, false, err
+			}
+			p.logf("reopened MR !%d (%s); the hold on %s lifted", mr.IID, title, tag)
 		}
 		ok, err := p.GL.hasLGTM(mr.IID)
 		if err != nil {
@@ -704,6 +799,9 @@ func (p *Promoter) downgradeCheck(rel Release, target, namespace string, live *H
 		if err != nil {
 			return fmt.Errorf("read %s health: %w", target, err)
 		}
+		if !usableVersion(h.Version) {
+			return fmt.Errorf("%s health reports an unusable version %q; nothing written", target, h.Version)
+		}
 		if newerVersion(h.Version, rel.Tag) {
 			if serr := p.supersede(rel, target, h.Version); serr != nil {
 				return serr
@@ -713,19 +811,29 @@ func (p *Promoter) downgradeCheck(rel Release, target, namespace string, live *H
 		}
 	}
 	if raw != nil {
-		if cur, ok := CurrentTargetRef(*raw, namespace); ok && cur != "main" && newerTag(cur, rel.Tag) {
-			if serr := p.supersede(rel, "the deploy file for "+namespace, cur); serr != nil {
-				return serr
+		if cur, ok := CurrentTargetRef(*raw, namespace); ok && cur != "main" {
+			if !usableVersion(cur) {
+				return fmt.Errorf("the deploy file pins ref %q for %s, not a vX.Y.Z tag; nothing written", cur, namespace)
 			}
-			return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
-				errSuperseded, cur, namespace, rel.Tag)
+			if newerTag(cur, rel.Tag) {
+				if serr := p.supersede(rel, "the deploy file for "+namespace, cur); serr != nil {
+					return serr
+				}
+				return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
+					errSuperseded, cur, namespace, rel.Tag)
+			}
 		}
-		if v, ok := CurrentTargetImageTag(*raw, namespace); ok && newerVersion(v, rel.Tag) {
-			if serr := p.supersede(rel, "the deploy file for "+namespace, "v"+v); serr != nil {
-				return serr
+		if v, ok := CurrentTargetImageTag(*raw, namespace); ok {
+			if !usableVersion(v) {
+				return fmt.Errorf("the deploy file pins BRIDGE_IMAGE_TAG %q for %s, not a vX.Y.Z version; nothing written", v, namespace)
 			}
-			return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
-				errSuperseded, v, namespace, rel.Tag)
+			if newerVersion(v, rel.Tag) {
+				if serr := p.supersede(rel, "the deploy file for "+namespace, "v"+v); serr != nil {
+					return serr
+				}
+				return fmt.Errorf("%w: the deploy file already pins %s for %s, refusing to promote %s",
+					errSuperseded, v, namespace, rel.Tag)
+			}
 		}
 	}
 	return nil

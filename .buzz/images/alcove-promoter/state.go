@@ -31,6 +31,11 @@ type ReleaseState struct {
 	// holds) and alcove-dev is woken, instead of failing silently in the
 	// pod log forever.
 	FailCount int `json:"fail_count,omitempty"`
+	// HoldClosedMR is the production merge request the promoter itself
+	// closed when a hold started, so the release resumes by reopening that
+	// same MR. A merge request closed by anyone else is a decision and is
+	// never reopened.
+	HoldClosedMR int `json:"hold_closed_mr,omitempty"`
 	// SlowWarned records that the one-time slow wake for this release has
 	// been posted: slow is not failed, and the nudge must not repeat every
 	// tick.
@@ -68,6 +73,10 @@ type State struct {
 	// UnholdConsumed records the tag the unhold line already lifted a hold
 	// with; the line works once and is then ignored until it is removed.
 	UnholdConsumed string `json:"unhold_consumed,omitempty"`
+	// CloseOwed holds "tag:target" promotion merges whose close failed and
+	// are retried on every tick: a superseded or stopped release must never
+	// leave an open /lgtm'd MR behind.
+	CloseOwed []string `json:"close_owed,omitempty"`
 	// WakeOwed holds every status that could not be posted when it was
 	// owed, in order; each is retried on every tick until it lands. A list,
 	// not one entry: a second stop before the first wake posts must not

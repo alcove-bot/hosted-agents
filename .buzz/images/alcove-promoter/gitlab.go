@@ -354,26 +354,30 @@ func (g *GitLabClient) note(iid int, body string) error {
 	return nil
 }
 
-// closeMR closes an open merge request: a release that is superseded or
-// stopped must never leave an open promotion MR behind, because it already
-// carries /lgtm and the self-service merge bot can land it later and
-// downgrade the target.
-func (g *GitLabClient) closeMR(iid int) error {
+// updateMRState closes or reopens a merge request. A release that is
+// superseded or stopped must never leave an open promotion MR behind,
+// because it already carries /lgtm and the self-service merge bot can land
+// it later and downgrade the target; the promoter reopens the one it closed
+// itself when a hold started, once the release resumes.
+func (g *GitLabClient) updateMRState(iid int, event string) error {
 	if g.DryRun {
-		g.logf("DRY: would close MR !%d", iid)
+		g.logf("DRY: would %s MR !%d", event, iid)
 		return nil
 	}
-	payload := map[string]any{"state_event": "close"}
+	payload := map[string]any{"state_event": event}
 	code, err := g.do(http.MethodPut,
 		fmt.Sprintf("/projects/%s/merge_requests/%d", encPath(g.Upstream), iid), payload, nil)
 	if err != nil {
 		return err
 	}
 	if code != http.StatusOK {
-		return fmt.Errorf("close MR !%d: HTTP %d", iid, code)
+		return fmt.Errorf("%s MR !%d: HTTP %d", event, iid, code)
 	}
 	return nil
 }
+
+func (g *GitLabClient) closeMR(iid int) error  { return g.updateMRState(iid, "close") }
+func (g *GitLabClient) reopenMR(iid int) error { return g.updateMRState(iid, "reopen") }
 
 // getMR fetches one merge request's current state.
 func (g *GitLabClient) getMR(iid int) (*mrInfo, error) {

@@ -1043,3 +1043,59 @@ func TestBC2_StartAfterIgnoresOlder(t *testing.T) {
 		}
 	}
 }
+
+// --- Brian's Claude round 4 (BC3) ---
+
+// An install that answers without a usable version is unreadable, not newer.
+func TestBC3_EmptyVersionIsNotNewer(t *testing.T) {
+	for _, ver := range []string{"", "dev"} {
+		s := newStack(t, "v0.1.0", nil)
+		s.staging.set(ver)
+		s.p.Tick()
+		if st := s.state.Get("v0.1.0"); st.Phase == PhaseSuperseded {
+			t.Errorf("version %q: %+v", ver, st)
+		}
+	}
+}
+
+// Only the promoter's own merge requests may be closed.
+func TestBC3_ForeignMRIsNotClosed(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MRs = append(s.gl.MRs, &glMR{IID: 50, Title: "Promote v0.1.0 to staging", State: "opened",
+		SourceBranch: "someone", Author: "person", Files: []string{"other.yml"}})
+	s.staging.set("0.1.1")
+	s.p.Tick()
+	if mr := s.gl.mrByTitle("Promote v0.1.0 to staging"); mr.State != "opened" {
+		t.Fatalf("closed another author's MR: %+v", mr)
+	}
+}
+
+// A production hold must not leave an open /lgtm'd production MR behind.
+func TestBC3_HoldLeavesNoOpenProductionMR(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.MRTimeout = c.MRPollInterval })
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.p.Tick()
+	s.prod.mu.Lock()
+	s.prod.Code = 503
+	s.prod.mu.Unlock()
+	for i := 0; i < maxTickFailures; i++ {
+		s.p.Tick()
+	}
+	if !s.state.ProductionHold {
+		t.Fatalf("expected a hold: %+v", s.state)
+	}
+	if mr := s.gl.mrByTitle("Promote v0.1.0 to production"); mr != nil && mr.State == "opened" {
+		t.Fatal("production is on hold, and its open /lgtm'd MR can still merge")
+	}
+}
+
+// Public statuses carry reason codes only.
+func TestBC3_SlowWakeHasNoDetail(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.MRTimeout = c.MRPollInterval })
+	s.p.Tick()
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "merge request") {
+			t.Fatalf("public status carries detail: %q", st)
+		}
+	}
+}

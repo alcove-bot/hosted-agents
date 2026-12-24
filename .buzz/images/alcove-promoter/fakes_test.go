@@ -329,12 +329,16 @@ func newFakeGL(t *testing.T) *fakeGL {
 				StateEvent string `json:"state_event"`
 			}
 			json.NewDecoder(r.Body).Decode(&body)
-			if body.StateEvent != "close" {
+			if body.StateEvent != "close" && body.StateEvent != "reopen" {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "only state_event=close is supported")
+				fmt.Fprint(w, "only state_event=close and state_event=reopen are supported")
 				return
 			}
-			mr.State = "closed"
+			if body.StateEvent == "close" {
+				mr.State = "closed"
+			} else {
+				mr.State = "opened"
+			}
 			fmt.Fprint(w, `{}`)
 		// one MR: notes listing, note posting, changes, poll state
 		case strings.Contains(path, "/merge_requests/") && strings.HasSuffix(path, "/notes"):

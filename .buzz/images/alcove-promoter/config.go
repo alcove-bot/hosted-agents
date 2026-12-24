@@ -143,8 +143,8 @@ func LoadConfig(path string) (Config, error) {
 		case "unhold_production":
 			cfg.UnholdProduction = val
 		case "start_after":
-			if !strings.HasPrefix(val, "v") {
-				return cfg, fmt.Errorf("config %s:%d: start_after must be a v-tag, got %q", path, i+1, val)
+			if _, ok := parseTag(val); !ok {
+				return cfg, fmt.Errorf("config %s:%d: start_after must be a full vX.Y.Z tag, got %q", path, i+1, val)
 			}
 			cfg.StartAfter = val
 		default:
