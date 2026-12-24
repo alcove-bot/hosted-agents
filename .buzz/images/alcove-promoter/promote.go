@@ -534,8 +534,16 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			// answered at all, or an install that answered with something
 			// else. Both are public fixed wordings, no error detail.
 			wake := "PROMOTER stopped: staging_never_up: health never answered"
-			if h.Status != "" || h.Version != "" {
-				wake = "PROMOTER stopped: staging_never_up: staging stayed on " + h.Version
+			if h.Version != "" || h.Status != "" {
+				switch {
+				case h.Version == strings.TrimPrefix(tag, "v"):
+					// The version is there but not healthy: saying it
+					// "stayed on" it would read as a rollout that never
+					// happened.
+					wake = "PROMOTER stopped: staging_never_up: staging is unhealthy on " + h.Version
+				default:
+					wake = "PROMOTER stopped: staging_never_up: staging stayed on " + h.Version
+				}
 			}
 			return p.stopWake(rel, "staging_never_up", werr.Error(), wake)
 		}
@@ -797,18 +805,17 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 		return mr, false, nil
 	}
 
-	// Pin the upstream head first: the deploy file is read at this exact
-	// sha and the branch is cut from the same one, so a merge that lands
-	// in between can conflict with this merge request but never be undone
-	// by its commit.
-	ref, err := p.GL.upstreamBranchSHA()
-	if err != nil {
+	// Close first: end every older unfinished release on this target
+	// before pinning the upstream head, so a merge of theirs that lands
+	// right as it is closed is inside the sha this edit starts from.
+	if err := p.takeOverOlder(rel, target); err != nil {
 		return nil, false, err
 	}
-	// Close first: end every older unfinished release on this target
-	// before reading the deploy file for the write, so an open merge
-	// request of theirs can never land on top of this release's edit.
-	if err := p.takeOverOlder(rel, target); err != nil {
+	// Then pin: the deploy file is read at this exact sha and the branch
+	// is cut from the same one, so a merge that lands after the pin can
+	// conflict with this merge request but never be undone by its commit.
+	ref, err := p.GL.upstreamBranchSHA()
+	if err != nil {
 		return nil, false, err
 	}
 	// Then read: an older merge request that merged in the meantime has

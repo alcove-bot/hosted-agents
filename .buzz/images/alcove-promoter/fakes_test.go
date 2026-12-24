@@ -241,7 +241,14 @@ type fakeGL struct {
 	// RawFiles, when set, is served per ref instead: what a branch name
 	// and a pinned sha return can differ, as after a merge.
 	RawFiles map[string]string
-	nextIID  int
+	// HeadSha is what the upstream branch points at; it moves when a
+	// merge lands, mid-test.
+	HeadSha string // "upsha" until a test moves it
+	// OnClose runs while the state_event handler holds the lock, right
+	// after a merge request close: the moment a merge can land on the
+	// upstream.
+	OnClose func(f *fakeGL, iid int)
+	nextIID int
 	// FailCloses: the next N MR close requests fail with 500 (then succeed).
 	FailCloses int
 }
@@ -251,6 +258,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 		FileContents: map[string]string{},
 		Branches:     map[string]string{},
 		RawFile:      deployFileSample,
+		HeadSha:      "upsha",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +365,9 @@ func newFakeGL(t *testing.T) *fakeGL {
 			}
 			if body.StateEvent == "close" {
 				mr.State = "closed"
+				if f.OnClose != nil {
+					f.OnClose(f, iid)
+				}
 			} else {
 				mr.State = "opened"
 			}
@@ -422,7 +433,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 			}
 		// upstream branch head
 		case path == "/projects/up/app/repository/branches/master" && r.Method == "GET":
-			fmt.Fprint(w, `{"commit": {"id": "upsha"}}`)
+			fmt.Fprintf(w, `{"commit": {"id": %q}}`, f.HeadSha)
 		// branch creation on the fork
 		case path == "/projects/7/repository/branches" && r.Method == "POST":
 			branch, ref := r.URL.Query().Get("branch"), r.URL.Query().Get("ref")
@@ -431,7 +442,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 				fmt.Fprint(w, "branch and ref query parameters required")
 				return
 			}
-			if ref != "upsha" {
+			if ref != f.HeadSha {
 				w.WriteHeader(400)
 				fmt.Fprint(w, "branches are cut from the upstream head, not the fork's")
 				return

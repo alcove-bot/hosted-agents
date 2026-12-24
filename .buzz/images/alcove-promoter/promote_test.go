@@ -1473,3 +1473,52 @@ func TestBC8_StagingNeverUpWakeNamesTheVersion(t *testing.T) {
 		t.Fatalf("the wake does not name the version it saw: %q", s.gh.Statuses)
 	}
 }
+
+// The older merge request merges just as the takeover closes it: the pin
+// is fetched after the close, so the sha the edit starts from — and the
+// branch is cut from — already contains that merge.
+func TestBC8_MergeDuringTakeoverIsInThePin(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	seedMR(s, 1, "Promote v0.1.0 to staging", "alcove-v0.1.0-staging", "opened")
+	s.gl.mu.Lock()
+	s.gl.RawFiles = map[string]string{"master": deployFileSample}
+	s.gl.OnClose = func(f *fakeGL, iid int) {
+		// The merge of the older merge request lands right as it is
+		// closed: the upstream head moves and the file at the new sha
+		// carries it.
+		f.HeadSha = "sha2"
+		f.RawFiles["sha2"] = deployFileStagingBumped
+	}
+	s.gl.mu.Unlock()
+	s.p.Tick()
+	want, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.a.yml", "v0.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.gl.FileContents["alcove-v0.1.1-staging"]; got != want {
+		t.Fatalf("the edit did not start from the sha that contains the merge:\n got: %s\nwant: %s", got, want)
+	}
+	if st := s.state.Get("v0.1.0"); st.Phase != PhaseSuperseded {
+		t.Fatalf("v0.1.0 not superseded: %+v", st)
+	}
+}
+
+// Staging reports the right version but is not healthy: the wake says so
+// instead of claiming staging "stayed on" the version it reached.
+func TestBC8_StagingNeverUpWakeUnhealthy(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	mergeAll(s, "v0.1.1")
+	s.staging.setUnhealthy()
+	s.p.Tick()
+	found := false
+	for _, st := range s.gh.Statuses {
+		if strings.Contains(st, "staging_never_up: staging is unhealthy on 0.1.1") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the wake does not say staging is unhealthy on the version: %q", s.gh.Statuses)
+	}
+}
