@@ -887,24 +887,12 @@ func TestBC2_HealthDown(t *testing.T) {
 		t.Fatalf("expected the deploy file to supersede v0.1.0, got %q", ph)
 	}
 	s.p.Tick()
-	// Unreadable health is retried, not a stop or a supersede: the fix is
-	// already pinned by the deploy file, so the promoter keeps waiting for
-	// the rollout and nudges once instead of stopping the release.
-	if ph := s.phase("v0.1.1"); ph == PhaseStopped || ph == PhaseSuperseded {
-		t.Fatalf("health unreadable must not end the release, got %q", ph)
+	// The fix is already pinned by the deploy file and staging stayed
+	// unreadable for the whole timeout after the merge: that is the
+	// release's own result now, so it stops and the wake fires.
+	if st := s.state.Get("v0.1.1"); st.Phase != PhaseStopped || !strings.HasPrefix(st.Note, "staging_never_up") {
+		t.Fatalf("expected staging_never_up, got %+v", st)
 	}
-	if !containsSubstr(s.gh.statuses(), "PROMOTER slow: staging_up_slow") {
-		t.Fatalf("expected a staging_up_slow wake, got %v", s.gh.statuses())
-	}
-}
-
-func containsSubstr(list []string, want string) bool {
-	for _, s := range list {
-		if strings.Contains(s, want) {
-			return true
-		}
-	}
-	return false
 }
 
 func TestBC2_RehearseWithHoldConfig(t *testing.T) {
@@ -1149,5 +1137,29 @@ func TestBC4_BrokenProductionTakesTheFix(t *testing.T) {
 	s.p.Tick()
 	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
 		t.Fatalf("no production MR for the fix: %+v", s.state.Get("v0.1.1"))
+	}
+}
+
+// --- Brian's Claude round 6 (BC5) ---
+
+// v0.1.0 is merged to staging and breaks it: health answers 503 from then
+// on. v0.1.1 is the fix. The broken release must end, so that the fix gets
+// its turn.
+func TestBC5_ReleaseThatBreaksStagingDoesNotBlockItsFix(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.staging.mu.Lock()
+	s.staging.Code = 503
+	s.staging.mu.Unlock()
+	s.p.Tick()
+	s.gl.mu.Lock()
+	s.gl.RawFile = deployFileStagingBumped
+	s.gl.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		s.p.Tick()
+	}
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatalf("the fix never got its turn: v0.1.0 is %+v, MRs %v", s.state.Get("v0.1.0"), s.gl.titles())
 	}
 }

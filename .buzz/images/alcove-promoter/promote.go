@@ -102,7 +102,16 @@ func (p *Promoter) Tick() error {
 			held = rel // remember the newest held one
 			continue
 		}
-		return p.finishTick(p.tickOne(rel, st.Phase))
+		err := p.tickOne(rel, st.Phase)
+		if errors.Is(err, errSlow) {
+			// A slow release does not block the line: it keeps its place,
+			// its failure streak and its single wake, and the next
+			// strictly newer unfinished release takes over this tick, so
+			// a merge bot behind forever or a release run that never
+			// starts cannot starve the fix.
+			continue
+		}
+		return p.finishTick(err)
 	}
 	if held.Tag != "" {
 		return p.finishTick(p.tickOne(held, PhaseProdHold))
@@ -111,9 +120,11 @@ func (p *Promoter) Tick() error {
 }
 
 // finishTick hides a terminal outcome from the caller: a release that
-// stopped or was superseded is a recorded decision, not a failed tick.
+// stopped or was superseded is a recorded decision, not a failed tick, and
+// a slow one keeps its place (a newer release may have taken over the
+// tick, but nothing failed).
 func (p *Promoter) finishTick(err error) error {
-	if errors.Is(err, errStopped) || errors.Is(err, errSuperseded) {
+	if errors.Is(err, errStopped) || errors.Is(err, errSuperseded) || errors.Is(err, errSlow) {
 		return nil
 	}
 	return err
@@ -126,7 +137,9 @@ func (p *Promoter) tickOne(rel Release, phase string) error {
 	err := p.process(rel, phase)
 	if errors.Is(err, errSlow) {
 		// Slow is not failed: the release keeps its place, its failure
-		// streak stays clean, and the next tick checks again.
+		// streak stays clean, and the next tick checks again. errSlow is
+		// returned to the caller so Tick can let a newer release take
+		// over this tick; finishTick hides it from the run loop.
 		st := p.State.Get(rel.Tag)
 		if st.FailCount != 0 || st.LastError != "" {
 			st.FailCount, st.LastError = 0, ""
@@ -135,7 +148,7 @@ func (p *Promoter) tickOne(rel Release, phase string) error {
 				return serr
 			}
 		}
-		return nil
+		return errSlow
 	}
 	if err == nil || errors.Is(err, errStopped) || errors.Is(err, errSuperseded) {
 		st := p.State.Get(rel.Tag)
@@ -497,17 +510,14 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			return p.stop(rel, "suite_failed", err.Error())
 		}
 	} else {
-		h, werr := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval)
-		if werr != nil {
-			// Health that never answered is a broken install, not a
-			// failed rollout: the merge request is merged and the deploy
-			// file pins the release, so the promoter keeps waiting and
-			// nudges once. An install that answered with a different
-			// version after the timeout rolled out nothing: a stop.
-			if h == (Health{}) {
-				return p.slowWake(rel, "staging_up_slow", werr.Error())
-			}
-			return p.stop(rel, "staging_never_up", werr.Error())
+		// After the merge, unreadable health for the whole timeout is the
+		// result of this release, whether staging answered with an old
+		// version or not at all: the release is stopped, the wake fires,
+		// and the next release gets its turn. (Before the write, in
+		// deployedVersion, unreadable health says nothing about this
+		// release and is skipped.)
+		if _, err := p.Staging.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
+			return p.stop(rel, "staging_never_up", err.Error())
 		}
 		if phase != PhaseStagingUp {
 			p.setPhase(tag, PhaseStagingUp, "")
