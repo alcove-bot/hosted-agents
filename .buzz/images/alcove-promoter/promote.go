@@ -795,6 +795,12 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	if p.GL.DryRun {
 		p.logf("DRY: deploy file write for %s, diff:\n%s", target, lineDiff(raw, edited))
 	}
+	// The takeover runs only here, at the write, after this release's own
+	// checks and release run: a newer release that is itself broken or
+	// still building never ends an older one.
+	if err := p.takeOverOlder(rel, target); err != nil {
+		return nil, false, err
+	}
 	// Branch from what upstream points at now, not from the fork's own
 	// branch: forks lag, and a lagging base would leak reversions into
 	// the merge request.
@@ -879,6 +885,63 @@ func (p *Promoter) downgradeCheck(rel Release, target, namespace string, live *H
 			errSuperseded, target, live2, rel.Tag)
 	}
 	return nil
+}
+
+// takeOverOlder closes every older unfinished release's still-open merge
+// request for the target, right before this release opens its own: an open
+// promotion merge request carries /lgtm, so leaving it behind lets the
+// merge bot land it after this release's write and undo it. Per target:
+// opening a staging merge request never touches an older release already
+// past staging, whose production merge request may still legitimately
+// land. An older merge request that turns out to be merged means the
+// deploy file changed under this release: write nothing and let the next
+// tick read the file again. A close that fails writes nothing either and
+// is retried by the next tick, not owed.
+func (p *Promoter) takeOverOlder(rel Release, target string) error {
+	rels, err := p.GH.ListReleases()
+	if err != nil {
+		return fmt.Errorf("list releases for the %s takeover: %w", target, err)
+	}
+	for _, older := range rels {
+		if !newerTag(rel.Tag, older.Tag) {
+			continue
+		}
+		st := p.State.Get(older.Tag)
+		if st.Phase == PhaseDone || st.Phase == PhaseStopped || st.Phase == PhaseSuperseded {
+			continue
+		}
+		title := "Promote " + older.Tag + " to " + target
+		mr, err := p.GL.findMR(title)
+		if err != nil {
+			return fmt.Errorf("find %q before opening %s's merge request: %w", title, rel.Tag, err)
+		}
+		if mr == nil || mr.State == "closed" {
+			continue
+		}
+		if mr.State == "merged" {
+			// Past this target already (an older release in production
+			// phases has its staging merge merged on purpose): not ours to
+			// touch. Otherwise it merged while this release was taking
+			// over: write nothing, the next tick reads the deploy file.
+			if target == "staging" &&
+				(st.Phase == PhaseStagingGreen || st.Phase == PhaseProdPending || st.Phase == PhaseProdHold) {
+				continue
+			}
+			return fmt.Errorf("%w: %s merged while %s was taking over %s; writing nothing this tick",
+				errSlow, title, rel.Tag, target)
+		}
+		iid, err := p.closeOwnMR(older.Tag, target)
+		if err != nil {
+			return fmt.Errorf("close %q before opening %s's merge request: %w", title, rel.Tag, err)
+		}
+		if iid == 0 {
+			continue // foreign or already gone: nothing of ours to close
+		}
+		p.logf("superseding %s: %s takes over %s", older.Tag, rel.Tag, target)
+		p.State.Set(older.Tag, ReleaseState{Phase: PhaseSuperseded,
+			Note: rel.Tag + " took over " + target})
+	}
+	return p.save()
 }
 
 // verifyMR checks a merge request found by title before trusting it: same

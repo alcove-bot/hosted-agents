@@ -1163,3 +1163,131 @@ func TestBC5_ReleaseThatBreaksStagingDoesNotBlockItsFix(t *testing.T) {
 		t.Fatalf("the fix never got its turn: v0.1.0 is %+v, MRs %v", s.state.Get("v0.1.0"), s.gl.titles())
 	}
 }
+
+// --- Brian's Claude round 7 (BC6): close before write ---
+
+// release_run_slow on v0.1.0; v0.1.1 goes out in the same tick.
+func TestBC6_ReleaseRunSlowTakeover(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	mergeAll(s, "v0.1.0", "v0.1.1")
+	s.gh.mu.Lock()
+	s.gh.SlowRunTags = []string{"v0.1.0"}
+	s.gh.mu.Unlock()
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatalf("the fix never went out: v0.1.0 %+v MRs %v", s.state.Get("v0.1.0"), s.gl.titles())
+	}
+}
+
+// staging_mr_slow on v0.1.0: its merge request is closed and the release
+// superseded before v0.1.1's is created.
+func TestBC6_StagingMRSlowTakeoverClosesFirst(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging"}
+	s.p.Tick()
+	old := s.gl.mrByTitle("Promote v0.1.0 to staging")
+	if old == nil || old.State != "closed" {
+		t.Fatalf("v0.1.0's staging MR not closed: %+v", old)
+	}
+	if st := s.state.Get("v0.1.0"); st.Phase != PhaseSuperseded {
+		t.Fatalf("v0.1.0 not superseded: %+v", st)
+	}
+	fresh := s.gl.mrByTitle("Promote v0.1.1 to staging")
+	if fresh == nil || fresh.IID <= old.IID {
+		t.Fatalf("v0.1.1's staging MR not created after the close: %+v", fresh)
+	}
+}
+
+// prod_mr_slow on v0.1.0: v0.1.1 goes through staging while v0.1.0's
+// production merge request stays open, and it is closed right before
+// v0.1.1 opens its own.
+func TestBC6_ProdMRSlowTakeoverPerTarget(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	both(s, "v0.1.1", "v0.1.0")
+	s.staging.set("0.1.0")
+	s.prod.set("0.1.0")
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.p.Tick()
+	prodOld := s.gl.mrByTitle("Promote v0.1.0 to production")
+	if prodOld == nil || prodOld.State != "opened" {
+		t.Fatalf("v0.1.0's production MR must stay open while v0.1.1 is still in staging: %+v", prodOld)
+	}
+	s.gl.merge("Promote v0.1.1 to staging")
+	s.staging.set("0.1.1")
+	s.p.Tick()
+	if prodOld = s.gl.mrByTitle("Promote v0.1.0 to production"); prodOld.State != "closed" {
+		t.Fatalf("v0.1.0's production MR must be closed right before v0.1.1's: %+v", prodOld)
+	}
+	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
+		t.Fatal("v0.1.1's production MR never created")
+	}
+}
+
+// v0.1.0's production merge request merged during the hold (the hold only
+// closes open ones): nothing is written in that tick, and the next one
+// re-reads the deploy file and goes ahead.
+func TestBC6_TakeoverMergedOlderWritesNothing(t *testing.T) {
+	s := newStack(t, "v0.1.1", func(c *Config) { c.UnholdProduction = "v0.1.1" })
+	both(s, "v0.1.1", "v0.1.0")
+	s.state.ProductionHold, s.state.HoldTag = true, "v0.1.0"
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdHold})
+	seedMR(s, 1, "Promote v0.1.0 to production", "alcove-v0.1.0-production", "merged")
+	s.gl.MergeTitles = []string{"Promote v0.1.1 to staging", "Promote v0.1.1 to production"}
+	s.p.Tick()
+	if mr := s.gl.mrByTitle("Promote v0.1.1 to production"); mr != nil {
+		t.Fatalf("the older merge request merged in the meantime; nothing should be written: %+v", mr)
+	}
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to production") == nil {
+		t.Fatal("the fix never went out after the deploy file was re-read")
+	}
+}
+
+// The close fails: nothing is written in that tick, and the takeover
+// retries on the next one.
+func TestBC6_TakeoverCloseFailureWritesNothing(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	s.gl.mu.Lock()
+	s.gl.FailCloses = 1
+	s.gl.mu.Unlock()
+	s.p.Tick()
+	if mr := s.gl.mrByTitle("Promote v0.1.1 to staging"); mr != nil {
+		t.Fatalf("the close failed, so nothing should be written: %+v", mr)
+	}
+	if mr := s.gl.mrByTitle("Promote v0.1.0 to staging"); mr == nil || mr.State != "opened" {
+		t.Fatalf("v0.1.0's staging MR must stay open: %+v", mr)
+	}
+	s.p.Tick()
+	if s.gl.mrByTitle("Promote v0.1.1 to staging") == nil {
+		t.Fatal("the takeover never retried")
+	}
+}
+
+// v0.1.1 has a failed release run: v0.1.0 keeps its place and its merge
+// request, because the takeover happens only at the write.
+func TestBC6_BrokenNewerKeepsOlder(t *testing.T) {
+	s := newStack(t, "v0.1.1", nil)
+	s.staging.set("0.0.9")
+	both(s, "v0.1.1", "v0.1.0")
+	s.gh.mu.Lock()
+	s.gh.FailedRunTags = []string{"v0.1.1"}
+	s.gh.mu.Unlock()
+	s.p.Tick()
+	st := s.state.Get("v0.1.0")
+	if st.Phase == PhaseSuperseded || st.Phase == PhaseStopped {
+		t.Fatalf("v0.1.0 ended: %+v", st)
+	}
+	mr := s.gl.mrByTitle("Promote v0.1.0 to staging")
+	if mr == nil || mr.State != "opened" {
+		t.Fatalf("v0.1.0's staging MR: %+v", mr)
+	}
+	if s.state.Get("v0.1.1").Phase != PhaseStopped {
+		t.Fatalf("v0.1.1 should have stopped on its failed release run: %+v", s.state.Get("v0.1.1"))
+	}
+}

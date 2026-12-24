@@ -40,6 +40,10 @@ type fakeGH struct {
 	// The release workflow's run for the tag: status and conclusion.
 	ReleaseRunStatus     string
 	ReleaseRunConclusion string
+	// Per-tag overrides: a slow tag's run never finishes; a failed tag's
+	// run completed with a failure.
+	SlowRunTags   []string
+	FailedRunTags []string
 	// All releases, newest first; defaults to exactly one.
 	Releases []Release
 	// Statuses posted, one "context state description" per post.
@@ -115,9 +119,16 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				fmt.Fprint(w, "branch query parameter required")
 				return
 			}
+			status, conclusion := f.ReleaseRunStatus, f.ReleaseRunConclusion
+			branch := r.URL.Query().Get("branch")
+			if namesContain(f.SlowRunTags, branch) {
+				status, conclusion = "in_progress", ""
+			} else if namesContain(f.FailedRunTags, branch) {
+				status, conclusion = "completed", "failure"
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"workflow_runs": []map[string]any{{
-					"status": f.ReleaseRunStatus, "conclusion": f.ReleaseRunConclusion,
+					"status": status, "conclusion": conclusion,
 				}},
 			})
 		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodPost:
@@ -228,6 +239,8 @@ type fakeGL struct {
 	// RawFile is what the upstream serves for the deploy file.
 	RawFile string
 	nextIID int
+	// FailCloses: the next N MR close requests fail with 500 (then succeed).
+	FailCloses int
 }
 
 func newFakeGL(t *testing.T) *fakeGL {
@@ -332,6 +345,11 @@ func newFakeGL(t *testing.T) *fakeGL {
 			if body.StateEvent != "close" && body.StateEvent != "reopen" {
 				w.WriteHeader(400)
 				fmt.Fprint(w, "only state_event=close and state_event=reopen are supported")
+				return
+			}
+			if body.StateEvent == "close" && f.FailCloses > 0 {
+				f.FailCloses--
+				w.WriteHeader(500)
 				return
 			}
 			if body.StateEvent == "close" {
