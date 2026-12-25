@@ -2321,6 +2321,50 @@ func TestBC11_CancelledCheckRunDoesNotDecide(t *testing.T) {
 	}
 }
 
+// If saving the dequeued list fails, nothing is cancelled that tick.
+// Dequeueing with the remembers unsaved would strand the pull request on
+// a pod death, so the entries stay listed and the cancel is retried next
+// tick; the in-memory list is rolled back so the retry saves it first.
+func TestQueueSaveFailureCancelsNothing(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	// The entry queues while the line is already stopped, and every save
+	// fails: a directory as the state file makes the rename fail.
+	s.gh.Queue = []QueueEntry{
+		{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 1,
+			PRNumber: 41, PRNodeID: "PR_41", HeadOID: "head-41"},
+	}
+	s.p.StatePath = t.TempDir()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Dequeues) != 0 {
+		t.Fatalf("nothing must be dequeued while the save fails, got %v", s.gh.Dequeues)
+	}
+	if len(s.p.State.Dequeued) != 0 {
+		t.Fatalf("unsaved remembers must be rolled back, got %+v", s.p.State.Dequeued)
+	}
+	// The save working again cancels the still-listed entry.
+	s.p.StatePath = s.cfg.StateFile
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Dequeues) != 1 || s.gh.Dequeues[0] != "PR_41" {
+		t.Fatalf("the cancel must be retried once the save works, got %v", s.gh.Dequeues)
+	}
+	s.reload()
+	if len(s.state.Dequeued) != 1 || s.state.Dequeued[0].Number != 41 {
+		t.Fatalf("the retried cancel must be remembered, got %+v", s.state.Dequeued)
+	}
+}
+
 // The fix for a stopped release is queued after the stop: cancelling
 // every entry on every tick would cancel the fix too, and the line could
 // never reopen. Only entries queued before the stop are cancelled.

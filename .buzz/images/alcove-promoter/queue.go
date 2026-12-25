@@ -58,6 +58,7 @@ func (p *Promoter) cancelEntries(entries []QueueEntry, stopAt time.Time) {
 	// failed stays listed, so the next tick cancels it again.
 	var toCancel []QueueEntry
 	changed := false
+	before := len(p.State.Dequeued)
 	for _, e := range entries {
 		when, err := time.Parse(time.RFC3339, e.EnqueuedAt)
 		if err != nil {
@@ -79,7 +80,13 @@ func (p *Promoter) cancelEntries(entries []QueueEntry, stopAt time.Time) {
 	}
 	if changed {
 		if err := p.save(); err != nil {
+			// Nothing was cancelled this tick. Dequeueing with the
+			// remembers unsaved would lose the pull request on a pod
+			// death, and the entries are still listed, so the cancel
+			// is retried next tick instead.
 			p.logf("queue: save dequeued: %v", err)
+			p.State.Dequeued = p.State.Dequeued[:before]
+			return
 		}
 	}
 	for _, e := range toCancel {
