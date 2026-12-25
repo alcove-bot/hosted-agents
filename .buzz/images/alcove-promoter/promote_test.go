@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1609,5 +1611,207 @@ func TestBC8_StagingNeverUpWakeUnhealthy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the wake does not say staging is unhealthy on the version: %q", s.gh.Statuses)
+	}
+}
+
+// --- the fork-lag fix: branch and commit in one call ---
+
+// The fork lags months behind upstream, so the branch is cut from the
+// upstream head the pin read, never from anything the fork holds. A
+// leftover branch of an earlier try must not block the write: with no
+// merge request open from it, the commit forces the branch onto the
+// pinned sha and goes through.
+func TestLeftoverBranchDoesNotBlockPromotion(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	branch := "alcove-v0.1.0-staging"
+	s.gl.Branches[branch] = "stalesha"
+	s.gl.FileContents[branch] = "stale content from an earlier try"
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.gl.Branches[branch] != s.gl.HeadSha {
+		t.Fatalf("branch must be forced onto the pinned sha %s, got %q", s.gl.HeadSha, s.gl.Branches[branch])
+	}
+	if s.gl.FileContents[branch] == "stale content from an earlier try" {
+		t.Fatal("the stale commit content must be replaced")
+	}
+	if len(s.gl.Forces) != 1 || !s.gl.Forces[0] {
+		t.Fatalf("the write must force the leftover branch, got %v", s.gl.Forces)
+	}
+	if titles := s.gl.titles(); len(titles) != 1 || titles[0] != "Promote v0.1.0 to staging" {
+		t.Fatalf("the merge request must be opened, got %v", titles)
+	}
+}
+
+// A merge request that is open from the branch blocks the force: rewriting
+// the branch would move the source under a live review. The commit still
+// lands, on top of the branch as it is.
+func TestOpenMergeRequestBlocksForce(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	branch := "alcove-v0.1.0-staging"
+	s.gl.MRs = []*glMR{{IID: 5, Title: "some other change", State: "opened",
+		SourceBranch: branch, Author: "bot"}}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gl.Forces) != 1 || s.gl.Forces[0] {
+		t.Fatalf("the write must not force a branch with an open merge request, got %v", s.gl.Forces)
+	}
+}
+
+// A commit error carries GitLab's own message, shortened, for the pod log:
+// the 400 that names the refused ref is how the fork-lag bug was found.
+func TestCommitErrorCarriesGitLabMessage(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	err := s.gl.client().commitBranch("some-branch", "data/deploy.yml", "x", "msg", "bogus", true)
+	if err == nil {
+		t.Fatal("a start sha the upstream does not have must be refused")
+	}
+	if !strings.Contains(err.Error(), "Invalid ref start_sha") {
+		t.Fatalf("the error must carry GitLab's message, got %q", err.Error())
+	}
+}
+
+// The fake GitLab refuses what the real one refuses: a branch cut from a
+// ref the fork does not have, and a commit on a branch that does not exist
+// without a start. Before this, the fake accepted both and hid the very
+// failure that stopped v0.63.6.
+func TestFakeGitLabRefusesWhatRealGitLabRefuses(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	post := func(path, body string) int {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(http.MethodPost, s.gl.srv.URL+path, rdr)
+		req.Header.Set("PRIVATE-TOKEN", "t")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := s.gl.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	// Branch from the upstream head: the fork does not have that commit.
+	if code := post("/projects/7/repository/branches?branch=x&ref="+s.gl.HeadSha, ""); code != 400 {
+		t.Fatalf("a ref the fork does not have must be refused, got HTTP %d", code)
+	}
+	// Commit on a branch that does not exist, with no start named.
+	if code := post("/projects/7/repository/commits",
+		`{"branch":"missing","actions":[{"action":"update","file_path":"x","content":"y"}]}`); code != 400 {
+		t.Fatalf("a commit on a missing branch without a start must be refused, got HTTP %d", code)
+	}
+}
+
+// --- the wake fix: owed by tag, resolved at the post ---
+
+// Ten failed ticks before process gets anywhere: the wake that stops the
+// release lands on the real commit, never on target_commitish ("main"),
+// which GitHub refuses and which would be retried for ever.
+func TestWakeLandsOnRealCommitAfterTickFailures(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.FailCommits = 99 // every fork commit fails; the tick cannot get past it
+	for i := 0; i < 10; i++ {
+		_ = s.p.Tick() // the failing tick returns its error; the streak is the point
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped after ten failed ticks, got %q", ph)
+	}
+	if len(s.gh.PostSHAs) == 0 || s.gh.PostSHAs[0] != "sha123" {
+		t.Fatalf("the wake must land on the real commit sha123, got %v", s.gh.PostSHAs)
+	}
+	found := false
+	for _, st := range s.gh.statuses() {
+		if strings.HasPrefix(st, "alcove-promoter/wake failure PROMOTER stopped: tick_failures") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no tick_failures wake posted; got %v", s.gh.statuses())
+	}
+}
+
+// A tag that cannot be read when the release stops leaves the wake owed by
+// tag; the commit is resolved at the post, so the wake goes out the moment
+// the tag resolves and never carries a placeholder.
+func TestWakeOwedByTagWhenTagCannotBeRead(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.FailCommits = 99
+	s.gh.FailTagCommit = 21 // unresolvable through ten failing ticks and the first post
+	for i := 0; i < 10; i++ {
+		_ = s.p.Tick() // the failing tick returns its error; the streak is the point
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	if len(s.gh.PostSHAs) != 0 {
+		t.Fatalf("no status can post while the tag is unreadable, got %v", s.gh.PostSHAs)
+	}
+	// The tag resolves again: the next tick posts the owed wake on the
+	// real commit.
+	s.gh.FailTagCommit = 0
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != "sha123" {
+		t.Fatalf("the owed wake must post on sha123 once the tag resolves, got %v", s.gh.PostSHAs)
+	}
+	if s.state.WakeOwed != nil {
+		t.Fatal("the posted wake must leave no debt")
+	}
+}
+
+// A wake recorded before tags were part of the signal carries "main" as
+// its sha. With exactly one stopped or held release in the state it is
+// mapped to that release and posted on its commit.
+func TestLegacyMainWakeMappedToStoppedRelease(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped, Note: "tick_failures"})
+	s.state.WakeOwed = []WakeSignal{{
+		Sha:         "main",
+		Context:     "alcove-promoter/wake",
+		State:       "failure",
+		Description: "PROMOTER stopped: tick_failures",
+	}}
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != "sha123" {
+		t.Fatalf("the legacy wake must post on the stopped release's commit, got %v", s.gh.PostSHAs)
+	}
+	if s.state.WakeOwed != nil {
+		t.Fatal("the posted legacy wake must leave no debt")
+	}
+}
+
+// A legacy wake that cannot be attributed to any release — none stopped,
+// none held — is dropped with a log line, not retried for ever.
+func TestLegacyMainWakeDroppedWhenUnattributable(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.StartAfter = "v0.1.0" })
+	s.state.WakeOwed = []WakeSignal{{
+		Sha:         "main",
+		Context:     "alcove-promoter/wake",
+		State:       "failure",
+		Description: "PROMOTER stopped: tick_failures",
+	}}
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.state.WakeOwed != nil {
+		t.Fatal("an unattributable legacy wake must be dropped")
+	}
+	if got := s.gh.statuses(); len(got) != 0 {
+		t.Fatalf("nothing must be posted for an unattributable wake, got %v", got)
 	}
 }

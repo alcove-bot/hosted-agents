@@ -54,6 +54,8 @@ type fakeGH struct {
 	FailStatuses int
 	// FailChecks: the next N check-runs reads fail with 500 (then succeed).
 	FailChecks int
+	// FailTagCommit: the next N tag resolution calls fail with 500.
+	FailTagCommit int
 }
 
 func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
@@ -63,7 +65,7 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 		CompareStatus:        "identical",
 		ReleaseRunStatus:     "completed",
 		ReleaseRunConclusion: "success",
-		Releases:             []Release{{Tag: tag, Sha: sha}},
+		Releases:             []Release{{Tag: tag, Sha: "main"}},
 	}
 	var checks []checkRun
 	for i, name := range RequiredChecks {
@@ -91,6 +93,11 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 		case strings.HasSuffix(r.URL.Path, "/releases"):
 			json.NewEncoder(w).Encode(f.Releases)
 		case strings.Contains(r.URL.Path, "/git/ref/tags/"):
+			if f.FailTagCommit > 0 {
+				f.FailTagCommit--
+				w.WriteHeader(500)
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"object": map[string]any{"sha": f.Sha, "type": f.TagObjectType},
 			})
@@ -244,6 +251,13 @@ type fakeGL struct {
 	// HeadSha is what the upstream branch points at; it moves when a
 	// merge lands, mid-test.
 	HeadSha string // "upsha" until a test moves it
+	// ForkSha is what the fork's own master points at: months behind
+	// upstream, like a real fork.
+	ForkSha string // "forksha-old"
+	// Forces records the force flag of each commit call, in order.
+	Forces []bool
+	// FailCommits: the next N fork commit calls fail with 500.
+	FailCommits int
 	// OnClose runs while the state_event handler holds the lock, right
 	// after a merge request close: the moment a merge can land on the
 	// upstream.
@@ -259,6 +273,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 		Branches:     map[string]string{},
 		RawFile:      deployFileSample,
 		HeadSha:      "upsha",
+		ForkSha:      "forksha-old",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -277,17 +292,27 @@ func newFakeGL(t *testing.T) *fakeGL {
 			fmt.Fprint(w, `{"id": 11}`)
 		case path == "/user" && r.Method == "GET":
 			fmt.Fprint(w, `{"username": "bot"}`)
-		// upstream MR list (search)
+		// upstream MR list: by search text, or all open ones for the
+		// branch check (state=opened, no search)
 		case path == "/projects/up/app/merge_requests" && r.Method == "GET":
-			if r.URL.Query().Get("search") == "" {
-				w.WriteHeader(400)
-				fmt.Fprint(w, "search query parameter required")
-				return
-			}
+			q := r.URL.Query()
 			var found []*glMR
-			for _, mr := range f.MRs {
-				if strings.Contains(mr.Title, r.URL.Query().Get("search")) {
-					found = append(found, mr)
+			if q.Get("search") != "" {
+				for _, mr := range f.MRs {
+					if strings.Contains(mr.Title, q.Get("search")) {
+						found = append(found, mr)
+					}
+				}
+			} else {
+				if q.Get("state") != "opened" {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"message": "state or search query parameter required"}`)
+					return
+				}
+				for _, mr := range f.MRs {
+					if mr.State == "opened" {
+						found = append(found, mr)
+					}
 				}
 			}
 			out := "[]"
@@ -434,32 +459,41 @@ func newFakeGL(t *testing.T) *fakeGL {
 		// upstream branch head
 		case path == "/projects/up/app/repository/branches/master" && r.Method == "GET":
 			fmt.Fprintf(w, `{"commit": {"id": %q}}`, f.HeadSha)
-		// branch creation on the fork
+		// branch creation on the fork: GitLab cuts a branch only from a
+		// ref the FORK has. The fork lags behind upstream — its master
+		// sits at ForkSha — so cutting from the upstream head is refused.
 		case path == "/projects/7/repository/branches" && r.Method == "POST":
 			branch, ref := r.URL.Query().Get("branch"), r.URL.Query().Get("ref")
 			if branch == "" || ref == "" {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "branch and ref query parameters required")
+				fmt.Fprint(w, `{"message": "branch and ref query parameters required"}`)
 				return
 			}
-			if ref != f.HeadSha {
+			if ref != f.ForkSha {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "branches are cut from the upstream head, not the fork's")
+				fmt.Fprintf(w, `{"message": "Invalid reference name %s"}`, ref)
 				return
 			}
 			if _, ok := f.Branches[branch]; ok {
-				w.WriteHeader(400) // already exists: fine for the client
-				fmt.Fprint(w, "already exists")
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"message": "Branch already exists"}`)
 				return
 			}
 			f.Branches[branch] = ref
 			w.WriteHeader(201)
 			fmt.Fprint(w, `{}`)
-		// commit on fork
+		// commit on the fork, with branch creation in the same call: like
+		// GitLab, a commit on a branch that does not exist is refused
+		// unless the call names a start the project can resolve — the
+		// upstream project and one of its commits. The fork's own head
+		// cannot serve as the upstream head's stand-in.
 		case path == "/projects/7/repository/commits" && r.Method == "POST":
 			var payload struct {
-				Branch  string
-				Actions []struct {
+				Branch       string
+				StartProject int    `json:"start_project"`
+				StartSha     string `json:"start_sha"`
+				Force        bool
+				Actions      []struct {
 					Action   string
 					FilePath string `json:"file_path"`
 					Content  string
@@ -468,8 +502,34 @@ func newFakeGL(t *testing.T) *fakeGL {
 			json.NewDecoder(r.Body).Decode(&payload)
 			if payload.Branch == "" || len(payload.Actions) != 1 {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "one action on one branch required")
+				fmt.Fprint(w, `{"message": "one action on one branch required"}`)
 				return
+			}
+			if f.FailCommits > 0 {
+				f.FailCommits--
+				w.WriteHeader(500)
+				fmt.Fprint(w, `{"message": "internal error"}`)
+				return
+			}
+			f.Forces = append(f.Forces, payload.Force)
+			_, exists := f.Branches[payload.Branch]
+			if !exists {
+				if payload.StartProject != 11 || payload.StartSha == "" {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, `{"message": "You are attempting to commit to a branch that does not exist"}`)
+					return
+				}
+				// start_project names the upstream: only its own commits
+				// are resolvable there.
+				if payload.StartSha != f.HeadSha {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, `{"message": "Invalid ref start_sha %s for project %d"}`, payload.StartSha, payload.StartProject)
+					return
+				}
+				f.Branches[payload.Branch] = payload.StartSha
+			} else if payload.Force && payload.StartSha == f.HeadSha {
+				// force rewrites the leftover branch onto the named start
+				f.Branches[payload.Branch] = payload.StartSha
 			}
 			f.FileContents[payload.Branch] = payload.Actions[0].Content
 			fmt.Fprint(w, `{}`)
