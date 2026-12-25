@@ -276,6 +276,33 @@ class ForwardingTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("0 failures", p.stdout)
 
+    def test_bin_helpers_called_by_name_are_chmodded(self):
+        # bench 9525adb0 (Brian's Claude): gh-body-guard was invoked by
+        # name from the gh stub but missing from the Containerfile's chmod
+        # 0755 list, so in the built image every gh call died with
+        # permission denied. The test setup chmods every bin/ file, so only
+        # this cross-check catches it: every bin/ file another bin/ script
+        # names must be chmod 0755 in the Containerfile. Git keeps 100644;
+        # merge-bot refuses mode changes.
+        image = os.path.join(IMAGES_SRC, "buzz-agent-alcove-dev")
+        with open(os.path.join(image, "Containerfile")) as f:
+            cf = f.read()
+        block = cf[cf.index("chmod 0755"):cf.index("chmod 0644")]
+        names = sorted(os.listdir(os.path.join(image, "bin")))
+        for name in names:
+            with open(os.path.join(image, "bin", name)) as f:
+                src = f.read()
+            for other in names:
+                if other == name:
+                    continue
+                # A bare word hit, not part of a longer name or a path
+                # segment: "alcove-gate" must not count as "alcove".
+                if re.search(rf"(?<![\w./-]){re.escape(other)}(?![\w.-])", src):
+                    self.assertIn(
+                        f"/usr/local/bin/{other}", block,
+                        f"{other} is called by name from {name} but is not "
+                        "in the Containerfile's chmod 0755 list")
+
     def test_gh_body_guard_refusal_reaches_the_caller(self):
         # The whole broker path with the real guards: gh-file-args rewrites
         # nothing here (the body is inline), the current body is read with

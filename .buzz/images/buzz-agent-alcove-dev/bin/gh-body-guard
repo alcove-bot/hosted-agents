@@ -307,13 +307,21 @@ def parse_api(args):
 def body_from_input(text):
     """The body key of a --input JSON document. A document without a body
     key changes no body (None); one that does not parse is refused, never
-    guessed at."""
+    guessed at. A null body wipes like an empty one (bench 9525adb0:
+    None meant both "null body" and "no body key", so {"body": null}
+    passed unchecked), and a body that is not text is refused: the
+    comparison reads its length."""
     try:
         doc = json.loads(text)
     except ValueError:
         refuse("a --input body on an issue write must parse as JSON")
     if isinstance(doc, dict) and "body" in doc:
-        return doc["body"]
+        body = doc["body"]
+        if body is None:
+            return ""
+        if not isinstance(body, str):
+            refuse("a --input body must be text or null")
+        return body
     return None
 
 
@@ -491,10 +499,24 @@ def self_test():
     with tempfile.NamedTemporaryFile("w", delete=False) as f:
         f.write("not json")
         j_bad = f.name
+    # bench 9525adb0: a null body is a wipe, not a missing body key, and a
+    # non-text body cannot be length-checked.
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": null}')
+        j_null = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": 123}')
+        j_num = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": {"x": 1}}')
+        j_obj = f.name
     check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_empty], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_null], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_num], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_obj], 2)
     check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_title], 0)
     check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_bad], 2)
-    for name in (empty, short, j_empty, j_title, j_bad):
+    for name in (empty, short, j_empty, j_null, j_num, j_obj, j_title, j_bad):
         os.unlink(name)
 
     # The guard prints the cleaned argv only when the flag was stripped.
