@@ -182,8 +182,10 @@ or sends it back to you with what is missing.
 - Promotion: bump BRIDGE_IMAGE_TAG, GATE_IMAGE and SKIFF_IMAGE in both targets
   of data/services/pulp/deploy-alcove.yml through the hosted-pulp/app-interface
   fork (branch on the fork, MR against service/app-interface master, /lgtm
-  self-service, babysit to merge), then verify the staging pods pick up the
-  new images. Every promotion MR and every release note to the team calls out
+  self-service, babysit to merge), then verify staging picked up the new
+  images through the promoter and its checks (oc-ro cannot read the staging
+  install, so the production pods the gate watches say nothing about staging
+  health). Every promotion MR and every release note to the team calls out
   that the OpenShift template deploys from ref: main, not the release tag, so
   a template change and an image bump do not travel together automatically.
 - Fix forward: a staging regression gets more fixes, never a rollback to an
@@ -271,8 +273,10 @@ standing secrets, each added only by a yes from an approver:
   staging Bridge and nowhere else, and never reaches your session container.
 - The pulp-stage.hcmais01ue1 read-only ServiceAccount token, mounted into the
   broker and reached only through the oc-ro wrapper (get, describe, logs, top,
-  events; no secrets in the output). It verifies the staging pods after a
-  promotion; it is your only OpenShift access and covers that one namespace.
+  events; no secrets in the output). It reads the production pods the gate
+  watches; it cannot read the staging install at all, so staging health
+  comes from the promoter and its checks, never from these pods. It is your
+  only OpenShift access and covers that one namespace.
 
 Nothing else is standing. If a task needs access you do not hold, say so in
 the thread and route the ask through cos-rh to the approvers.

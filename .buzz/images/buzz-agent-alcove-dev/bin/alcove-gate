@@ -27,11 +27,13 @@ model call:
                   alcove-bot, the gitlab.cee group bot the agent acts as
                   (updated_at is left out: the bot's own notes move it, and
                   they are not a change worth waking for)
-  staging pods    only the bridge and hail pods' container images and ready
-                  state (oc-ro). Alcove starts alcove-task-<id> pods for its
-                  scheduled jobs every few minutes, so the rest are noise;
-                  pod names are left out, so a restart under a new name with
-                  the same image and readiness stays quiet
+  production pods only the bridge and hail pods' container images and ready
+                  state (oc-ro); these pods are the production install, not
+                  staging, which oc-ro cannot read at all. Alcove starts
+                  alcove-task-<id> pods for its scheduled jobs every few
+                  minutes, so the rest are noise; pod names are left out, so
+                  a restart under a new name with the same image and
+                  readiness stays quiet
   approver posts  new messages from Brian, Dennis, Decko or Brian's Claude in
                   #alcove-bench (a mention already wakes the agent event
                   driven, so those are skipped here)
@@ -324,10 +326,13 @@ WATCH_PODS = re.compile(r"(bridge|hail)", re.IGNORECASE)
 
 def pods():
     """Only the bridge and hail pods, and only their container images and
-    ready state. Alcove starts alcove-task-<id> pods for its scheduled jobs
-    every few minutes, so every other pod is noise, and pod names are left
-    out, so a restart under a new name with the same image and readiness
-    stays quiet (staff review of PR 99).
+    ready state. These are the production install's pods, not staging's:
+    oc-ro cannot read the staging install at all, so staging health comes
+    from the promoter and its checks, never from here. Alcove starts
+    alcove-task-<id> pods for its scheduled jobs every few minutes, so every
+    other pod is noise, and pod names are left out, so a restart under a new
+    name with the same image and readiness stays quiet (staff review of
+    PR 99).
 
     oc-ro takes the cluster name first and refuses `get pods` with a
     structured -o (pod-template output carries raw Environment values), so
@@ -472,10 +477,10 @@ def tick(now=None):
     try:
         p = pods()
         if state.get("pods") is not None and state.get("pods") != p:  # the first look only records
-            brief.append("Staging pods changed (a bridge or hail pod's image or readiness differ from the last look).")
+            brief.append("Production pods changed (a bridge or hail pod's image or readiness differ from the last look).")
         state["pods"] = p
     except Exception as e:
-        failed(state, "staging pods", e, now, brief)
+        failed(state, "production pods", e, now, brief)
 
     try:
         since = int(state.get("buzz_last", now - 3600))
