@@ -40,6 +40,10 @@ type ReleaseState struct {
 	// been posted: slow is not failed, and the nudge must not repeat every
 	// tick.
 	SlowWarned bool `json:"slow_warned,omitempty"`
+	// ChecksWarned records that the one-time checks-failed wake for this
+	// release has been posted: the merge request's own checks failed, and
+	// the wake must not repeat every tick.
+	ChecksWarned bool `json:"checks_warned,omitempty"`
 	// LastError is the most recent tick error, for the person reading the
 	// state file. Detail lives here and in the pod log, never in a status.
 	LastError string `json:"last_error,omitempty"`

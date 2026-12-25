@@ -221,6 +221,21 @@ func (f *fakeGH) client() *GitHubClient {
 
 // --- fake GitLab ---
 
+// fakeCommitSha is the fake's stand-in for a release commit: forty hex
+// characters, because the app-interface schema only allows a 40-hex ref (or
+// master/main/internal/stable) and the promoter refuses anything else.
+const fakeCommitSha = "0123456789abcdef0123456789abcdef01234567"
+
+// fakeCommitSha2 is a second, distinct commit for the multi-release cases.
+const fakeCommitSha2 = "123456789abcdef0123456789abcdef012345670"
+
+// saasTargetRefPattern is the app-interface schema's pattern for a saas
+// target's ref, copied from qontract-schemas
+// schemas/app-sre/saas-file-target-1.yml. The fake refuses a commit whose
+// content pins anything else, the way the AppSRE merge check refuses the
+// merge request: a tag in ref must fail here, not on the pod.
+const saasTargetRefPattern = `^([0-9a-f]{40}|master|main|internal|stable)$`
+
 type glMR struct {
 	IID          int
 	Title        string
@@ -231,6 +246,29 @@ type glMR struct {
 	Files []string
 	// Notes on the MR, in order.
 	Notes []string
+	// PipelineStatus is the MR's head pipeline: "success" by default,
+	// "failed" or "canceled" when a test wants failed checks.
+	PipelineStatus string
+	// DetailedStatus is detailed_merge_status: "mergeable" by default,
+	// "status_checks_must_pass" when a test wants a failed external check.
+	DetailedStatus string
+}
+
+// mrJSON renders a merge request the way the real API does, head pipeline
+// and detailed merge status included.
+func (m *glMR) mrJSON() string {
+	pipe := "null"
+	if m.PipelineStatus != "" {
+		pipe = fmt.Sprintf(`{"status":%q}`, m.PipelineStatus)
+	}
+	detailed := m.DetailedStatus
+	if detailed == "" && m.PipelineStatus == "" {
+		detailed = "unchecked"
+	} else if detailed == "" {
+		detailed = "mergeable"
+	}
+	return fmt.Sprintf(`{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q},"detailed_merge_status":%q,"head_pipeline":%s}`,
+		m.IID, m.State, m.Title, m.SourceBranch, m.Author, detailed, pipe)
 }
 
 type fakeGL struct {
@@ -243,6 +281,10 @@ type fakeGL struct {
 	Branches map[string]string
 	// MergeTitles instantly merges MRs with these titles when created.
 	MergeTitles []string
+	// CheckFailTitles makes the MR's own checks fail the moment it is
+	// created: head pipeline failed and the external status check blocking,
+	// like a promotion the AppSRE merge check refuses.
+	CheckFailTitles []string
 	// RawFile is what the upstream serves for the deploy file.
 	RawFile string
 	// RawFiles, when set, is served per ref instead: what a branch name
@@ -323,8 +365,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 			}
 			out := "[]"
 			if len(found) > 0 {
-				out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}]`,
-					found[0].IID, found[0].State, found[0].Title, found[0].SourceBranch, found[0].Author)
+				out = "[" + found[0].mrJSON() + "]"
 			}
 			fmt.Fprint(w, out)
 		// MR create, on the fork's project
@@ -368,9 +409,14 @@ func newFakeGL(t *testing.T) *fakeGL {
 					mr.State = "merged"
 				}
 			}
+			for _, t := range f.CheckFailTitles {
+				if t == mr.Title {
+					mr.PipelineStatus = "failed"
+					mr.DetailedStatus = "status_checks_must_pass"
+				}
+			}
 			f.MRs = append(f.MRs, mr)
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
-				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+			fmt.Fprint(w, mr.mrJSON())
 		// MR close, on the upstream project
 		case strings.Contains(path, "/merge_requests/") && r.Method == http.MethodPut:
 			var iid int
@@ -453,8 +499,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 				w.WriteHeader(404)
 				return
 			}
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
-				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+			fmt.Fprint(w, mr.mrJSON())
 		// raw deploy file from upstream
 		case strings.HasSuffix(path, "/raw"):
 			if c, ok := f.RawFiles[r.URL.Query().Get("ref")]; ok {
@@ -511,6 +556,19 @@ func newFakeGL(t *testing.T) *fakeGL {
 				fmt.Fprint(w, `{"message": "one action on one branch required"}`)
 				return
 			}
+			// The AppSRE merge check refuses a saas target whose ref breaks
+			// the schema pattern; the fake refuses the same content at the
+			// commit, so a "vX.Y.Z" in ref fails in tests, not on the pod.
+			for _, ln := range strings.Split(payload.Actions[0].Content, "\n") {
+				trimmed := strings.TrimSpace(ln)
+				if ref, ok := strings.CutPrefix(trimmed, "ref: "); ok {
+					if !refMatchesSaasTargetSchema(ref) {
+						w.WriteHeader(400)
+						fmt.Fprintf(w, `{"message": "ref %q does not match the saas target schema pattern"}`, ref)
+						return
+					}
+				}
+			}
 			if f.FailCommits > 0 {
 				f.FailCommits--
 				w.WriteHeader(500)
@@ -554,6 +612,25 @@ func newFakeGL(t *testing.T) *fakeGL {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refMatchesSaasTargetSchema mirrors the AppSRE check's pattern
+// (saasTargetRefPattern) by hand: the Go test build has no regex here, and
+// forty hex characters or one of the four words is all it says.
+func refMatchesSaasTargetSchema(ref string) bool {
+	switch ref {
+	case "master", "main", "internal", "stable":
+		return true
+	}
+	if len(ref) != 40 {
+		return false
+	}
+	for _, c := range ref {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // mrPath strips the /projects prefix from a merge-request path.
@@ -694,7 +771,7 @@ type stack struct {
 }
 
 func newStack(t *testing.T, tag string, cfgOver func(*Config)) *stack {
-	gh := newFakeGH(t, tag, "sha123")
+	gh := newFakeGH(t, tag, fakeCommitSha)
 	gl := newFakeGL(t)
 	staging := newFakeHealth(t, strings.TrimPrefix(tag, "v"))
 	prod := newFakeHealth(t, strings.TrimPrefix(tag, "v"))
@@ -794,7 +871,7 @@ const deployFileStagingBumped = `resourceTemplates:
   targets:
   - namespace:
       $ref: /services/pulp/namespaces/pulp-stage.a.yml
-    ref: v0.1.0
+    ref: ` + fakeCommitSha + `
     parameters:
       BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
       BRIDGE_IMAGE_TAG: "0.1.0"
@@ -830,7 +907,7 @@ const deployFileProductionBumped = `resourceTemplates:
       SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.0.9"
   - namespace:
       $ref: /services/pulp/namespaces/pulp-stage.b.yml
-    ref: v0.1.0
+    ref: ` + fakeCommitSha + `
     parameters:
       BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
       BRIDGE_IMAGE_TAG: "0.1.0"

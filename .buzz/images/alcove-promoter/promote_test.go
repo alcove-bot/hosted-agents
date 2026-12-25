@@ -238,7 +238,7 @@ func holdStack(t *testing.T) *stack {
 }
 
 func releaseGreenOnStaging(t *testing.T, s *stack) {
-	s.gh.set("v0.1.1", "sha456")
+	s.gh.set("v0.1.1", fakeCommitSha2)
 	s.staging.set("0.1.1")
 	s.prod.set("0.1.1")
 	s.prod.Status = "healthy"
@@ -372,7 +372,7 @@ func TestTwoReleasesCloseTogether(t *testing.T) {
 	}
 
 	// v0.1.1 lands while the promoter is idle between ticks.
-	s.gh.set("v0.1.1", "sha456")
+	s.gh.set("v0.1.1", fakeCommitSha2)
 	s.staging.set("0.1.1")
 	s.prod.set("0.1.1")
 	s.gl.MergeTitles = append(s.gl.MergeTitles, "Promote v0.1.1 to staging", "Promote v0.1.1 to production")
@@ -468,7 +468,7 @@ func TestBumpDeployFileWholeFile(t *testing.T) {
 	// must survive the edit (an early version wrote indent plus value and
 	// dropped "BRIDGE_IMAGE_TAG:"), and a second resourceTemplate that
 	// references the same namespace must stay untouched.
-	out, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.2.3")
+	out, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.2.3", fakeCommitSha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,13 +480,13 @@ func TestBumpDeployFileWholeFile(t *testing.T) {
 }
 
 func TestBumpDeployFileBadLayoutFails(t *testing.T) {
-	if _, err := BumpDeployFile("ref: main\n", "pulp-stage.a.yml", "v0.2.3"); err == nil {
+	if _, err := BumpDeployFile("ref: main\n", "pulp-stage.a.yml", "v0.2.3", fakeCommitSha); err == nil {
 		t.Fatal("a deploy file without the expected edits must fail loudly")
 	}
 	// A target block without all four editable lines fails instead of
 	// silently promoting with half the images bumped.
 	broken := strings.Replace(deployFileSample, `      BRIDGE_IMAGE_TAG: "0.0.9"`, `      OTHER: "x"`, 1)
-	if _, err := BumpDeployFile(broken, "pulp-stage.a.yml", "v0.2.3"); err == nil {
+	if _, err := BumpDeployFile(broken, "pulp-stage.a.yml", "v0.2.3", fakeCommitSha); err == nil {
 		t.Fatal("a target missing one of the four lines must fail loudly")
 	}
 }
@@ -586,7 +586,7 @@ func TestGreenReleaseNotOrphanedByNewerOne(t *testing.T) {
 	// lands: v0.1.0 is finished first, never lost.
 	s := newStack(t, "v0.1.0", nil)
 	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
-	s.gh.Releases = []Release{{Tag: "v0.1.0", Sha: "sha123"}, {Tag: "v0.1.1", Sha: "sha456"}}
+	s.gh.Releases = []Release{{Tag: "v0.1.0", Sha: fakeCommitSha}, {Tag: "v0.1.1", Sha: fakeCommitSha2}}
 	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseProdPending})
 	if err := s.state.Save(s.cfg.StateFile); err != nil {
 		t.Fatal(err)
@@ -827,7 +827,7 @@ func both(s *stack, tags ...string) {
 	s.gh.mu.Lock()
 	s.gh.Releases = nil
 	for _, t := range tags {
-		s.gh.Releases = append(s.gh.Releases, Release{Tag: t, Sha: "sha123"})
+		s.gh.Releases = append(s.gh.Releases, Release{Tag: t, Sha: fakeCommitSha})
 	}
 	s.gh.mu.Unlock()
 }
@@ -846,7 +846,7 @@ func TestBC_A_SecondRelease(t *testing.T) {
 	}
 	// The deploy file after the first promotion pins the tag, not main: the
 	// second release must bump whatever ref it finds.
-	r, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.b.yml", "v0.1.0")
+	r, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.b.yml", "v0.1.0", fakeCommitSha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +905,7 @@ func TestBC_E_WakeSha(t *testing.T) {
 	// release page carries in target_commitish.
 	var found bool
 	for _, sha := range s.gh.PostSHAs {
-		if sha == "sha123" {
+		if sha == fakeCommitSha {
 			found = true
 		}
 	}
@@ -1340,7 +1340,7 @@ func TestBC7_MergedOlderStillWritesFromFreshFile(t *testing.T) {
 	if st := s.state.Get("v0.1.0"); st.Phase != PhaseSuperseded {
 		t.Fatalf("v0.1.0 not superseded: %+v", st)
 	}
-	want, err := BumpDeployFile(deployFileProductionBumped, "pulp-stage.b.yml", "v0.1.1")
+	want, err := BumpDeployFile(deployFileProductionBumped, "pulp-stage.b.yml", "v0.1.1", fakeCommitSha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1518,7 +1518,7 @@ func TestBC8_WriteBranchStartsFromThePinnedSHA(t *testing.T) {
 	}
 	s.gl.mu.Unlock()
 	s.p.Tick()
-	want, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.1.1")
+	want, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.1.1", fakeCommitSha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1584,7 +1584,7 @@ func TestBC8_MergeDuringTakeoverIsInThePin(t *testing.T) {
 	}
 	s.gl.mu.Unlock()
 	s.p.Tick()
-	want, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.a.yml", "v0.1.1")
+	want, err := BumpDeployFile(deployFileStagingBumped, "pulp-stage.a.yml", "v0.1.1", fakeCommitSha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1755,7 +1755,7 @@ func TestWakeLandsOnRealCommitAfterTickFailures(t *testing.T) {
 	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
 		t.Fatalf("want stopped after ten failed ticks, got %q", ph)
 	}
-	if len(s.gh.PostSHAs) == 0 || s.gh.PostSHAs[0] != "sha123" {
+	if len(s.gh.PostSHAs) == 0 || s.gh.PostSHAs[0] != fakeCommitSha {
 		t.Fatalf("the wake must land on the real commit sha123, got %v", s.gh.PostSHAs)
 	}
 	found := false
@@ -1791,7 +1791,7 @@ func TestWakeOwedByTagWhenTagCannotBeRead(t *testing.T) {
 	if err := s.p.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != "sha123" {
+	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != fakeCommitSha {
 		t.Fatalf("the owed wake must post on sha123 once the tag resolves, got %v", s.gh.PostSHAs)
 	}
 	if s.state.WakeOwed != nil {
@@ -1818,7 +1818,7 @@ func TestLegacyMainWakeMappedToStoppedRelease(t *testing.T) {
 	if err := s.p.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != "sha123" {
+	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != fakeCommitSha {
 		t.Fatalf("the legacy wake must post on the stopped release's commit, got %v", s.gh.PostSHAs)
 	}
 	if s.state.WakeOwed != nil {
@@ -1848,5 +1848,170 @@ func TestLegacyMainWakeDroppedWhenUnattributable(t *testing.T) {
 	}
 	if got := s.gh.statuses(); len(got) != 0 {
 		t.Fatalf("nothing must be posted for an unattributable wake, got %v", got)
+	}
+}
+
+// --- the v0.63.7 refusal round: commit refs, checks-failed wakes ---
+
+// The ref the promoter writes is the release's commit, not its tag: the
+// app-interface schema allows only a 40-hex commit or master, main,
+// internal, stable. A tag in ref made the AppSRE merge check fail the
+// promotion merge request.
+func TestBC9_BumpWritesCommitRefNotTag(t *testing.T) {
+	out, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.2.3", fakeCommitSha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "ref: "+fakeCommitSha) {
+		t.Fatalf("the ref must be the release's commit %s, got:\n%s", fakeCommitSha, out)
+	}
+	if strings.Contains(out, "ref: v0.2.3") {
+		t.Fatalf("the ref must never be the tag:\n%s", out)
+	}
+	if !strings.Contains(out, `BRIDGE_IMAGE_TAG: "0.2.3"`) {
+		t.Fatalf("the image tags keep the version:\n%s", out)
+	}
+	// Anything that is not forty hex characters is refused before a write:
+	// the tag, the placeholder target_commitish, empty.
+	for _, bad := range []string{"v0.2.3", "main", "", "0123456789abcdef"} {
+		if _, err := BumpDeployFile(deployFileSample, "pulp-stage.a.yml", "v0.2.3", bad); err == nil {
+			t.Fatalf("sha %q must be refused", bad)
+		}
+	}
+}
+
+// A commit in ref is the normal pinned state and says nothing about the
+// version: deployedVersion reads it without complaint and takes the version
+// from BRIDGE_IMAGE_TAG, and the downgrade refusal still fires on it.
+func TestBC9_DowngradeRefusalWithCommitRef(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	// Staging already runs v0.1.1: ref is its commit, image tag its version.
+	s.gl.RawFile = strings.Replace(deployFileStagingBumped, "0.1.0", "0.1.1", -1)
+	var logs []string
+	s.p.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseSuperseded {
+		t.Fatalf("a downgrade must supersede, got %q", ph)
+	}
+	for _, l := range logs {
+		if strings.Contains(l, "not a vX.Y.Z tag") {
+			t.Fatalf("a commit ref is normal, not a warning: %q", l)
+		}
+	}
+	if s.gl.mrByTitle("Promote v0.1.0 to staging") != nil {
+		t.Fatalf("a downgrade must write nothing")
+	}
+}
+
+// Failed checks on a staging merge request are not slow: alcove-dev is
+// woken at once with the staging_mr_checks_failed code, the wake goes out
+// once, and the release keeps its place with a clean failure streak.
+func TestBC9_StagingMRChecksFailedWakes(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.CheckFailTitles = []string{"Promote v0.1.0 to staging"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.state.Get("v0.1.0"); st.Phase == PhaseStopped || st.Phase == PhaseSuperseded {
+		t.Fatalf("the release must keep its place, got %q", st.Phase)
+	}
+	if st := s.state.Get("v0.1.0"); st.FailCount != 0 {
+		t.Fatalf("failed checks are not a failure streak, got %d", st.FailCount)
+	}
+	count := 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "staging_mr_checks_failed") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("want one checks-failed wake, got %d: %v", count, s.gh.statuses())
+	}
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "merge request") {
+			t.Fatalf("the wake carries no detail: %q", st)
+		}
+	}
+	// The wake must not repeat on the next tick.
+	s.p.Tick()
+	count = 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "staging_mr_checks_failed") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("the checks-failed wake must not repeat, got %d", count)
+	}
+}
+
+// The same on production: production_mr_checks_failed, and no hold — the
+// release keeps its place, because the check can fail for reasons outside
+// this change.
+func TestBC9_ProductionMRChecksFailedWakes(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.gl.CheckFailTitles = []string{"Promote v0.1.0 to production"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseProdPending {
+		t.Fatalf("production keeps its place past staging, got %q", ph)
+	}
+	if s.state.ProductionHold {
+		t.Fatal("failed production checks must not hold production")
+	}
+	count := 0
+	for _, st := range s.gh.statuses() {
+		if strings.Contains(st, "production_mr_checks_failed") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("want one production checks-failed wake, got %d: %v", count, s.gh.statuses())
+	}
+}
+
+// The fake refuses what the AppSRE merge check refuses: a commit whose
+// content pins a ref the saas target schema does not allow.
+func TestBC9_FakeRefusesTagInRef(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	body := `{"branch":"b","start_project":11,"start_sha":"` + s.gl.HeadSha + `","actions":[{"action":"update","file_path":"d","content":"ref: v0.63.7\n"}]}`
+	req, _ := http.NewRequest(http.MethodPost, s.gl.srv.URL+"/projects/7/repository/commits", strings.NewReader(body))
+	req.Header.Set("PRIVATE-TOKEN", "t")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.gl.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("a tag in ref must be refused like the real check, got HTTP %d", resp.StatusCode)
+	}
+}
+
+// The start_after no-op, the promised dedicated test: when the only
+// release is the start_after one and nothing newer exists, a tick opens no
+// merge request, writes no state file, and runs no suite.
+func TestBC9_StartAfterOnlyReleaseIsANoOp(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.StartAfter = "v0.1.0" })
+	before, _ := os.ReadFile(s.cfg.StateFile)
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(s.cfg.StateFile)
+	if string(before) != string(after) {
+		t.Fatalf("the state file must be untouched\nbefore: %q\nafter: %q", before, after)
+	}
+	if titles := s.gl.titles(); len(titles) != 0 {
+		t.Fatalf("no merge request must be opened, got %v", titles)
+	}
+	if s.suite.Calls != 0 {
+		t.Fatalf("the suite must not run, ran %d times", s.suite.Calls)
+	}
+	if got := s.gh.statuses(); len(got) != 0 {
+		t.Fatalf("nothing must be posted, got %v", got)
 	}
 }

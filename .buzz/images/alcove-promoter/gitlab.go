@@ -110,6 +110,44 @@ type mrInfo struct {
 	Author struct {
 		Username string `json:"username"`
 	} `json:"author"`
+	// detailed_merge_status is GitLab's merge-blocking state (its enum, from
+	// the GraphQL DetailedMergeStatus type, also served on the REST MR):
+	// "mergeable", "ci_must_pass", "status_checks_must_pass", ... It is what
+	// the MR widget's "Checks failed" is made of.
+	DetailedMergeStatus string `json:"detailed_merge_status"`
+	// head_pipeline is the MR's own pipeline; status "failed" is the other
+	// half of "checks failed". It is nil while no pipeline ran.
+	HeadPipeline *struct {
+		Status string `json:"status"`
+	} `json:"head_pipeline"`
+}
+
+// mrChecksFailed reports whether the merge request's own checks failed: its
+// pipeline, or the external status checks GitLab gates the merge on (the
+// AppSRE merge check among them). The two GitLab signals, from the MR
+// endpoint: head_pipeline.status "failed" or "canceled", and
+// detailed_merge_status "status_checks_must_pass" (external status checks)
+// or "ci_must_pass" (pipeline must succeed). A pipeline that has not
+// finished, or checks that cannot be read, are not failures: the merge
+// bot may still land the merge request.
+func mrChecksFailed(mr *mrInfo) bool {
+	if mr.HeadPipeline != nil {
+		switch mr.HeadPipeline.Status {
+		case "failed", "canceled":
+			return true
+		}
+	}
+	switch mr.DetailedMergeStatus {
+	case "status_checks_must_pass":
+		return true
+	case "ci_must_pass":
+		// "Pipeline must succeed" also covers a pipeline that was never
+		// created; only a pipeline that exists and ended badly is a failed
+		// check.
+		return mr.HeadPipeline != nil &&
+			(mr.HeadPipeline.Status == "failed" || mr.HeadPipeline.Status == "canceled")
+	}
+	return false
 }
 
 // forkProjectID resolves the fork's numeric project id once.
@@ -436,12 +474,20 @@ func (g *GitLabClient) getMR(iid int) (*mrInfo, error) {
 
 // BumpDeployFile rewrites the one target block the namespace names: the
 // three image values and the template ref, so the image tag and the
-// template always travel together. Everything else is left untouched,
-// including other resourceTemplates in the same file that reference the
-// same namespace: only the target block whose own $ref line names the
-// namespace is edited, so a second template can never be caught by a
-// namespace-line match alone.
-func BumpDeployFile(content, namespace, tag string) (string, error) {
+// template always travel together. The ref is the release's commit, not
+// its tag: the app-interface schema for a saas target allows only a
+// 40-hex commit or the words master, main, internal and stable (qontract
+// schemas, saas-file-target-1.yml), so a "vX.Y.Z" ref is refused by the
+// merge check no matter how right the images are. A sha that is not forty
+// hex characters is refused here, before anything is written. Everything
+// else is left untouched, including other resourceTemplates in the same
+// file that reference the same namespace: only the target block whose own
+// $ref line names the namespace is edited, so a second template can never
+// be caught by a namespace-line match alone.
+func BumpDeployFile(content, namespace, tag, sha string) (string, error) {
+	if !isCommitSha(sha) {
+		return "", fmt.Errorf("refuse to write ref %q for %s: the release's commit must be forty hex characters", sha, namespace)
+	}
 	ver := strings.TrimPrefix(tag, "v")
 	lines := strings.Split(content, "\n")
 
@@ -471,11 +517,11 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		trimmed := strings.TrimSpace(ln)
 		prefix := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
 		switch {
-		// Whatever the ref is now — main, or the previous release's tag
-		// after the last promotion — it becomes this release's tag, so a
+		// Whatever the ref is now — main, or the previous release's commit
+		// after the last promotion — it becomes this release's commit, so a
 		// second promotion in a row finds and replaces it.
 		case strings.HasPrefix(trimmed, "ref: "):
-			lines[i] = prefix + "ref: " + tag
+			lines[i] = prefix + "ref: " + sha
 			changed++
 		case strings.HasPrefix(trimmed, "BRIDGE_IMAGE_TAG:"):
 			lines[i] = prefix + "BRIDGE_IMAGE_TAG: " + fmt.Sprintf("%q", ver)
@@ -528,8 +574,9 @@ func CurrentTargetImageTag(content, namespace string) (string, bool) {
 	return "", false
 }
 
-// CurrentTargetRef reads the ref the named target block pins now: "main"
-// or a vX.Y.Z tag. ok is false when the target is not in the file.
+// CurrentTargetRef reads the ref the named target block pins now: "main",
+// a vX.Y.Z tag (from before the commit-ref change) or a 40-hex commit. ok
+// is false when the target is not in the file.
 func CurrentTargetRef(content, namespace string) (string, bool) {
 	lines := strings.Split(content, "\n")
 	start := -1
