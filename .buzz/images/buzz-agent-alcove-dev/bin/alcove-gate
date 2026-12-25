@@ -327,16 +327,31 @@ def pods():
     ready state. Alcove starts alcove-task-<id> pods for its scheduled jobs
     every few minutes, so every other pod is noise, and pod names are left
     out, so a restart under a new name with the same image and readiness
-    stays quiet (staff review of PR 99)."""
-    doc = json.loads(run(["oc-ro", "get", "pods", "-o", "json"]))
+    stays quiet (staff review of PR 99).
+
+    oc-ro takes the cluster name first and refuses `get pods` with a
+    structured -o (pod-template output carries raw Environment values), so
+    the names come from the plain table and each watched pod is described:
+    describe is the path whose Environment values are redacted on the way
+    out."""
+    names = []
+    for line in run(["oc-ro", "pulp-stage-rosa", "get", "pods", "--no-headers"]).splitlines():
+        cols = line.split()
+        if cols and WATCH_PODS.search(cols[0]):
+            names.append(cols[0])
+    image_re = re.compile(r"^    Image:\s+(\S+)")
+    ready_re = re.compile(r"^    Ready:\s+(\S+)")
     out = []
-    for p in doc.get("items") or []:
-        if not WATCH_PODS.search(p["metadata"]["name"]):
-            continue
-        statuses = p.get("status", {}).get("containerStatuses") or []
-        for i, c in enumerate(p["spec"].get("containers", [])):
-            s = statuses[i] if i < len(statuses) else {}
-            out.append([c.get("image", ""), bool(s.get("ready"))])
+    for name in names:
+        image = None
+        for line in run(["oc-ro", "pulp-stage-rosa", "describe", "pod", name]).splitlines():
+            m = image_re.match(line)
+            if m:
+                image = m.group(1)
+                continue
+            m = ready_re.match(line)
+            if m:
+                out.append([image or "", m.group(1) == "True"])
     return sorted(out)
 
 

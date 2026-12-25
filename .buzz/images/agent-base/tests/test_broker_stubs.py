@@ -1222,6 +1222,11 @@ for route in manifest["routes"]:
         sys.exit(0)
     with open(os.path.join(data, fn.format(*m.groups()))) as f:
         doc = json.load(f)
+    if isinstance(doc, str):
+        # A plain-text fixture (the oc-ro table and describe outputs) is
+        # served raw, the way the real command prints it.
+        print(doc)
+        sys.exit(0)
     if isinstance(doc, list):
         if name == "buzz":
             since = int(re.search(r"--since (\\d+)", joined).group(1))
@@ -1250,7 +1255,8 @@ MANIFEST_ROUTES = [
     [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
     [r"^glab api projects/\d+/merge_requests/(\d+)/notes", "mr_{0}_notes.json"],
     [r"^glab api projects/\d+/merge_requests/(\d+)$", "mr_{0}.json"],
-    [r"^oc-ro get pods", "pods.json"],
+    [r"^oc-ro pulp-stage-rosa get pods", "pods_table.txt"],
+    [r"^oc-ro pulp-stage-rosa describe pod (\S+)", "pod_{0}.txt"],
     [r"^buzz messages get", "buzz_events.json"],
 ]
 
@@ -1330,6 +1336,18 @@ class StubSource:
         with open(os.path.join(self.data, name)) as f:
             return json.load(f)
 
+    def write_pods(self, *pods):
+        """The two oc-ro calls the gate makes: the plain pod table plus one
+        describe per pod. pods is (name, ready) pairs; every container runs
+        img:1."""
+        table = "".join(f"{n}   {1 if r else 0}/1   Running   0   1h\n"
+                        for n, r in pods)
+        self.write("pods_table.txt", table)
+        for n, r in pods:
+            self.write(f"pod_{n}.txt",
+                       "Containers:\n  main:\n    Image:           img:1\n"
+                       f"    Ready:           {'True' if r else 'False'}\n")
+
     def env(self, **extra):
         return dict(os.environ, PATH=self.dir + ":" + os.environ["PATH"],
                     STUB_DATA=self.data, **extra)
@@ -1389,11 +1407,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         # The bot's own note never wakes the agent; only other people's do.
         self.src.write("mr_31_notes.json", [
             {"id": 1, "author": {"username": "alcove-bot"}, "body": "rebase done"}])
-        self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-bridge-1"},
-             "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Running",
-                        "containerStatuses": [{"image": "img:1", "ready": True}]}}]})
+        self.src.write_pods(("alcove-bridge-1", True))
         # Older than the gate's first one-hour lookback, so run 1 is quiet.
         self.src.write("buzz_events.json", [
             {"id": "old", "pubkey": APPROVER_HEX["brian"], "created_at": self.T0 - 7200,
@@ -1487,32 +1501,16 @@ class AlcoveGateRunTest(unittest.TestCase):
             {"id": 3, "author": {"username": "brians-claude"}, "body": "please also bump the tag"}])
         one_line("Promotion MR !31 changed")
         # Staging pods change (a bridge pod stops being ready).
-        self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-bridge-1"},
-             "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Running",
-                        "containerStatuses": [{"image": "img:1", "ready": False}]}}]})
+        self.src.write_pods(("alcove-bridge-1", False))
         one_line("Staging pods changed")
         # ...but an alcove-task-<id> job pod appearing is noise, never a wake
         # (staff review of PR 99).
-        self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-bridge-1"},
-             "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Running",
-                        "containerStatuses": [{"image": "img:1", "ready": False}]}},
-            {"metadata": {"name": "alcove-task-42"},
-             "spec": {"containers": [{"image": "task:1"}]},
-             "status": {"phase": "Succeeded",
-                        "containerStatuses": [{"image": "task:1", "ready": False}]}}]})
+        self.src.write_pods(("alcove-bridge-1", False), ("alcove-task-42", False))
         self.step()
         self.assertEqual(self.run_gate(), [], "a job pod appearing must not wake the agent")
         # ...and a bridge pod restarting under a new name with the same image
         # and readiness is not a change either.
-        self.src.write("pods.json", {"items": [
-            {"metadata": {"name": "alcove-bridge-2"},
-             "spec": {"containers": [{"image": "img:1"}]},
-             "status": {"phase": "Running",
-                        "containerStatuses": [{"image": "img:1", "ready": False}]}}]})
+        self.src.write_pods(("alcove-bridge-2", False))
         self.step()
         self.assertEqual(self.run_gate(), [], "a pod rename with no image or readiness change must not wake the agent")
         # A new approver post in #alcove-bench.
