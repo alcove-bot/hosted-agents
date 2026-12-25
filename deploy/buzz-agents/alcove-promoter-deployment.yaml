@@ -3,22 +3,22 @@
 # on green promotes to production. The code is .buzz/images/alcove-promoter;
 # this manifest is maintained by hand like the other post-gm-rh manifests.
 #
-# Rehearsal only until the first real deploy is approved (Brian's Claude,
-# alcove-bench 616e3dc5, 2026-12-24): every start runs `promoter -rehearse`.
-# One full pass against the real endpoints: every read goes out, every write is
-# printed (with the deploy file diff) and none is performed, the state is a
-# scratch file removed on pass, and the process prints a clear final line
-# (passed, or failed and why) and then waits for SIGTERM. DryRun is not an env
-# or config knob anyone can flip from outside: it is set only inside
-# Rehearse(), and every write method (GitLab branch, commit, MR, note, close;
-# GitHub commit status) returns at its DryRun chokepoint before any request is
-# built.
+# Real writes (Brian's Claude, alcove-bench a3010bee, 2026-12-25): every start
+# runs `promoter -write`. The pod now performs the promotions for real: it
+# polls the product repo's releases, and for each release strictly newer than
+# start_after it bumps the deploy file images through the app-interface fork
+# path, waits for staging green, runs the staging suite, and stops there while
+# hold_production is true (production holds in PhaseProdHold; lifting
+# hold_production is a separate, later change). With no release newer than
+# start_after, a tick does nothing at all: no state entry, no merge request,
+# no write of any kind (TestBC2_StartAfterIgnoresOlder). The rehearsal pass
+# that ran before this switch was v0.63.5 from this same manifest shape, pod
+# alcove-promoter-57d6cb5b89-ztw9q, every read answered and nothing written.
 #
-# The switch to real writes is its own pull request, opened by alcove-dev and
-# reviewed by cos-rh and an approver. This manifest is the promoter change type
-# (two review lines from two different roles), so that switch can never merge
-# on one line; the type's paths were extended first (PR 135) so the rule is in
-# force before this file lands.
+# This manifest is the promoter change type (two review lines from two
+# different roles), so this switch can never merge on one line; the type's
+# paths were extended first (PR 135) so the rule is in force before this file
+# lands.
 #
 # The config is split (Brian's Claude, alcove-bench 616e3dc5):
 # - PROMOTER_CONFIG below is the public part: everything a reviewed pull
@@ -67,7 +67,7 @@ spec:
         # suite, printing ASSUMED; a real run still fails on it.
         image: ghcr.io/pulp/alcove-promoter@sha256:f2609d9275e9411492f66e53eebb941c24f39f2a9f1b0b8b4be4a2ce60a13571
         imagePullPolicy: IfNotPresent
-        args: ["-rehearse"]
+        args: ["-write"]
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -86,9 +86,10 @@ spec:
               key: token
         # GitLab: the hosted-pulp group bot token, the same identity PulpBot
         # and alcove-dev use for app-interface branches. Reads the upstream
-        # deploy file and branch sha; the writes it would perform on the
-        # hosted-pulp fork (project 361934) are prints while rehearsing. One
-        # key only: no other key of that Secret is reachable from this spec.
+        # deploy file and branch sha, and performs the real writes on the
+        # hosted-pulp fork (project 361934): branch, commit, merge request,
+        # note, close. One key only: no other key of that Secret is
+        # reachable from this spec.
         - name: GITLAB_TOKEN
           valueFrom:
             secretKeyRef:
@@ -137,9 +138,8 @@ spec:
         - name: state
           mountPath: /var/lib/promoter
       volumes:
-      # The state file survives restarts (rehearsal writes only the scratch
-      # path; the real state starts with the first real pass). A restart
-      # never promotes twice and never skips the tests.
+      # The state file survives restarts, so a restart never promotes twice
+      # and never skips the tests.
       - name: state
         persistentVolumeClaim:
           claimName: alcove-promoter-state
