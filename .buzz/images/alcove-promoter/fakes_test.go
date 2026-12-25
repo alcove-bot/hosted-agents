@@ -25,6 +25,13 @@ import (
 
 // --- fake GitHub ---
 
+// ghRun is one run of the release workflow in the fake: status and
+// conclusion, all a poll needs.
+type ghRun struct {
+	Status     string
+	Conclusion string
+}
+
 type fakeGH struct {
 	mu  sync.Mutex
 	srv *httptest.Server
@@ -40,6 +47,12 @@ type fakeGH struct {
 	// The release workflow's run for the tag: status and conclusion.
 	ReleaseRunStatus     string
 	ReleaseRunConclusion string
+	// ReleaseRuns, when set, replaces the single-run answer for a tag with
+	// an explicit run list, newest first: the cancelled-duplicate case.
+	ReleaseRuns map[string][]ghRun
+	// OnRunsRequest runs before the release-runs answer is built (under the
+	// lock), so a test can move a run forward between polls.
+	OnRunsRequest func(f *fakeGH)
 	// Per-tag overrides: a slow tag's run never finishes; a failed tag's
 	// run completed with a failure.
 	SlowRunTags   []string
@@ -126,18 +139,27 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				fmt.Fprint(w, "branch query parameter required")
 				return
 			}
-			status, conclusion := f.ReleaseRunStatus, f.ReleaseRunConclusion
 			branch := r.URL.Query().Get("branch")
-			if namesContain(f.SlowRunTags, branch) {
-				status, conclusion = "in_progress", ""
-			} else if namesContain(f.FailedRunTags, branch) {
-				status, conclusion = "completed", "failure"
+			if f.OnRunsRequest != nil {
+				f.OnRunsRequest(f)
 			}
-			json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{{
-					"status": status, "conclusion": conclusion,
-				}},
-			})
+			var runs []map[string]any
+			if explicit, ok := f.ReleaseRuns[branch]; ok {
+				for _, r := range explicit {
+					runs = append(runs, map[string]any{
+						"status": r.Status, "conclusion": r.Conclusion,
+					})
+				}
+			} else {
+				status, conclusion := f.ReleaseRunStatus, f.ReleaseRunConclusion
+				if namesContain(f.SlowRunTags, branch) {
+					status, conclusion = "in_progress", ""
+				} else if namesContain(f.FailedRunTags, branch) {
+					status, conclusion = "completed", "failure"
+				}
+				runs = []map[string]any{{"status": status, "conclusion": conclusion}}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"workflow_runs": runs})
 		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodPost:
 			if f.FailStatuses > 0 {
 				f.FailStatuses--
@@ -285,6 +307,10 @@ type fakeGL struct {
 	// created: head pipeline failed and the external status check blocking,
 	// like a promotion the AppSRE merge check refuses.
 	CheckFailTitles []string
+	// MergeOnPollTitles merges a still-open MR with one of these titles the
+	// next time it is polled: the rerun landed mid-wait, so its failed
+	// checks clear too.
+	MergeOnPollTitles []string
 	// RawFile is what the upstream serves for the deploy file.
 	RawFile string
 	// RawFiles, when set, is served per ref instead: what a branch name
@@ -498,6 +524,13 @@ func newFakeGL(t *testing.T) *fakeGL {
 			if mr == nil {
 				w.WriteHeader(404)
 				return
+			}
+			for _, t := range f.MergeOnPollTitles {
+				if t == mr.Title && mr.State == "opened" {
+					mr.State = "merged"
+					mr.PipelineStatus = ""
+					mr.DetailedStatus = ""
+				}
 			}
 			fmt.Fprint(w, mr.mrJSON())
 		// raw deploy file from upstream

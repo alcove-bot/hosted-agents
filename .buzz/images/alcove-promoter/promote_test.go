@@ -2015,3 +2015,117 @@ func TestBC9_StartAfterOnlyReleaseIsANoOp(t *testing.T) {
 		t.Fatalf("nothing must be posted, got %v", got)
 	}
 }
+
+// The shared-flag sequence from the goal ticket: a staging check fails
+// (the staging wake fires), the rerun merges and staging turns green, then
+// the production merge request's checks fail — the production wake must
+// fire too. One flag per release shared by both targets must not silence
+// the second wake.
+func TestBC10_ProdWakeAfterStagingChecksWake(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.CheckFailTitles = []string{"Promote v0.1.0 to staging"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(s.gh.statuses(), "\n"), "staging_mr_checks_failed") {
+		t.Fatalf("the staging checks-failed wake must fire first, got %v", s.gh.statuses())
+	}
+	// The rerun merges; production's checks then fail.
+	s.gl.CheckFailTitles = []string{"Promote v0.1.0 to production"}
+	s.gl.MergeOnPollTitles = []string{"Promote v0.1.0 to staging"}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseProdPending {
+		t.Fatalf("production keeps its place, got %q", ph)
+	}
+	if !strings.Contains(strings.Join(s.gh.statuses(), "\n"), "production_mr_checks_failed") {
+		t.Fatalf("the production checks-failed wake must fire too, got %v", s.gh.statuses())
+	}
+}
+
+// WaitReleaseRun reads every run of the release workflow for the tag, not
+// just the newest: a cancelled duplicate (a hand dispatch next to the tag
+// push) must neither stop the release nor end the wait while a real run is
+// still going, and must not hide a success either.
+
+// The live case: the cancelled dispatch is the newest run, the tag push's
+// run is still in progress and succeeds a poll later.
+func TestBC11_CancelledNewestOlderRunStillGoingThenSucceeds(t *testing.T) {
+	f := newFakeGH(t, "v0.1.0", fakeCommitSha)
+	f.ReleaseRuns = map[string][]ghRun{"v0.1.0": {
+		{Status: "completed", Conclusion: "cancelled"},
+		{Status: "in_progress", Conclusion: ""},
+	}}
+	polls := 0
+	f.OnRunsRequest = func(f *fakeGH) {
+		polls++
+		if polls >= 2 {
+			f.ReleaseRuns["v0.1.0"][1] = ghRun{Status: "completed", Conclusion: "success"}
+		}
+	}
+	if err := f.client().WaitReleaseRun("v0.1.0", 2*time.Second, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if polls < 2 {
+		t.Fatalf("the wait must survive the cancelled run and poll on, polls=%d", polls)
+	}
+}
+
+// The cancelled dispatch sits on top of an already-successful run: any
+// success means the images exist, so the wait ends at once.
+func TestBC11_CancelledNewestWithOlderSuccess(t *testing.T) {
+	f := newFakeGH(t, "v0.1.0", fakeCommitSha)
+	f.ReleaseRuns = map[string][]ghRun{"v0.1.0": {
+		{Status: "completed", Conclusion: "cancelled"},
+		{Status: "completed", Conclusion: "success"},
+	}}
+	if err := f.client().WaitReleaseRun("v0.1.0", 2*time.Second, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every run is completed and none succeeded: definitive, not slow.
+func TestBC11_AllRunsFinishedNoneSucceeded(t *testing.T) {
+	f := newFakeGH(t, "v0.1.0", fakeCommitSha)
+	f.ReleaseRuns = map[string][]ghRun{"v0.1.0": {
+		{Status: "completed", Conclusion: "cancelled"},
+		{Status: "completed", Conclusion: "failure"},
+	}}
+	err := f.client().WaitReleaseRun("v0.1.0", 2*time.Second, 10*time.Millisecond)
+	if err == nil || errors.Is(err, errSlow) {
+		t.Fatalf("all runs finished unsuccessful must be definitive, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "failure") {
+		t.Fatalf("the error names the conclusions, got %q", err.Error())
+	}
+}
+
+// WaitChecksGreen: a cancelled re-run decides nothing, so it neither reads
+// as red nor hides an older success of the same check.
+func TestBC11_CancelledCheckRunDoesNotDecide(t *testing.T) {
+	f := newFakeGH(t, "v0.1.0", fakeCommitSha)
+	// Newest run of the first required check cancelled, older one green.
+	name := RequiredChecks[0]
+	green := checkRun{ID: 100, Name: name, Status: "completed", Conclusion: "success"}
+	green.App.ID = gitHubActionsAppID
+	cancelled := checkRun{ID: 200, Name: name, Status: "completed", Conclusion: "cancelled"}
+	cancelled.App.ID = gitHubActionsAppID
+	var rest []checkRun
+	for _, c := range f.Checks {
+		if c.Name != name {
+			rest = append(rest, c)
+		}
+	}
+	f.Checks = append(rest, green, cancelled)
+	if err := f.client().WaitChecksGreen(fakeCommitSha, time.Second, 10*time.Millisecond); err != nil {
+		t.Fatalf("a cancelled re-run must not hide the older success: %v", err)
+	}
+	// Only cancelled runs of the check: it never went green, so the wait
+	// runs to the deadline like a missing check, never reading as red.
+	f.Checks = append(rest, cancelled)
+	err := f.client().WaitChecksGreen(fakeCommitSha, 100*time.Millisecond, 10*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("only cancelled runs must wait out the deadline, got %v", err)
+	}
+}
