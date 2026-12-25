@@ -1,0 +1,145 @@
+# alcove-promoter: watches the product repo's releases and promotes each one to
+# staging through the app-interface fork path, runs the staging suite, and only
+# on green promotes to production. The code is .buzz/images/alcove-promoter;
+# this manifest is maintained by hand like the other post-gm-rh manifests.
+#
+# Rehearsal only until the first real deploy is approved (Brian's Claude,
+# alcove-bench 616e3dc5, 2026-12-24): every start runs `promoter -rehearse`.
+# One full pass against the real endpoints: every read goes out, every write is
+# printed (with the deploy file diff) and none is performed, the state is a
+# scratch file removed on pass, and the process prints a clear final line
+# (passed, or failed and why) and then waits for SIGTERM. DryRun is not an env
+# or config knob anyone can flip from outside: it is set only inside
+# Rehearse(), and every write method (GitLab branch, commit, MR, note, close;
+# GitHub commit status) returns at its DryRun chokepoint before any request is
+# built.
+#
+# The switch to real writes is its own pull request, opened by alcove-dev and
+# reviewed by cos-rh and an approver. This manifest is the promoter change type
+# (two review lines from two different roles), so that switch can never merge
+# on one line; the type's paths were extended first (PR 135) so the rule is in
+# force before this file lands.
+#
+# The config is split (Brian's Claude, alcove-bench 616e3dc5):
+# - PROMOTER_CONFIG below is the public part: everything a reviewed pull
+#   request should decide, start_after and hold_production included. A change
+#   to it is one pull request and restarts the pod.
+# - PROMOTER_INTERNAL is the only part that stays secret, exactly four keys
+#   (staging_namespace, production_namespace, staging_health_url,
+#   production_health_url). It comes by secretKeyRef from the existing
+#   agent-merge-bot-rh Secret; the loader refuses any other key there and
+#   refuses those four in the public part. No new namespace Secret, so no
+#   AppSRE review.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alcove-promoter
+  labels:
+    app: alcove-promoter
+  annotations:
+    qontract.recycle: 'true'
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: alcove-promoter
+  template:
+    metadata:
+      labels:
+        app: alcove-promoter
+    spec:
+      serviceAccountName: default
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: promoter
+        # v0.3.0 (94a0aa8, PR 140 at dbfff4b), registry digest. Pinned by
+        # digest, never a tag. On top of v0.2.0's split config loader,
+        # single-pass rehearsal, explicit -write and non-dumpable process,
+        # this build bakes Red Hat's internal root CA into the system trust
+        # store (its GitLab calls must trust the internal chain) and a
+        # rehearsal passes over a release tag that predates the staging
+        # suite, printing ASSUMED; a real run still fails on it.
+        image: ghcr.io/pulp/alcove-promoter@sha256:f2609d9275e9411492f66e53eebb941c24f39f2a9f1b0b8b4be4a2ce60a13571
+        imagePullPolicy: IfNotPresent
+        args: ["-rehearse"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        # GitHub: the shared hosted-pulp-bot token (the identity this repo's
+        # agents share, Brian, 2026-12-01), read as this one key only. The
+        # promoter reads releases, tags, checks and release runs (public
+        # reads) and posts commit statuses on alcove-ai/alcove. Same access
+        # the people it works for hold, not narrower (agent-access-parity).
+        - name: GH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: github-cos-rh
+              key: token
+        # GitLab: the hosted-pulp group bot token, the same identity PulpBot
+        # and alcove-dev use for app-interface branches. Reads the upstream
+        # deploy file and branch sha; the writes it would perform on the
+        # hosted-pulp fork (project 361934) are prints while rehearsing. One
+        # key only: no other key of that Secret is reachable from this spec.
+        - name: GITLAB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: agent-alcove-dev
+              key: GITLAB_TOKEN
+        # The internal config, exactly four keys (see the header). Written to
+        # Vault by Brian's Claude as a version bump on the existing
+        # agent-merge-bot-rh entry, so the app-interface sync is
+        # self-service.
+        - name: PROMOTER_INTERNAL
+          valueFrom:
+            secretKeyRef:
+              name: agent-merge-bot-rh
+              key: PROMOTER_INTERNAL
+        # The public config. Flat key:value lines, same schema as
+        # config.example.yaml minus the four internal keys. start_after and
+        # hold_production live here on purpose: a reviewed pull request, not a
+        # Vault write, decides whether production can move.
+        - name: PROMOTER_CONFIG
+          value: |
+            github_repo: alcove-ai/alcove
+            github_api: https://api.github.com
+            gitlab_api: https://gitlab.cee.redhat.com/api/v4
+            upstream_project: service/app-interface
+            fork_project: hosted-pulp/app-interface
+            upstream_branch: master
+            deploy_file: data/services/pulp/deploy-alcove.yml
+            suite_command: ./staging-tests/run.sh
+            state_file: /var/lib/promoter/state.json
+            poll_interval: 30s
+            health_timeout: 60m
+            health_poll_interval: 15s
+            mr_timeout: 30m
+            mr_poll_interval: 30s
+            release_run_timeout: 60m
+            start_after: v0.63.5
+            hold_production: true
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/promoter
+      volumes:
+      # The state file survives restarts (rehearsal writes only the scratch
+      # path; the real state starts with the first real pass). A restart
+      # never promotes twice and never skips the tests.
+      - name: state
+        persistentVolumeClaim:
+          claimName: alcove-promoter-state
