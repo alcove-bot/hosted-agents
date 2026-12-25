@@ -904,13 +904,13 @@ func TestBC_E_WakeSha(t *testing.T) {
 	// The wake must name the tag's real commit, not the literal string the
 	// release page carries in target_commitish.
 	var found bool
-	for _, sha := range s.gh.PostSHAs {
+	for _, sha := range s.gh.wakeSHAs() {
 		if sha == fakeCommitSha {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("wake posted on %v, want the tag's real commit sha123", s.gh.PostSHAs)
+		t.Fatalf("wake posted on %v, want the tag's real commit %s", s.gh.wakeSHAs(), fakeCommitSha)
 	}
 }
 
@@ -1755,8 +1755,8 @@ func TestWakeLandsOnRealCommitAfterTickFailures(t *testing.T) {
 	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
 		t.Fatalf("want stopped after ten failed ticks, got %q", ph)
 	}
-	if len(s.gh.PostSHAs) == 0 || s.gh.PostSHAs[0] != fakeCommitSha {
-		t.Fatalf("the wake must land on the real commit sha123, got %v", s.gh.PostSHAs)
+	if shas := s.gh.wakeSHAs(); len(shas) == 0 || shas[0] != fakeCommitSha {
+		t.Fatalf("the wake must land on the real commit %s, got %v", fakeCommitSha, shas)
 	}
 	found := false
 	for _, st := range s.gh.statuses() {
@@ -1782,8 +1782,8 @@ func TestWakeOwedByTagWhenTagCannotBeRead(t *testing.T) {
 	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
 		t.Fatalf("want stopped, got %q", ph)
 	}
-	if len(s.gh.PostSHAs) != 0 {
-		t.Fatalf("no status can post while the tag is unreadable, got %v", s.gh.PostSHAs)
+	if shas := s.gh.wakeSHAs(); len(shas) != 0 {
+		t.Fatalf("no wake can post while the tag is unreadable, got %v", shas)
 	}
 	// The tag resolves again: the next tick posts the owed wake on the
 	// real commit.
@@ -1791,8 +1791,8 @@ func TestWakeOwedByTagWhenTagCannotBeRead(t *testing.T) {
 	if err := s.p.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != fakeCommitSha {
-		t.Fatalf("the owed wake must post on sha123 once the tag resolves, got %v", s.gh.PostSHAs)
+	if shas := s.gh.wakeSHAs(); len(shas) != 1 || shas[0] != fakeCommitSha {
+		t.Fatalf("the owed wake must post on %s once the tag resolves, got %v", fakeCommitSha, shas)
 	}
 	if s.state.WakeOwed != nil {
 		t.Fatal("the posted wake must leave no debt")
@@ -1818,8 +1818,8 @@ func TestLegacyMainWakeMappedToStoppedRelease(t *testing.T) {
 	if err := s.p.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.gh.PostSHAs) != 1 || s.gh.PostSHAs[0] != fakeCommitSha {
-		t.Fatalf("the legacy wake must post on the stopped release's commit, got %v", s.gh.PostSHAs)
+	if shas := s.gh.wakeSHAs(); len(shas) != 1 || shas[0] != fakeCommitSha {
+		t.Fatalf("the legacy wake must post on the stopped release's commit, got %v", shas)
 	}
 	if s.state.WakeOwed != nil {
 		t.Fatal("the posted legacy wake must leave no debt")
@@ -2127,5 +2127,429 @@ func TestBC11_CancelledCheckRunDoesNotDecide(t *testing.T) {
 	err := f.client().WaitChecksGreen(fakeCommitSha, 100*time.Millisecond, 10*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("only cancelled runs must wait out the deadline, got %v", err)
+	}
+}
+
+func TestLineStatusOpenAndCurrent(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	got := s.gh.statuses()
+	for _, want := range []string{
+		"alcove-line success open",
+		"alcove-production success production at v0.1.0",
+	} {
+		if !namesContain(got, want) {
+			t.Fatalf("statuses %v missing %q", got, want)
+		}
+	}
+	s.gh.mu.Lock()
+	shas := append([]string(nil), s.gh.PostSHAs...)
+	s.gh.mu.Unlock()
+	if !namesContain(shas, fakeCommitSha) {
+		t.Fatalf("line statuses must post on main's head, posted on %v", shas)
+	}
+}
+
+func TestLineStatusStopped(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	when := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped, StoppedAt: when})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	got := s.gh.statuses()
+	want := "alcove-line failure stopped at v0.1.0 on " + shortSha(fakeCommitSha) + " since 2026-12-25T12:00:00Z"
+	if !namesContain(got, want) {
+		t.Fatalf("statuses %v missing %q", got, want)
+	}
+	if !namesContain(got, "alcove-production failure behind: production none, newest v0.1.0") {
+		t.Fatalf("statuses %v missing the behind production state", got)
+	}
+}
+
+func TestLineStaysStoppedUntilNewerPassesStaging(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped,
+		StoppedAt: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)})
+	// v0.1.1 exists but has only opened its staging merge request.
+	s.state.Set("v0.1.1", ReleaseState{Phase: PhaseStagingMR})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	both(s, "v0.1.0", "v0.1.1")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	got := s.gh.statuses()
+	if !namesContain(got, "alcove-line failure stopped at v0.1.0 on "+shortSha(fakeCommitSha)+" since 2026-12-25T12:00:00Z") {
+		t.Fatalf("a newer release that has not passed staging must not reopen the line: %v", got)
+	}
+	// v0.1.1 passes staging: the line reopens.
+	s.state.Set("v0.1.1", ReleaseState{Phase: PhaseStagingGreen})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	both(s, "v0.1.0", "v0.1.1")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	got = s.gh.statuses()
+	if !namesContain(got, "alcove-line success open") {
+		t.Fatalf("a newer release that passed staging must reopen the line: %v", got)
+	}
+}
+
+func TestLineStatusNotRepostedUnchanged(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	for i := 0; i < 2; i++ {
+		if err := s.p.Tick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := 0
+	for _, st := range s.gh.statuses() {
+		if strings.HasPrefix(st, "alcove-line ") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("alcove-line posted %d times in two unchanged ticks, want 1", count)
+	}
+}
+
+func TestLineStatusProductionBehind(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	s.gh.SlowRunTags = []string{"v0.1.1"}
+	both(s, "v0.1.0", "v0.1.1")
+	mergeAll(s, "v0.1.1")
+	for i := 0; i < 3; i++ {
+		if err := s.p.Tick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ph := s.phase("v0.1.1"); ph == PhaseDone {
+		t.Fatal("precondition: v0.1.1 must still be unfinished")
+	}
+	got := s.gh.statuses()
+	for _, want := range []string{
+		"alcove-line success open",
+		"alcove-production failure behind: production v0.1.0, newest v0.1.1",
+	} {
+		if !namesContain(got, want) {
+			t.Fatalf("statuses %v missing %q", got, want)
+		}
+	}
+}
+
+func TestStartAfterIsNewestNoOp(t *testing.T) {
+	s := newStack(t, "v0.1.0", func(c *Config) { c.StartAfter = "v0.1.0" })
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.suite.Calls != 0 {
+		t.Fatalf("suite ran %d times", s.suite.Calls)
+	}
+	if _, err := os.Stat(s.cfg.StateFile); !os.IsNotExist(err) {
+		t.Fatalf("state file must not be written, got err %v", err)
+	}
+	if titles := s.gl.titles(); len(titles) != 0 {
+		t.Fatalf("opened merge requests %v", titles)
+	}
+	if got := s.gh.statuses(); len(got) != 0 {
+		t.Fatalf("posted statuses %v", got)
+	}
+}
+
+func TestQueueCancelledWhenLineStops(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gh.Queue = []QueueEntry{
+		{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 2,
+			PRNumber: 42, PRNodeID: "PR_42", HeadOID: "head-42"},
+		{State: "AWAITING_CHECKS", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 1,
+			PRNumber: 41, PRNodeID: "PR_41", HeadOID: "head-41"},
+	}
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	// In queue order, and by pull request id: the mutation takes the
+	// pull request's id, never the entry's.
+	if len(s.gh.Dequeues) != 2 || s.gh.Dequeues[0] != "PR_41" || s.gh.Dequeues[1] != "PR_42" {
+		t.Fatalf("both entries must be dequeued in queue order, got %v", s.gh.Dequeues)
+	}
+	if len(s.state.Dequeued) != 2 || s.state.Dequeued[0].Number != 41 ||
+		s.state.Dequeued[1].Number != 42 || s.state.Dequeued[1].HeadOID != "head-42" {
+		t.Fatalf("cancelled entries must be remembered with their heads, got %+v", s.state.Dequeued)
+	}
+	// A restart keeps the memory: the state file is what survives.
+	s.reload()
+	if len(s.state.Dequeued) != 2 {
+		t.Fatalf("dequeued list must survive a restart, got %+v", s.state.Dequeued)
+	}
+}
+
+func TestQueueSaveFailureCancelsNothing(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	// The entry queues while the line is already stopped, and every save
+	// fails: a directory as the state file makes the rename fail.
+	s.gh.Queue = []QueueEntry{
+		{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 1,
+			PRNumber: 41, PRNodeID: "PR_41", HeadOID: "head-41"},
+	}
+	s.p.StatePath = t.TempDir()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Dequeues) != 0 {
+		t.Fatalf("nothing must be dequeued while the save fails, got %v", s.gh.Dequeues)
+	}
+	if len(s.p.State.Dequeued) != 0 {
+		t.Fatalf("unsaved remembers must be rolled back, got %+v", s.p.State.Dequeued)
+	}
+	// The save working again cancels the still-listed entry.
+	s.p.StatePath = s.cfg.StateFile
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Dequeues) != 1 || s.gh.Dequeues[0] != "PR_41" {
+		t.Fatalf("the cancel must be retried once the save works, got %v", s.gh.Dequeues)
+	}
+	s.reload()
+	if len(s.state.Dequeued) != 1 || s.state.Dequeued[0].Number != 41 {
+		t.Fatalf("the retried cancel must be remembered, got %+v", s.state.Dequeued)
+	}
+}
+
+func TestQueueFixQueuedAfterStopSurvives(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	// The fix, queued well after the stop, and an entry that predates it.
+	s.gh.Queue = []QueueEntry{
+		{State: "QUEUED", EnqueuedAt: "2099-01-01T00:00:00Z", Position: 1,
+			PRNumber: 50, PRNodeID: "PR_50", HeadOID: "head-50"},
+		{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 2,
+			PRNumber: 42, PRNodeID: "PR_42", HeadOID: "head-42"},
+	}
+	for i := 0; i < 3; i++ {
+		s.gh.Queue = append(s.gh.Queue[:0],
+			QueueEntry{State: "QUEUED", EnqueuedAt: "2099-01-01T00:00:00Z", Position: 1,
+				PRNumber: 50, PRNodeID: "PR_50", HeadOID: "head-50"},
+			QueueEntry{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z", Position: 2,
+				PRNumber: 42, PRNodeID: "PR_42", HeadOID: "head-42"})
+		s.gh.Dequeues = nil
+		s.reload()
+		if err := s.p.Tick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.gh.Dequeues) != 1 || s.gh.Dequeues[0] != "PR_42" {
+		t.Fatalf("only the pre-stop entry may be cancelled, got %v", s.gh.Dequeues)
+	}
+	// The fix is still queued; only the pre-stop entry is remembered.
+	kept := false
+	for _, e := range s.gh.Queue {
+		if e.PRNumber == 50 {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("the fix queued after the stop must still be in the queue")
+	}
+	if len(s.state.Dequeued) != 1 || s.state.Dequeued[0].Number != 42 {
+		t.Fatalf("only the cancelled entry is remembered, got %+v", s.state.Dequeued)
+	}
+}
+
+func TestQueueReentryWhenLineReopens(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	when := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped, StoppedAt: when})
+	// A newer release that passed staging reopens the line.
+	s.state.Set("v0.1.1", ReleaseState{Phase: PhaseDone})
+	s.state.Dequeued = []DequeuedPR{
+		{Number: 42, PRNodeID: "PR_42", HeadOID: "head-42"},
+		{Number: 41, PRNodeID: "PR_41", HeadOID: "head-41"},
+	}
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	both(s, "v0.1.0", "v0.1.1")
+	// Pull request 41 made it back on its own; only 42 is ours to add.
+	s.gh.Queue = []QueueEntry{{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z",
+		Position: 1, PRNumber: 41, PRNodeID: "PR_41", HeadOID: "head-41"}}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Enqueues) != 1 || s.gh.Enqueues[0] != "PR_42" {
+		t.Fatalf("only the missing pull request must be re-enqueued, got %v", s.gh.Enqueues)
+	}
+	if len(s.gh.EnqueueHeads) != 1 || s.gh.EnqueueHeads[0] != "head-42" {
+		t.Fatalf("re-entry must pass the remembered head, got %v", s.gh.EnqueueHeads)
+	}
+	if len(s.state.Dequeued) != 0 {
+		t.Fatalf("re-added pull requests must be forgotten, got %+v", s.state.Dequeued)
+	}
+}
+
+func TestQueueDropsChangedOrClosedOnReentry(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	when := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStopped, StoppedAt: when})
+	s.state.Set("v0.1.1", ReleaseState{Phase: PhaseDone})
+	s.state.Dequeued = []DequeuedPR{
+		{Number: 42, PRNodeID: "PR_42", HeadOID: "old-42"},  // merged meanwhile
+		{Number: 43, PRNodeID: "PR_43", HeadOID: "old-43"},  // head moved
+		{Number: 44, PRNodeID: "PR_44", HeadOID: "head-44"}, // unchanged: goes back
+	}
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	both(s, "v0.1.0", "v0.1.1")
+	s.gh.PullRequests = map[int]PRState{
+		42: {State: "MERGED", HeadOid: "old-42"},
+		43: {State: "OPEN", HeadOid: "new-43"},
+		44: {State: "OPEN", HeadOid: "head-44"},
+	}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Enqueues) != 1 || s.gh.Enqueues[0] != "PR_44" {
+		t.Fatalf("only the unchanged pull request goes back, got %v", s.gh.Enqueues)
+	}
+	if len(s.state.Dequeued) != 0 {
+		t.Fatalf("closed, merged and moved pull requests must be dropped, got %+v", s.state.Dequeued)
+	}
+	// And they stay dropped on the next tick.
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Enqueues) != 1 {
+		t.Fatalf("dropped pull requests must not be retried, got %v", s.gh.Enqueues)
+	}
+}
+
+func TestQueueFailureRetriedNextTick(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+	s.suite.Err = errors.New("health check failed")
+	s.gh.FailQueue = 99 // every queue call fails while the release stops
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+		t.Fatalf("want stopped, got %q", ph)
+	}
+	if len(s.gh.Dequeues) != 0 || len(s.state.Dequeued) != 0 {
+		t.Fatal("a failed queue call must not count as cancelled")
+	}
+	// GitHub healthy again: the cancel lands on the next tick.
+	s.gh.FailQueue = 0
+	s.gh.Queue = []QueueEntry{{State: "QUEUED", EnqueuedAt: "2026-01-01T00:00:00Z",
+		Position: 1, PRNumber: 42, PRNodeID: "PR_42", HeadOID: "head-42"}}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gh.Dequeues) != 1 || s.gh.Dequeues[0] != "PR_42" {
+		t.Fatalf("the cancel must be retried next tick, got %v", s.gh.Dequeues)
+	}
+	if len(s.state.Dequeued) != 1 || s.state.Dequeued[0].Number != 42 {
+		t.Fatalf("the cancelled entry must be remembered, got %+v", s.state.Dequeued)
+	}
+}
+
+// The line statuses must not wait out a long wait. A tick can sit in the
+// staging version wait for an hour while main moves, and a new head with
+// no alcove-line status fails the queue's required check closed long
+// before the wait ends. The health poller's poll hook refreshes them, so
+// the status lands on the new head while the wait is still running.
+func TestLineStatusRefreshedDuringStagingWait(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	s.staging.set("0.0.9") // staging reports the old version: the tick waits
+	newHead := "abcdef0123456789abcdef0123456789abcdef01"
+	posted := make(chan struct{})
+	go func() {
+		// Wait until the tick is a few polls into the staging version
+		// wait, not merely on its way there.
+		for i := 0; i < 1000; i++ {
+			if s.staging.requestCount() >= 5 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		s.gh.setMainSha(newHead)
+		// The hook must post on the new head while the wait still runs;
+		// only then does staging come up on the right version. Bounded so
+		// the wait itself times out first when the hook is broken.
+		for i := 0; i < 30; i++ {
+			s.gh.mu.Lock()
+			shas := append([]string(nil), s.gh.PostSHAs...)
+			s.gh.mu.Unlock()
+			for _, sha := range shas {
+				if sha == newHead {
+					close(posted)
+					s.staging.set("0.1.0")
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		s.staging.set("0.1.0")
+	}()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-posted:
+	default:
+		t.Fatal("no line status was posted on the new head during the staging wait")
+	}
+	s.gh.mu.Lock()
+	statuses, shas := append([]string(nil), s.gh.Statuses...), append([]string(nil), s.gh.PostSHAs...)
+	s.gh.mu.Unlock()
+	found := false
+	for i, sha := range shas {
+		if sha == newHead && i < len(statuses) &&
+			strings.HasPrefix(statuses[i], "alcove-line success open") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the new head must carry the open line status, got %v on %v", statuses, shas)
 	}
 }

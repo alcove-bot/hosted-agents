@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 )
 
 // Release phases, in order. A release is only skipped when its phase is
@@ -47,6 +48,22 @@ type ReleaseState struct {
 	// LastError is the most recent tick error, for the person reading the
 	// state file. Detail lives here and in the pod log, never in a status.
 	LastError string `json:"last_error,omitempty"`
+	// StoppedAt is when the release stopped, UTC. The line status carries
+	// it in its description so the merge queue's line-fix rule can tell
+	// whether an approval is newer than the stop; the status's own
+	// updated_at cannot serve, because every later repost is newer than
+	// the approval.
+	StoppedAt time.Time `json:"stopped_at,omitempty"`
+}
+
+// DequeuedPR is a pull request the promoter cancelled from the merge
+// queue when the line stopped, to be put back when the line reopens.
+// The node id, not the number, is what the queue mutations take, and the
+// head is what the pull request must still sit on when it goes back.
+type DequeuedPR struct {
+	Number   int    `json:"number"`
+	PRNodeID string `json:"pr_node_id"`
+	HeadOID  string `json:"head_oid"`
 }
 
 // WakeSignal is a commit status the promoter owes alcove-dev: a release that
@@ -91,6 +108,11 @@ type State struct {
 	// not one entry: a second stop before the first wake posts must not
 	// erase the first.
 	WakeOwed []WakeSignal `json:"wake_owed,omitempty"`
+	// Dequeued holds the pull requests cancelled from the merge queue
+	// while the line was stopped, to be re-enqueued when it reopens.
+	// Persisted the moment a cancel lands, so a pod restart between the
+	// stop and the reopen loses none of them.
+	Dequeued []DequeuedPR `json:"dequeued,omitempty"`
 }
 
 func LoadState(path string) (State, error) {

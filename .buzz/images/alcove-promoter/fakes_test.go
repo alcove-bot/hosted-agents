@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -59,6 +61,8 @@ type fakeGH struct {
 	FailedRunTags []string
 	// All releases, newest first; defaults to exactly one.
 	Releases []Release
+	// The sha /commits/main answers with; defaults to Sha.
+	MainSha string
 	// Statuses posted, one "context state description" per post.
 	Statuses []string
 	// SHAs statuses were posted to, in order.
@@ -69,11 +73,23 @@ type fakeGH struct {
 	FailChecks int
 	// FailTagCommit: the next N tag resolution calls fail with 500.
 	FailTagCommit int
+	// The merge queue: entries waiting, and the dequeue/enqueue calls made.
+	Queue    []QueueEntry
+	Dequeues []string
+	Enqueues []string
+	// EnqueueHeads holds the expectedHeadOid each enqueue was called with,
+	// parallel to Enqueues.
+	EnqueueHeads []string
+	FailQueue    int
+	// PullRequests answers pullRequest(number) queries for re-entry.
+	// Without an entry the pull request is OPEN on head-<number>.
+	PullRequests map[int]PRState
 }
 
 func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	f := &fakeGH{
 		Tag: tag, Sha: sha,
+		MainSha:              sha,
 		TagObjectType:        "commit",
 		CompareStatus:        "identical",
 		ReleaseRunStatus:     "completed",
@@ -120,6 +136,8 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 			})
 		case strings.Contains(r.URL.Path, "/compare/"):
 			json.NewEncoder(w).Encode(map[string]any{"status": f.CompareStatus})
+		case strings.HasSuffix(r.URL.Path, "/commits/"+mainBranchRef):
+			json.NewEncoder(w).Encode(map[string]any{"sha": f.MainSha})
 		case strings.Contains(r.URL.Path, "/check-runs"):
 			if f.FailChecks > 0 {
 				f.FailChecks--
@@ -185,6 +203,94 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				}
 				w.WriteHeader(201)
 			}
+		case strings.HasSuffix(r.URL.Path, "/graphql"):
+			if f.FailQueue > 0 {
+				f.FailQueue--
+				w.WriteHeader(500)
+				return
+			}
+			var body struct{ Query string }
+			json.NewDecoder(r.Body).Decode(&body)
+			switch {
+			case strings.Contains(body.Query, "mergeQueue {"):
+				nodes := []map[string]any{}
+				for _, e := range f.Queue {
+					nodes = append(nodes, map[string]any{
+						"state": e.State, "enqueuedAt": e.EnqueuedAt,
+						"position": e.Position,
+						"pullRequest": map[string]any{
+							"number": e.PRNumber, "id": e.PRNodeID,
+							"headRefOid": e.HeadOID,
+						},
+					})
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"mergeQueue": map[string]any{
+								"entries": map[string]any{"nodes": nodes},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "pullRequest(number:"):
+				re := regexp.MustCompile(`pullRequest\(number: ([0-9]+)\)`)
+				m := re.FindStringSubmatch(body.Query)
+				if m == nil {
+					w.WriteHeader(400)
+					return
+				}
+				number, _ := strconv.Atoi(m[1])
+				st := PRState{State: "OPEN", HeadOid: fmt.Sprintf("head-%d", number)}
+				if f.PullRequests != nil {
+					if o, ok := f.PullRequests[number]; ok {
+						st = o
+					}
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"state": st.State, "headRefOid": st.HeadOid,
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "dequeuePullRequest"):
+				// The mutation takes the pull request's id; an entry id
+				// must be refused so a wrong call fails in tests, not in
+				// production.
+				id := graphqlInputID(body.Query, "id")
+				if f.queueEntryByPR(id) == nil {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, "dequeue: %s is not a queued pull request id", id)
+					return
+				}
+				f.Dequeues = append(f.Dequeues, id)
+				f.removeQueueEntryByPR(id)
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"dequeuePullRequest": map[string]any{
+							"mergeQueueEntry": map[string]any{"id": "gone"},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "enqueuePullRequest"):
+				id := graphqlInputID(body.Query, "pullRequestId")
+				head := graphqlInputID(body.Query, "expectedHeadOid")
+				f.Enqueues = append(f.Enqueues, id)
+				f.EnqueueHeads = append(f.EnqueueHeads, head)
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"enqueuePullRequest": map[string]any{
+							"mergeQueueEntry": map[string]any{"id": "queued"},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(400)
+				fmt.Fprintf(w, "unexpected graphql query: %s", body.Query)
+			}
 		default:
 			w.WriteHeader(404)
 		}
@@ -192,6 +298,36 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// graphqlInputID pulls the quoted argument out of a mutation's input
+// block: mutation { X(input: {id: "..."}) ... }.
+func graphqlInputID(query, field string) string {
+	re := regexp.MustCompile(field + `: "([^"]*)"`)
+	m := re.FindStringSubmatch(query)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+func (f *fakeGH) queueEntryByPR(prNodeID string) *QueueEntry {
+	for i := range f.Queue {
+		if f.Queue[i].PRNodeID == prNodeID {
+			return &f.Queue[i]
+		}
+	}
+	return nil
+}
+
+func (f *fakeGH) removeQueueEntryByPR(prNodeID string) {
+	var kept []QueueEntry
+	for _, e := range f.Queue {
+		if e.PRNodeID != prNodeID {
+			kept = append(kept, e)
+		}
+	}
+	f.Queue = kept
 }
 
 func (f *fakeGH) set(tag, sha string) {
@@ -235,6 +371,21 @@ func (f *fakeGH) statuses() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.Statuses...)
+}
+
+// wakeSHAs returns the shas the promoter posted alcove-promoter/wake
+// statuses to, in order; the line statuses post under their own contexts
+// and never count.
+func (f *fakeGH) wakeSHAs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, st := range f.Statuses {
+		if strings.HasPrefix(st, "alcove-promoter/wake ") && i < len(f.PostSHAs) {
+			out = append(out, f.PostSHAs[i])
+		}
+	}
+	return out
 }
 
 func (f *fakeGH) client() *GitHubClient {
@@ -730,6 +881,9 @@ type fakeHealth struct {
 	DB     bool
 	Ver    string
 	Code   int
+	// Requests counts requests served, so a test can tell when a wait is
+	// a few polls deep.
+	Requests int
 }
 
 func newFakeHealth(t *testing.T, ver string) *fakeHealth {
@@ -737,6 +891,7 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.Requests++
 		// The suite and the poller both hit the install; only the health
 		// endpoint shape is allowed.
 		if !strings.HasSuffix(r.URL.Path, "/api/v1/health") {
@@ -755,6 +910,19 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 func (f *fakeHealth) set(ver string) {
 	f.mu.Lock()
 	f.Ver = ver
+	f.mu.Unlock()
+}
+
+// requestCount reports requests served so far.
+func (f *fakeHealth) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Requests
+}
+
+func (f *fakeGH) setMainSha(sha string) {
+	f.mu.Lock()
+	f.MainSha = sha
 	f.mu.Unlock()
 }
 
@@ -857,6 +1025,9 @@ func (s *stack) reload() {
 		StatePath: s.cfg.StateFile,
 		Logf:      func(string, ...any) {},
 	}
+	s.p.GH.OnPoll = s.p.refreshLine
+	s.p.Staging.OnPoll = s.p.refreshLine
+	s.p.Production.OnPoll = s.p.refreshLine
 }
 
 func (s *stack) phase(tag string) string {
