@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gh-body-guard: refuses an accidental wipe or gutting of an issue body
-(Brian's Claude, staff c79337cc, 2026-12-24).
+(Brian's Claude, bench c79337cc, 2026-12-24).
 
 On 2026-12-24 a `gh issue view` that timed out into the background left
 an empty file, which a session piped into `gh issue edit` on the goal
@@ -524,5 +524,5 @@ if __name__ == "__main__":
     try:
         sys.exit(guard(sys.argv[1:]))
     except Refuse as e:
-        print(f"gh: refusing: {e} (staff c79337cc)", file=sys.stderr)
+        print(f"gh: refusing: {e} (bench c79337cc)", file=sys.stderr)
         sys.exit(2)

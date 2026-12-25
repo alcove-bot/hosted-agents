@@ -299,7 +299,7 @@ elif [ -s "$SEC/GH_TOKEN" ]; then export GH_TOKEN="$(cat "$SEC/GH_TOKEN")"
 else echo "gh: no GH_TOKEN at $SEC/GH_TOKEN; GitHub calls have no credentials" >&2; exit 2
 fi
 export GH_HOST="${GH_HOST:-github.com}"
-# gh-body-guard (Brian's Claude, staff c79337cc, 2026-12-24): the goal
+# gh-body-guard (Brian's Claude, bench c79337cc, 2026-12-24): the goal
 # issue body was wiped on 2026-12-24 by an empty file a timed-out
 # `gh issue view` left behind, piped into `gh issue edit`. The guard runs
 # broker side only: reading the current body needs the token, which the
