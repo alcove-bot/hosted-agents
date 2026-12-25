@@ -58,15 +58,17 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.3 (07a8cc5, PR 174 at 85683a1), registry digest. Pinned by
-        # digest, never a tag. On top of v0.3.2, this build waits on a
-        # release run by reading all runs for the tag: any success wins,
-        # and only all-finished-with-no-success is a failure, so a
-        # cancelled or superseded run (v0.63.9 followed v0.63.8's
-        # hand-tag within minutes) no longer reads as failure; a
-        # cancelled run is likewise neutral when waiting on checks.
-        # Rollback digest: 3d25606724a76f16a8b45f5e0f00e3a119201cfdf16bc14775ecc2cb27b7a4ba (v0.3.2).
-        image: ghcr.io/pulp/alcove-promoter@sha256:6cd3116aa0fe832e74aea00754f04199eba3f4d07ee1169c1a490a5eae22e832
+        # v0.3.4 (29860fd, PR 165 at 5520f57), registry digest. Pinned by
+        # digest, never a tag. On top of v0.3.3, this build posts the
+        # merge queue's two line statuses on main's head (alcove-line,
+        # alcove-production, by the promoter's bot login), refreshed on
+        # every poll while a release waits, never reposted unchanged;
+        # the statuses carry the stop tag and its recorded stop time, and
+        # the same step cancels queue entries that no longer fit the
+        # line state. First release to staging under it is the
+        # staging-stop drill (goal 2 real run 2).
+        # Rollback digest: 6cd3116aa0fe832e74aea00754f04199eba3f4d07ee1169c1a490a5eae22e832 (v0.3.3).
+        image: ghcr.io/pulp/alcove-promoter@sha256:b52a8da4e89fa784e26d8746faf16d79a2ff12794613d17e0b9dab0014af19db
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
