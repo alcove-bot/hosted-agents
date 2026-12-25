@@ -70,7 +70,8 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
    release workflow to completion, verify the release assets and ghcr images
    exist, then promote.
 3. Promotion: the app-interface MR as described, /lgtm self-service, babysit
-   to merge, verify staging pods pick up the new images.
+   to merge, verify staging picked up the new images through the promoter
+   and its checks (oc-ro cannot read the staging install).
 4. Fix forward: staging regressions get fixed with more fixes, no rollbacks
    to older tags unless an approver asks.
 5. Out of scope: production (there is none), anything outside alcove-ai/
@@ -147,7 +148,7 @@ The hourly model wake is replaced by a code gate: agent.yaml sets
 heartbeat_interval 300 and heartbeat_gate alcove-gate (bin/alcove-gate in the
 image). Each tick runs the gate with no model call; it compares goal issues
 and their comments, the checks and reviews of open PRs, release runs, the
-promotion MR and the staging pods with its last state, and prints a brief
+promotion MR and the production pods with its last state, and prints a brief
 only on a change, on a stalled approved goal (open steps, nothing moved for
 an hour), or on a new approver message in #alcove-bench. Empty output skips
 the model, so a quiet hour costs no tokens; a mention still reaches the agent
