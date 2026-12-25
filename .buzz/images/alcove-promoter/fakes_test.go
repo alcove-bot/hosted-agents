@@ -373,6 +373,21 @@ func (f *fakeGH) statuses() []string {
 	return append([]string(nil), f.Statuses...)
 }
 
+// wakeSHAs returns the shas the promoter posted alcove-promoter/wake
+// statuses to, in order; the line statuses post under their own contexts
+// and never count.
+func (f *fakeGH) wakeSHAs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, st := range f.Statuses {
+		if strings.HasPrefix(st, "alcove-promoter/wake ") && i < len(f.PostSHAs) {
+			out = append(out, f.PostSHAs[i])
+		}
+	}
+	return out
+}
+
 func (f *fakeGH) client() *GitHubClient {
 	return &GitHubClient{API: f.srv.URL, Repo: "o/r", Token: "t", HTTP: f.srv.Client()}
 }
