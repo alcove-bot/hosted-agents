@@ -58,6 +58,12 @@ type Promoter struct {
 	// performed, and steps that need the write to have happened (an MR
 	// merging, a rollout landing) are assumed and said so in the log.
 	rehearsing bool
+
+	// lastLinePost is the last posted line status per context, keyed
+	// "head state description". GitHub caps a context at 1000 statuses per
+	// commit, so an unchanged status is never reposted; a pod restart
+	// reposts once.
+	lastLinePost map[string]string
 }
 
 func (p *Promoter) logf(format string, args ...any) {
@@ -93,6 +99,9 @@ func (p *Promoter) Tick() error {
 	sort.SliceStable(rels, func(i, j int) bool {
 		return compareTags(rels[i].Tag, rels[j].Tag) < 0
 	})
+	// The line statuses go up whatever else happens this tick: the queue
+	// reads them even when the tick ends early or processes nothing.
+	defer p.postLineState(rels)
 	var held Release
 	slow := false
 	for _, rel := range rels {
@@ -299,7 +308,8 @@ func (p *Promoter) stop(rel Release, code, detail string) error {
 // wake says whether health never answered at all or named a version.
 func (p *Promoter) stopWake(rel Release, code, detail, wake string) error {
 	p.logf("stopping %s: %s: %s", rel.Tag, code, detail)
-	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail})
+	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail,
+		StoppedAt: time.Now().UTC()})
 	// A stopped release never leaves an open promotion MR behind: it
 	// carries /lgtm and the merge bot can land it later.
 	p.closePromotionMRs(rel.Tag)
