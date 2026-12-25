@@ -2491,3 +2491,65 @@ func TestQueueFailureRetriedNextTick(t *testing.T) {
 		t.Fatalf("the cancelled entry must be remembered, got %+v", s.state.Dequeued)
 	}
 }
+
+// The line statuses must not wait out a long wait. A tick can sit in the
+// staging version wait for an hour while main moves, and a new head with
+// no alcove-line status fails the queue's required check closed long
+// before the wait ends. The health poller's poll hook refreshes them, so
+// the status lands on the new head while the wait is still running.
+func TestLineStatusRefreshedDuringStagingWait(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	mergeAll(s, "v0.1.0")
+	s.staging.set("0.0.9") // staging reports the old version: the tick waits
+	newHead := "abcdef0123456789abcdef0123456789abcdef01"
+	posted := make(chan struct{})
+	go func() {
+		// Wait until the tick is a few polls into the staging version
+		// wait, not merely on its way there.
+		for i := 0; i < 1000; i++ {
+			if s.staging.requestCount() >= 5 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		s.gh.setMainSha(newHead)
+		// The hook must post on the new head while the wait still runs;
+		// only then does staging come up on the right version. Bounded so
+		// the wait itself times out first when the hook is broken.
+		for i := 0; i < 30; i++ {
+			s.gh.mu.Lock()
+			shas := append([]string(nil), s.gh.PostSHAs...)
+			s.gh.mu.Unlock()
+			for _, sha := range shas {
+				if sha == newHead {
+					close(posted)
+					s.staging.set("0.1.0")
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		s.staging.set("0.1.0")
+	}()
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-posted:
+	default:
+		t.Fatal("no line status was posted on the new head during the staging wait")
+	}
+	s.gh.mu.Lock()
+	statuses, shas := append([]string(nil), s.gh.Statuses...), append([]string(nil), s.gh.PostSHAs...)
+	s.gh.mu.Unlock()
+	found := false
+	for i, sha := range shas {
+		if sha == newHead && i < len(statuses) &&
+			strings.HasPrefix(statuses[i], "alcove-line success open") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the new head must carry the open line status, got %v on %v", statuses, shas)
+	}
+}

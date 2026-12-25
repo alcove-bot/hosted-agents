@@ -34,6 +34,19 @@ type GitHubClient struct {
 	Logf  func(format string, args ...any)
 	// DryRun makes every write (commit statuses) print instead of post.
 	DryRun bool
+	// OnPoll, when set, runs at the top of every poll iteration of the
+	// long waits (WaitChecksGreen, WaitReleaseRun). The promoter uses it
+	// to keep the line statuses fresh while a tick sits in a wait: a new
+	// head on main would otherwise carry no status until the wait ends,
+	// and the queue's required check fails closed on a statusless head.
+	OnPoll func()
+}
+
+// onPoll runs the poll hook if one is set.
+func (g *GitHubClient) onPoll() {
+	if g.OnPoll != nil {
+		g.OnPoll()
+	}
 }
 
 func (g *GitHubClient) client() *http.Client {
@@ -211,6 +224,7 @@ func (g *GitHubClient) CommitIsOnMain(sha string) (bool, error) {
 func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		g.onPoll()
 		var resp struct {
 			CheckRuns []checkRun `json:"check_runs"`
 		}
@@ -283,6 +297,7 @@ func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) e
 		"/runs?per_page=100&branch=" + url.PathEscape(tag)
 	seen := false
 	for {
+		g.onPoll()
 		var resp struct {
 			WorkflowRuns []struct {
 				Status     string `json:"status"`

@@ -881,6 +881,9 @@ type fakeHealth struct {
 	DB     bool
 	Ver    string
 	Code   int
+	// Requests counts requests served, so a test can tell when a wait is
+	// a few polls deep.
+	Requests int
 }
 
 func newFakeHealth(t *testing.T, ver string) *fakeHealth {
@@ -888,6 +891,7 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.Requests++
 		// The suite and the poller both hit the install; only the health
 		// endpoint shape is allowed.
 		if !strings.HasSuffix(r.URL.Path, "/api/v1/health") {
@@ -906,6 +910,19 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 func (f *fakeHealth) set(ver string) {
 	f.mu.Lock()
 	f.Ver = ver
+	f.mu.Unlock()
+}
+
+// requestCount reports requests served so far.
+func (f *fakeHealth) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Requests
+}
+
+func (f *fakeGH) setMainSha(sha string) {
+	f.mu.Lock()
+	f.MainSha = sha
 	f.mu.Unlock()
 }
 
@@ -1008,6 +1025,9 @@ func (s *stack) reload() {
 		StatePath: s.cfg.StateFile,
 		Logf:      func(string, ...any) {},
 	}
+	s.p.GH.OnPoll = s.p.refreshLine
+	s.p.Staging.OnPoll = s.p.refreshLine
+	s.p.Production.OnPoll = s.p.refreshLine
 }
 
 func (s *stack) phase(tag string) string {

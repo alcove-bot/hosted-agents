@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -58,10 +59,27 @@ func stagingPassed(phase string) bool {
 }
 
 // postLineState posts the two line statuses for the queue's required
-// check. rels is the full release list as Tick sees it, oldest first;
-// releases at or below start_after are ignored, so a first start posts
-// nothing until it has a release of its own to speak about.
+// check and then steps the merge queue. rels is the full release list as
+// Tick sees it, oldest first; releases at or below start_after are
+// ignored, so a first start posts nothing until it has a release of its
+// own to speak about.
 func (p *Promoter) postLineState(rels []Release) {
+	lineOpen, stopAt, ok := p.postLineStatuses(rels)
+	if !ok {
+		return
+	}
+	// Only now that the line state is up does the queue learn it: entries
+	// are cancelled against the status the queue will read, not against a
+	// state that never landed. The stop time tells the cancel which
+	// entries were queued before the line stopped; the fix for the stop
+	// is queued after it and must survive.
+	p.manageQueue(lineOpen, stopAt)
+}
+
+// postLineStatuses posts the two line statuses and reports the line state
+// they carry. ok is false when there is nothing to say yet (no release
+// above start_after, or an unreadable main head): no status was posted.
+func (p *Promoter) postLineStatuses(rels []Release) (lineOpen bool, stopAt time.Time, ok bool) {
 	var usable []Release
 	for _, rel := range rels {
 		if p.Cfg.StartAfter != "" && !newerTag(rel.Tag, p.Cfg.StartAfter) {
@@ -70,19 +88,19 @@ func (p *Promoter) postLineState(rels []Release) {
 		usable = append(usable, rel)
 	}
 	if len(usable) == 0 {
-		return
+		return false, time.Time{}, false
 	}
 	newest := usable[len(usable)-1]
 	head, err := p.GH.MainHead()
 	if err != nil {
 		p.logf("line state: main head: %v", err)
-		return
+		return false, time.Time{}, false
 	}
 
 	lineState, lineDesc, err := p.lineStateOf(usable)
 	if err != nil {
 		p.logf("line state: %v", err)
-		return
+		return false, time.Time{}, false
 	}
 	prodState, prodDesc := "success", "production at "+newest.Tag
 	if p.State.Get(newest.Tag).Phase != PhaseDone {
@@ -98,18 +116,35 @@ func (p *Promoter) postLineState(rels []Release) {
 	}
 	p.postLineStatus(head, lineContext, lineState, lineDesc)
 	p.postLineStatus(head, prodContext, prodState, prodDesc)
-	// Only now that the line state is up does the queue learn it: entries
-	// are cancelled against the status the queue will read, not against a
-	// state that never landed. The stop time tells the cancel which
-	// entries were queued before the line stopped; the fix for the stop
-	// is queued after it and must survive.
-	var stopAt time.Time
 	if lineState != "success" {
-		if _, st, ok := p.newestStopped(usable); ok {
+		if _, st, ok2 := p.newestStopped(usable); ok2 {
 			stopAt = st.StoppedAt
 		}
 	}
-	p.manageQueue(lineState == "success", stopAt)
+	return lineState == "success", stopAt, true
+}
+
+// refreshLine posts the line statuses from inside the long waits. A tick
+// can sit in one of them for up to an hour (a release run, a health
+// rollout, a merge request) while main moves, and a new head with no
+// alcove-line status fails the queue's required check closed — its
+// 6-minute patience is shorter than the wait, and a dropped queue entry
+// does not come back on its own. Every poll loop calls this; a changed
+// head is posted, an unchanged one is not, because postLineStatus already
+// skips a repeat of the same context, state and description. It runs on
+// the tick's own goroutine, between the wait's polls, so the state it
+// reads is never concurrently written; it never steps the merge queue,
+// which stays a whole-tick decision in postLineState.
+func (p *Promoter) refreshLine() {
+	rels, err := p.GH.ListReleases()
+	if err != nil {
+		p.logf("line refresh: list releases: %v", err)
+		return
+	}
+	sort.SliceStable(rels, func(i, j int) bool {
+		return compareTags(rels[i].Tag, rels[j].Tag) < 0
+	})
+	p.postLineStatuses(rels)
 }
 
 // newestStopped is the newest stopped release in usable, oldest first.

@@ -730,6 +730,7 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 	}
 	deadline := time.Now().Add(timeout)
 	for {
+		p.refreshLine()
 		if mr.State == "merged" {
 			return nil
 		}
