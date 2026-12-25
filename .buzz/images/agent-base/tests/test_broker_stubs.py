@@ -258,6 +258,91 @@ class ForwardingTest(unittest.TestCase):
                                  f"{argv}: must pass, got {p.stderr}")
                 self.assertIn("passed-through", p.stdout)
 
+    def test_gh_body_guard_wiring(self):
+        # staff c79337cc (Brian's Claude): the goal issue body was wiped by
+        # an empty edit on 2026-12-24, so the gh stub refuses an empty or
+        # half-length body itself. Reading the current body needs the
+        # token, so the guard runs broker side, after the token load and
+        # before the real gh; the built-in self test covers both cases
+        # (empty and half-length) and the escape flag.
+        src, path = wrapper("buzz-agent-alcove-dev", "gh")
+        call = src.index("gh-body-guard")
+        self.assertLess(src.index("SEC/GH_TOKEN"), call,
+                        f"{path}: the body guard runs after the token load")
+        self.assertLess(call, src.index("exec /usr/bin/gh"), path)
+        self.assertIn("gh-body-guard", src, path)
+        p = subprocess.run(["python3", os.path.join(ALCOVE_BIN, "gh-body-guard"), "--test"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("0 failures", p.stdout)
+
+    def test_bin_helpers_called_by_name_are_chmodded(self):
+        # bench 9525adb0 (Brian's Claude): gh-body-guard was invoked by
+        # name from the gh stub but missing from the Containerfile's chmod
+        # 0755 list, so in the built image every gh call died with
+        # permission denied. The test setup chmods every bin/ file, so only
+        # this cross-check catches it: every bin/ file another bin/ script
+        # names must be chmod 0755 in the Containerfile. Git keeps 100644;
+        # merge-bot refuses mode changes.
+        image = os.path.join(IMAGES_SRC, "buzz-agent-alcove-dev")
+        with open(os.path.join(image, "Containerfile")) as f:
+            cf = f.read()
+        block = cf[cf.index("chmod 0755"):cf.index("chmod 0644")]
+        names = sorted(os.listdir(os.path.join(image, "bin")))
+        for name in names:
+            with open(os.path.join(image, "bin", name)) as f:
+                src = f.read()
+            for other in names:
+                if other == name:
+                    continue
+                # A bare word hit, not part of a longer name or a path
+                # segment: "alcove-gate" must not count as "alcove".
+                if re.search(rf"(?<![\w./-]){re.escape(other)}(?![\w.-])", src):
+                    self.assertIn(
+                        f"/usr/local/bin/{other}", block,
+                        f"{other} is called by name from {name} but is not "
+                        "in the Containerfile's chmod 0755 list")
+
+    def test_gh_body_guard_refusal_reaches_the_caller(self):
+        # The whole broker path with the real guards: gh-file-args rewrites
+        # nothing here (the body is inline), the current body is read with
+        # a fake gh, and both wipe shapes are refused before anything runs.
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        with tempfile.TemporaryDirectory() as d:
+            fake_gh = os.path.join(d, "gh")
+            with open(fake_gh, "w") as f:
+                f.write("#!/bin/sh\nprintf %s '" + "x" * 600 + "'\n")
+            os.chmod(fake_gh, 0o755)
+            env = dict(os.environ, PATH=ALCOVE_BIN + ":" + os.environ["PATH"],
+                       BROKER_MODE="1", GH_TOKEN="x",
+                       GH_BODY_GUARD_GH=fake_gh)
+            for extra in (["--body", ""], ["--body", "y" * 299]):
+                p = subprocess.run(
+                    [stub, "issue", "edit", "2", "-R", "alcove-ai/alcove-goals",
+                     *extra],
+                    capture_output=True, text=True, env=env, input="")
+                self.assertEqual(p.returncode, 2, f"{extra}: must refuse")
+                self.assertIn("c79337cc", p.stderr, f"{extra}: the refusal names the decision")
+            # --body-shrink-intended passes the allowlist, so the guard
+            # sees it (this run stops at the body guard's own fetch fake:
+            # the stub would exec the real gh next, which CI has no
+            # credentials for). The flag still reaches gh-file-args's
+            # broker allowlist on both routes.
+            p = subprocess.run(
+                ["python3", os.path.join(ALCOVE_BIN, "gh-file-args"), "broker",
+                 "issue", "edit", "2", "-R", "alcove-ai/alcove-goals",
+                 "--body-shrink-intended", "--body", "y"],
+                capture_output=True, text=True, input="")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("--body-shrink-intended", p.stdout)
+            p = subprocess.run(
+                ["python3", os.path.join(ALCOVE_BIN, "gh-file-args"), "broker",
+                 "api", "-X", "PATCH", "repos/alcove-ai/alcove-goals/issues/2",
+                 "--body-shrink-intended", "-f", "body=y"],
+                capture_output=True, text=True, input="")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("--body-shrink-intended", p.stdout)
+
     def test_alcove_dev_gh_refuses_unless_clearly_allowed(self):
         # staff d7c9de7f (Brian's Claude's review of PR 102): the first cut
         # only refused writes aimed at alcove-ai/alcove, so every other

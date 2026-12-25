@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""gh-body-guard: refuses an accidental wipe or gutting of an issue body
+(Brian's Claude, bench c79337cc, 2026-12-24).
+
+On 2026-12-24 a `gh issue view` that timed out into the background left
+an empty file, which a session piped into `gh issue edit` on the goal
+issue, wiping the plan. Remembering to check does not scale, so the gh
+stub runs this guard on the broker side, the only side that holds the
+token the current body is read with. It refuses the write when the new
+body is empty or less than half as long as the current one, unless
+--body-shrink-intended says the shrink is meant; the flag is stripped
+from the arguments the guard prints back, so the real gh never sees it.
+
+Covered routes, on the argv gh-file-args has already rewritten (so every
+file value names the broker's own temp file, never a credential):
+  gh issue edit <n> -R <repo> with --body / -b / --body-file / -F
+  gh api -X POST/PATCH/PUT repos/<owner>/<repo>/issues/<n> with the new
+    body in a -f/-F/--raw-field/--field body=... pair or a --input JSON
+    document
+
+An edit with no body flag passes (a title or label edit changes no
+body), an issue create has no current body to lose, and a comment or
+label path is not the issue body. The current body is read with the real
+gh; when that read fails the write is refused, never allowed blind.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+ESCAPE_FLAG = "--body-shrink-intended"
+
+
+def gh_bin():
+    """The real binary, overridable so the self test needs no network
+    (read per call: the self test swaps it after import)."""
+    return os.environ.get("GH_BODY_GUARD_GH", "/usr/bin/gh")
+ISSUE_RE = re.compile(
+    r"^(?:https?://(?:api\.)?github\.com/)?repos/([^/\s]+)/([^/\s]+)/issues/(\d+)/?$",
+    re.IGNORECASE)
+URL_RE = re.compile(
+    r"^(?:https?://(?:api\.)?github\.com/)?([^/\s]+)/([^/\s]+)/issues/(\d+)/?$",
+    re.IGNORECASE)
+
+# gh issue edit: the value-taking flags, so their values are not misread
+# as the issue selector. The tables mirror gh-file-args, the authority on
+# what reaches the broker.
+ISSUE_VALUE_LONG = {"--repo", "--title", "--body", "--body-file", "--label",
+                    "--assignee", "--milestone", "--add-label",
+                    "--remove-label"}
+ISSUE_VALUE_SHORT = set("RtbFalm")
+ISSUE_BOOL_SHORT = set("ewd")
+
+# gh api: value-taking flags whose value is never a body (headers, jq...).
+API_VALUE_LONG = {"--header", "--hostname", "--jq", "--template", "--repo"}
+API_VALUE_SHORT = set("HpqtR")
+API_FIELD_LONG = {"--field", "--raw-field"}
+API_FIELD_SHORT = set("Ff")
+
+
+class Refuse(Exception):
+    """Raised for every refusal, so no parse branch falls through to allow."""
+
+
+def refuse(msg):
+    raise Refuse(msg)
+
+
+def next_value(args, i, flag):
+    if i + 1 >= len(args):
+        refuse(f"flag '{flag}' has no value")
+    return args[i + 1]
+
+
+def read_body_file(path, flag):
+    """--body-file / -F name the temp file gh-file-args captured the
+    forwarded stdin into; anything unreadable is refused, never sent on."""
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError as e:
+        refuse(f"cannot read {flag} {path}: {e}")
+
+
+def selector_of(token):
+    """The issue number (and repo, from a URL) a positional names."""
+    m = URL_RE.match(token)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}", m.group(3)
+    if re.fullmatch(r"\d+", token):
+        return None, token
+    return None, None
+
+
+def parse_issue_edit(args):
+    """(subcommand, repo, number, new_body, escape_positions) for `gh
+    issue ...`. The subcommand is the first plain token, so flags before
+    it (`gh issue -R o/g edit 2`) are covered too. new_body is None when
+    no body flag is present: nothing to compare."""
+    subcmd = None
+    repo = ""
+    number = None
+    body = None
+    escape = []
+    prev = None
+    seen_sep = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if seen_sep:
+            if number is None:
+                r, n = selector_of(a)
+                if r:
+                    repo = r
+                if n:
+                    number = n
+            i += 1
+            continue
+        if a == "--":
+            seen_sep = True
+            i += 1
+            continue
+        if prev is not None:
+            if prev == "--body":
+                body = a
+            elif prev == "--body-file":
+                body = read_body_file(a, prev)
+            elif prev == "-b":
+                body = a
+            elif prev == "-F":
+                body = read_body_file(a, prev)
+            elif prev in ("-R", "--repo", "R"):
+                repo = a
+            prev = None
+            i += 1
+            continue
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
+            if flag == ESCAPE_FLAG and not eq:
+                escape.append(i)
+                i += 1
+                continue
+            if flag in ("--body", "--body-file"):
+                if eq:
+                    body = val if flag == "--body" else read_body_file(val, flag)
+                else:
+                    prev = flag
+            elif flag == "--repo":
+                if eq:
+                    repo = val
+                else:
+                    prev = flag
+            elif flag in ISSUE_VALUE_LONG and not eq:
+                prev = flag
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            b = a[1:]
+            j = 0
+            while j < len(b):
+                c = b[j]
+                rest = b[j + 1:]
+                if c == "b":
+                    if rest:
+                        body = rest
+                    else:
+                        prev = "-b"
+                    break
+                if c == "F":
+                    if rest:
+                        body = read_body_file(rest[1:] if rest[0] == "=" else rest, "-F")
+                    else:
+                        prev = "-F"
+                    break
+                if c in ISSUE_VALUE_SHORT:
+                    if rest:  # an attached value: -Ro/g, -bfoo
+                        if c == "R":
+                            repo = rest
+                    else:
+                        prev = c
+                    break
+                if c in ISSUE_BOOL_SHORT:
+                    j += 1
+                    continue
+                break  # a bundle the tables do not know is gh's problem, not a body
+            i += 1
+            continue
+        if subcmd is None:
+            subcmd = a  # the first plain token is the subcommand
+        elif number is None:
+            r, n = selector_of(a)
+            if r:
+                repo = r
+            if n:
+                number = n
+        i += 1
+    return subcmd, repo, number, body, escape
+
+
+def parse_api(args):
+    """(path, method, new_body, escape_positions) for `gh api`. The new
+    body comes from a body= field or a --input JSON document; None when
+    the call carries no body field (a title or state edit changes no
+    body)."""
+    path = None
+    method = None
+    body = None
+    has_fields = False
+    escape = []
+    prev = None
+    seen_sep = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if seen_sep:
+            if path is None:
+                path = a
+            i += 1
+            continue
+        if a == "--":
+            seen_sep = True
+            i += 1
+            continue
+        if prev is not None:
+            if prev == "--method" or prev == "X":
+                method = a.upper()
+            elif prev == "--input":
+                body = body_from_input(read_body_file(a, "--input"))
+            elif prev in API_FIELD_LONG or prev in API_FIELD_SHORT:
+                if a.partition("=")[0].strip().lower() == "body":
+                    body = a.partition("=")[2]
+                has_fields = True
+            prev = None
+            i += 1
+            continue
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
+            if flag == ESCAPE_FLAG and not eq:
+                escape.append(i)
+                i += 1
+                continue
+            if flag == "--input":
+                if eq:
+                    body = body_from_input(read_body_file(val, flag))
+                else:
+                    prev = flag
+            elif flag == "--method":
+                if eq:
+                    method = val.upper()
+                else:
+                    prev = flag
+            elif flag in API_FIELD_LONG:
+                if eq:
+                    if val.partition("=")[0].strip().lower() == "body":
+                        body = val.partition("=")[2]
+                    has_fields = True
+                else:
+                    prev = flag
+            elif flag in API_VALUE_LONG and not eq:
+                prev = flag
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            b = a[1:]
+            j = 0
+            while j < len(b):
+                c = b[j]
+                rest = b[j + 1:]
+                if c == "X":
+                    method = (rest or "").upper() or None
+                    if not rest:
+                        prev = "X"
+                    break
+                if c in API_FIELD_SHORT:
+                    val = rest[1:] if rest[:1] == "=" else rest
+                    if not val:
+                        prev = c
+                    else:
+                        if val.partition("=")[0].strip().lower() == "body":
+                            body = val.partition("=")[2]
+                        has_fields = True
+                    break
+                if c == "i":
+                    if not rest:
+                        prev = "--input"
+                    else:
+                        v = rest[1:] if rest[:1] == "=" else rest
+                        body = body_from_input(read_body_file(v, "--input"))
+                    break
+                if c in API_VALUE_SHORT:
+                    if not rest:
+                        prev = c
+                    break
+                break
+            i += 1
+            continue
+        if path is None:
+            path = a
+        i += 1
+    if method is None:
+        method = "POST" if (has_fields or body is not None) else "GET"
+    return path, method, body, escape
+
+
+def body_from_input(text):
+    """The body key of a --input JSON document. A document without a body
+    key changes no body (None); one that does not parse is refused, never
+    guessed at. A null body wipes like an empty one (bench 9525adb0:
+    None meant both "null body" and "no body key", so {"body": null}
+    passed unchecked), and a body that is not text is refused: the
+    comparison reads its length."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        refuse("a --input body on an issue write must parse as JSON")
+    if isinstance(doc, dict) and "body" in doc:
+        body = doc["body"]
+        if body is None:
+            return ""
+        if not isinstance(body, str):
+            refuse("a --input body must be text or null")
+        return body
+    return None
+
+
+def fetch_current_body(repo, number):
+    """The issue's current body, read with the real gh and the broker's
+    token. A failed read refuses the write: the comparison must never be
+    skipped because the truth was unreachable."""
+    url = f"repos/{repo}/issues/{number}"
+    try:
+        p = subprocess.run([gh_bin(), "api", url, "--jq", ".body"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        refuse(f"cannot read the current body of {url}: {e}")
+    if p.returncode != 0:
+        refuse(f"cannot read the current body of {url}: "
+               f"{p.stderr.strip()[:200]}")
+    if p.stdout.strip() == "null":
+        return ""
+    return p.stdout
+
+
+def check_body(repo, number, new):
+    cur = fetch_current_body(repo, number)
+    if new.strip() == "" and cur.strip() != "":
+        refuse(f"the new body for {repo}#{number} is empty; an empty edit is "
+               f"how the goal body was wiped on 2026-12-24. If the empty body "
+               f"is meant, pass {ESCAPE_FLAG}")
+    if 2 * len(new) < len(cur):
+        refuse(f"the new body for {repo}#{number} is {len(new)} chars, less "
+               f"than half the current {len(cur)}. If the shrink is meant, "
+               f"pass {ESCAPE_FLAG}")
+
+
+def print_clean(argv, escape_positions):
+    """The `set --` line the stub sources: the argv without the escape
+    flag. Printed only when something was stripped."""
+    if not escape_positions:
+        return
+    keep = [a for i, a in enumerate(argv) if i not in escape_positions]
+    print("set -- " + " ".join(shlex.quote(a) for a in keep))
+
+
+def guard(argv):
+    if not argv:
+        return 0
+    if argv[0] == "issue":
+        subcmd, repo, number, body, escape = parse_issue_edit(argv[1:])
+        if subcmd != "edit":
+            return 0
+        escape = [i + 1 for i in escape]
+        if escape:
+            print_clean(argv, escape)
+            return 0
+        if body is None:
+            return 0
+        if number is None or not repo:
+            refuse("cannot tell which issue this body edit names; name it "
+                   "with -R <owner>/<repo> and an issue number")
+        check_body(repo, number, body)
+        return 0
+    if argv[0] == "api":
+        path, method, body, escape = parse_api(argv[1:])
+        escape = [i + 1 for i in escape]
+        if escape:
+            print_clean(argv, escape)
+            return 0
+        if body is None or method not in ("POST", "PATCH", "PUT"):
+            return 0
+        if not path:
+            refuse("no path to screen on a gh api call")
+        m = ISSUE_RE.match(path.strip().lower())
+        if not m:
+            return 0  # a comment, label or search path is not the issue body
+        check_body(f"{m.group(1)}/{m.group(2)}", m.group(3), body)
+    return 0
+
+
+def self_test():
+    import tempfile
+    bad = 0
+
+    def run_guard(argv, current="", fail=False):
+        """guard() with a fake gh: it echoes the canned current body (or
+        fails), and records the issue URL it was asked for."""
+        nonlocal bad
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "gh")
+            log = os.path.join(d, "log")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"echo \"$@\" > {shlex.quote(log)}\n")
+                if fail:
+                    f.write("echo 'not found' >&2\nexit 1\n")
+                else:
+                    f.write(f"printf %s {shlex.quote(current)}\n")
+            os.chmod(fake, 0o755)
+            old = os.environ.get("GH_BODY_GUARD_GH")
+            os.environ["GH_BODY_GUARD_GH"] = fake
+            try:
+                rc = guard(list(argv))
+            except Refuse as e:
+                rc = 2
+                err = str(e)
+            else:
+                err = ""
+            finally:
+                if old is None:
+                    del os.environ["GH_BODY_GUARD_GH"]
+                else:
+                    os.environ["GH_BODY_GUARD_GH"] = old
+            asked = ""
+            if os.path.exists(log):
+                with open(log) as f:
+                    asked = f.read().strip()
+            return rc, err, asked
+
+    long_body = "the whole plan, " * 40  # 600 chars
+
+    def check(argv, want_rc, current=long_body, want_url=None, fails=False):
+        nonlocal bad
+        rc, err, asked = run_guard(list(argv), current=current, fail=fails)
+        if rc != want_rc:
+            bad += 1
+            print(f"FAIL {argv}: want {want_rc}, got {rc} ({err})")
+        if want_url is not None and asked != want_url:
+            bad += 1
+            print(f"FAIL {argv}: asked {asked!r}, want {want_url!r}")
+
+    E = "--body-shrink-intended"
+    # The two cases asked for: an empty body, and a half-length body.
+    check(["issue", "edit", "2", "-R", "o/g", "--body", ""], 2)
+    check(["issue", "edit", "2", "-R", "o/g", "--body", "x" * 299], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "-f", "body="], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "-f", "body=" + "x" * 299], 2)
+    # The escape flag allows both, and is stripped from what gh runs.
+    check(["issue", "edit", "2", "-R", "o/g", E, "--body", ""], 0)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", E, "-f", "body="], 0)
+    # A normal edit and a same-size body pass through untouched.
+    check(["issue", "edit", "2", "-R", "o/g", "--body", long_body], 0,
+          want_url="api repos/o/g/issues/2 --jq .body")
+    check(["issue", "edit", "2", "-R", "o/g", "--title", "t"], 0)
+    check(["issue", "edit", "2", "-R", "o/g", "--body", "y" * len(long_body)], 0)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "-f", "title=t"], 0)
+    # Other spellings and routes.
+    check(["issue", "edit", "2", "--repo=o/g", "-b", ""], 2)
+    check(["issue", "edit", "2", "-R", "o/g", "-b", ""], 2)
+    check(["issue", "edit", "-R", "o/g", "2", "--add-label", "x"], 0)
+    check(["issue", "edit", "https://github.com/o/g/issues/2", "--body", ""], 2)
+    check(["issue", "edit", "2", "-Ro/g", "-b", ""], 2)
+    check(["issue", "-R", "o/g", "edit", "2", "--body", ""], 2)  # flags before the subcommand
+    check(["issue", "comment", "2", "-R", "o/g", "--body", "edit"], 0)  # a comment is not the body
+    check(["issue", "create", "-R", "o/g", "--body", "edit"], 0)  # "edit" as a body value is not a route
+    check(["issue", "create", "-R", "o/g", "--body", ""], 0)  # create has nothing to wipe
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2/comments", "-f", "body="], 0)
+    check(["api", "repos/o/g/issues/2"], 0)  # a read
+    check(["issue", "edit", "2", "-R", "o/g", "--body", ""], 2, fails=True)  # unreadable current body
+    check(["issue", "edit", "--body", ""], 2)  # cannot tell which issue
+    # --body-file and -F read the temp file the broker captured.
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("")
+        empty = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("x" * 299)
+        short = f.name
+    check(["issue", "edit", "2", "-R", "o/g", "--body-file", empty], 2)
+    check(["issue", "edit", "2", "-R", "o/g", "-F", short], 2)
+    check(["issue", "edit", "2", "-R", "o/g", "--body-file", "/nonexistent"], 2)
+    # --input JSON: the body key carries the new body.
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": ""}')
+        j_empty = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"title": "t"}')
+        j_title = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("not json")
+        j_bad = f.name
+    # bench 9525adb0: a null body is a wipe, not a missing body key, and a
+    # non-text body cannot be length-checked.
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": null}')
+        j_null = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": 123}')
+        j_num = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write('{"body": {"x": 1}}')
+        j_obj = f.name
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_empty], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_null], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_num], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_obj], 2)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_title], 0)
+    check(["api", "-X", "PATCH", "repos/o/g/issues/2", "--input", j_bad], 2)
+    for name in (empty, short, j_empty, j_null, j_num, j_obj, j_title, j_bad):
+        os.unlink(name)
+
+    # The guard prints the cleaned argv only when the flag was stripped.
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        check(["issue", "edit", "2", "-R", "o/g", E, "--body", ""], 0)
+    out = buf.getvalue()
+    if ESCAPE_FLAG in out or "set --" not in out:
+        bad += 1
+        print(f"FAIL escape flag stripped: {out!r}")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        check(["issue", "edit", "2", "-R", "o/g", "--body", ""], 2)
+    if buf.getvalue():
+        bad += 1
+        print(f"FAIL clean argv printed on refusal: {buf.getvalue()!r}")
+
+    print(f"gh-body-guard self test: {bad} failures")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        sys.exit(self_test())
+    try:
+        sys.exit(guard(sys.argv[1:]))
+    except Refuse as e:
+        print(f"gh: refusing: {e} (bench c79337cc)", file=sys.stderr)
+        sys.exit(2)
