@@ -45,16 +45,17 @@ promotes twice and never skips the tests. `hold_production: true` in the
 config is the one-line gate that keeps production untouched until the first
 deploy is approved.
 
-Before the promoter is allowed to write anything on the pod, a rehearsal
-(`-rehearse`) of the current release must pass: every read goes against the
-real GitHub, GitLab, health endpoints and deploy file, every write is
-printed instead (with the full deploy file diff), and nothing is persisted.
-The rehearsal runs once, prints one clear final line (`REHEARSAL PASSED` or
-`REHEARSAL FAILED` with the reason), and then waits for SIGTERM — the same
-on a failure — so the pod stays Running until a person has read the output.
-A release tag older than the staging suite directory cannot run it; in
-rehearsal that is printed as an `ASSUMED` line and passed over, while a
-real promotion still fails on it.
+Before the promoter was allowed to write anything on the pod, a rehearsal
+(`-rehearse`) of the current release had to pass: every read went against the
+real GitHub, GitLab, health endpoints and deploy file, every write was
+printed instead (with the full deploy file diff), and nothing was persisted.
+The rehearsal ran once, printed one clear final line (`REHEARSAL PASSED` or
+`REHEARSAL FAILED` with the reason), and then waited for SIGTERM — the same
+on a failure — so the pod stayed Running until a person had read the output.
+It passed on v0.63.5 (2026-12-25); the pod now runs `-write`. A release tag
+older than the staging suite directory cannot run it; in rehearsal that was
+printed as an `ASSUMED` line and passed over, while a real promotion still
+fails on it.
 
 The image bakes Red Hat's internal root CA into the system trust store
 (the same committed `rh-internal-root-ca.crt` and sha256 pin agent-base
@@ -66,7 +67,7 @@ Writing is the explicit `-write` choice: with neither `-write` nor
 `-rehearse` the promoter prints why and refuses to start, both together
 are an error, `-once` needs `-write`, and the image has no CMD, so a lost
 or misspelled argument line can never make it write. A Go test holds the
-deployment manifest to exactly one `args: ["-rehearse"]` line (comments
+deployment manifest to exactly one `args: ["-write"]` line (comments
 ignored, a second container's arguments make it fail), and the promoter's
 test workflow runs whenever the manifest changes, so turning on real
 writes means visibly changing the manifest, the flag and the test in one

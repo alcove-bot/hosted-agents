@@ -194,13 +194,13 @@ func childReadEnvironment(t *testing.T) {
 	os.Exit(0)
 }
 
-// --- the deployment manifest runs in rehearsal only ---
+// --- the deployment manifest runs in write mode ---
 
-// checkRehearsalOnly reads a deployment manifest the way a strict reader
-// would: comments are ignored, there must be exactly one args line in the
-// whole file (a second container with its own arguments makes two), and it
-// must be exactly the rehearsal.
-func checkRehearsalOnly(data string) error {
+// checkWriteMode reads a deployment manifest the way a strict reader would:
+// comments are ignored, there must be exactly one args line in the whole file
+// (a second container with its own arguments makes two), and it must be
+// exactly the real-write mode.
+func checkWriteMode(data string) error {
 	var args []string
 	for _, line := range strings.Split(data, "\n") {
 		if i := strings.Index(line, "#"); i >= 0 {
@@ -217,33 +217,32 @@ func checkRehearsalOnly(data string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("expected exactly one args line in the manifest, found %d", len(args))
 	}
-	if args[0] != `["-rehearse"]` {
-		return fmt.Errorf("the manifest args must be exactly [\"-rehearse\"], got %s", args[0])
+	if args[0] != `["-write"]` {
+		return fmt.Errorf("the manifest args must be exactly [\"-write\"], got %s", args[0])
 	}
 	return nil
 }
 
-// The manifest test is the guarantee that the running deployment is in
-// rehearsal: the promoter's own tests run whenever either its code or its
-// manifest changes, and the promoter refuses to start without an explicit
-// mode, so turning on real writes means visibly changing the manifest
-// argument, the Containerfile's flag and this test in one reviewed pull
-// request.
-func TestDeploymentManifestRehearsalOnly(t *testing.T) {
+// The manifest test is the guarantee that the running deployment is in write
+// mode: the promoter's own tests run whenever either its code or its manifest
+// changes, and the promoter refuses to start without an explicit mode, so any
+// switch (back to rehearsal, to -write -once, or a stray flag) means visibly
+// changing the manifest argument and this test in one reviewed pull request.
+func TestDeploymentManifestWriteMode(t *testing.T) {
 	const manifest = "../../../deploy/buzz-agents/alcove-promoter-deployment.yaml"
 	data, err := os.ReadFile(manifest)
 	if err != nil {
 		// The manifest is in the repo now, so a missing or moved file is a
 		// failure, never a silent skip: this test is what holds the running
-		// deployment to rehearsal.
+		// deployment to write mode.
 		t.Fatalf("read %s: %v", manifest, err)
 	}
-	if err := checkRehearsalOnly(string(data)); err != nil {
+	if err := checkWriteMode(string(data)); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestCheckRehearsalOnly(t *testing.T) {
+func TestCheckWriteMode(t *testing.T) {
 	const base = `apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -261,23 +260,23 @@ spec:
 		args    string
 		wantErr string
 	}{
-		{"rehearsal", `        args: ["-rehearse"]`, ""},
+		{"write", `        args: ["-write"]`, ""},
 		{"line removed", "", "found 0"},
-		{"only in a comment", "        # the promoter runs args: [\"-rehearse\"] in rehearsal", "found 0"},
-		{"write instead", `        args: ["-write"]`, "exactly"},
+		{"only in a comment", "        # the promoter runs args: [\"-write\"] for real", "found 0"},
+		{"rehearsal", `        args: ["-rehearse"]`, "exactly"},
 		{"write once", `        args: ["-write", "-once"]`, "exactly"},
 		{
 			"second container",
-			`        args: ["-rehearse"]
+			`        args: ["-write"]
       - name: sidecar
         image: ghcr.io/pulp/sidecar:dev
-        args: ["-write"]`,
+        args: ["-rehearse"]`,
 			"found 2",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkRehearsalOnly(fmt.Sprintf(base, tc.args))
+			err := checkWriteMode(fmt.Sprintf(base, tc.args))
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("this manifest must pass: %v", err)
