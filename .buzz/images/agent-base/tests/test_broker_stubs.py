@@ -1500,9 +1500,9 @@ class AlcoveGateRunTest(unittest.TestCase):
             {"id": 1, "author": {"username": "alcove-bot"}, "body": "rebase done"},
             {"id": 3, "author": {"username": "brians-claude"}, "body": "please also bump the tag"}])
         one_line("Promotion MR !31 changed")
-        # Staging pods change (a bridge pod stops being ready).
+        # Production pods change (a bridge pod stops being ready).
         self.src.write_pods(("alcove-bridge-1", False))
-        one_line("Staging pods changed")
+        one_line("Production pods changed")
         # ...but an alcove-task-<id> job pod appearing is noise, never a wake
         # (staff review of PR 99).
         self.src.write_pods(("alcove-bridge-1", False), ("alcove-task-42", False))
