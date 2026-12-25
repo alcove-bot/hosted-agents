@@ -201,9 +201,12 @@ func (g *GitHubClient) CommitIsOnMain(sha string) (bool, error) {
 
 // WaitChecksGreen blocks until every required check on the commit is green
 // (only runs from the GitHub Actions app count, the newest run per name
-// decides) or the timeout runs out. Transient HTTP failures are logged and
-// retried like health polling; only a red completed check, or the deadline,
-// ends the wait.
+// decides) or the timeout runs out. A cancelled run decides nothing: it is
+// an operator action, not a verdict, so a cancelled re-run never hides an
+// older success of the same check and never reads as red either — with
+// only cancelled runs of a check, the wait runs to the deadline like a
+// missing one. Transient HTTP failures are logged and retried like health
+// polling; only a red completed check, or the deadline, ends the wait.
 func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -221,6 +224,9 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 		byName := map[string]checkRun{}
 		for _, r := range resp.CheckRuns {
 			if r.App.ID != gitHubActionsAppID {
+				continue
+			}
+			if r.Status == "completed" && r.Conclusion == "cancelled" {
 				continue
 			}
 			if prev, ok := byName[r.Name]; !ok || r.ID > prev.ID {
@@ -258,17 +264,22 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 // workflow's run for one tag.
 const releaseWorkflowFile = "release.yml"
 
-// WaitReleaseRun blocks until the release workflow's run for the tag has
-// completed successfully — the release page appears before the images are
-// built, so promoting on the page alone can deploy tags the registry does
-// not have yet. A completed-but-failed run is a definitive error; a run
-// still queued or in progress, or not started yet, is waited out. Transient
-// HTTP failures are logged and retried.
+// WaitReleaseRun blocks until the release workflow has a successful run
+// for the tag — the release page appears before the images are built, so
+// promoting on the page alone can deploy tags the registry does not have
+// yet. All runs of the workflow for the tag are read, not just the newest:
+// a cancelled duplicate ahead of a still-running or already-successful run
+// (a hand dispatch next to the tag push) must neither stop the release nor
+// end the wait. Any successful run means the images exist; a run still
+// queued or in progress is waited out; only when every run is completed
+// and none succeeded is that definitive, and only a run that never appears
+// at all, or never finishes, is slow. Transient HTTP failures are logged
+// and retried.
 func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	// The query parameter is `branch`: `head_branch` is silently ignored.
 	path := "/repos/" + g.Repo + "/actions/workflows/" + releaseWorkflowFile +
-		"/runs?per_page=1&branch=" + url.PathEscape(tag)
+		"/runs?per_page=100&branch=" + url.PathEscape(tag)
 	seen := false
 	for {
 		var resp struct {
@@ -279,16 +290,28 @@ func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) e
 		}
 		if _, err := g.getJSON(path, &resp); err != nil {
 			g.logf("release run: %v", err)
-		} else if len(resp.WorkflowRuns) > 0 {
-			seen = true
-			run := resp.WorkflowRuns[0]
-			switch {
-			case run.Status != "completed":
-				g.logf("release run for %s: %s", tag, run.Status)
-			case run.Conclusion == "success":
-				return nil
-			default:
-				return fmt.Errorf("release run for %s completed with %s", tag, run.Conclusion)
+		} else {
+			var pending, done []string
+			for _, run := range resp.WorkflowRuns {
+				seen = true
+				switch {
+				case run.Status != "completed":
+					pending = append(pending, run.Status)
+				case run.Conclusion == "success":
+					return nil
+				default:
+					done = append(done, run.Conclusion)
+				}
+			}
+			if len(resp.WorkflowRuns) > 0 && len(pending) == 0 {
+				// Every run is completed and none succeeded: the tag will
+				// never release.
+				return fmt.Errorf("release run for %s completed with %s",
+					tag, strings.Join(done, ", "))
+			}
+			if len(pending) > 0 {
+				g.logf("release run for %s: %d running, %d finished unsuccessful",
+					tag, len(pending), len(done))
 			}
 		}
 		if time.Now().After(deadline) {
