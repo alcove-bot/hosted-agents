@@ -24,6 +24,13 @@ var errSuperseded = errors.New("release superseded")
 // caller nudges alcove-dev once and the next tick checks again.
 var errSlow = errors.New("release is slow, not failed")
 
+// errChecksFailed is the sentinel for "the promotion merge request's own
+// checks failed": its pipeline, or the external status checks GitLab gates
+// the merge on (the AppSRE merge check). Like slow, the release keeps its
+// place — a check can fail for reasons outside this change — but unlike
+// slow it is a failure on record, woken at once with its own code.
+var errChecksFailed = errors.New("merge request checks failed")
+
 // maxTickFailures is how many ticks in a row may end in an error for one
 // release before it stops (staging phases) or puts production on hold
 // (production phases) and wakes alcove-dev. Blips are retried well past a
@@ -588,6 +595,9 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		}
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
+				if errors.Is(err, errChecksFailed) {
+					return p.checksFailedWake(rel, "staging_mr_checks_failed", err.Error())
+				}
 				if errors.Is(err, errSlow) {
 					return p.slowWake(rel, "staging_mr_slow", err.Error())
 				}
@@ -664,6 +674,9 @@ func (p *Promoter) promoteProduction(rel Release) error {
 		}
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
+				if errors.Is(err, errChecksFailed) {
+					return p.checksFailedWake(rel, "production_mr_checks_failed", err.Error())
+				}
 				if errors.Is(err, errSlow) {
 					return p.slowWake(rel, "prod_mr_slow", err.Error())
 				}
@@ -727,6 +740,14 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 			continue
 		}
 		mr.State = next.State
+		// Failed checks are not slow: the merge bot will never land this
+		// merge request, and waiting the timeout out hides the failure. The
+		// caller wakes alcove-dev with its own code; the release keeps its
+		// place, because a check can also fail for reasons outside this
+		// change.
+		if mr.State == "opened" && mrChecksFailed(next) {
+			return fmt.Errorf("%w: MR !%d", errChecksFailed, mr.IID)
+		}
 	}
 }
 
@@ -747,6 +768,30 @@ func (p *Promoter) slowWake(rel Release, code, detail string) error {
 		p.postOwedWakes()
 	}
 	p.logf("%s is slow (%s: %s); keeping it and checking again next tick", rel.Tag, code, detail)
+	return errSlow
+}
+
+// checksFailedWake wakes alcove-dev at once about a promotion merge request
+// whose own checks failed — its pipeline or the external status checks —
+// instead of letting it look slow until the timeout runs out. Like slow,
+// the release keeps its place and its failure streak: a check can also
+// fail for reasons outside this change, and the next release must not be
+// blocked by this one. The wake is posted once per release; the status is
+// public, so it carries the fixed reason code only, and the detail goes in
+// the pod log.
+func (p *Promoter) checksFailedWake(rel Release, code, detail string) error {
+	st := p.State.Get(rel.Tag)
+	if !st.ChecksWarned {
+		st.ChecksWarned = true
+		p.State.Set(rel.Tag, st)
+		p.oweWake(rel, "failure", "PROMOTER: "+code)
+		if err := p.save(); err != nil {
+			return err
+		}
+		p.postOwedWakes()
+	}
+	p.logf("%s's merge request checks failed (%s: %s); keeping the release and checking again next tick",
+		rel.Tag, code, detail)
 	return errSlow
 }
 
@@ -914,7 +959,7 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	if raw, err = p.GL.rawFile(ref, p.Cfg.DeployFile); err != nil {
 		return nil, false, err
 	}
-	edited, err := BumpDeployFile(raw, namespace, tag)
+	edited, err := BumpDeployFile(raw, namespace, tag, rel.Sha)
 	if err != nil {
 		return nil, false, err
 	}
@@ -961,7 +1006,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 
 // deployedVersion reads what the target already runs from two sources: the
 // deploy file, which is the source of truth (its target block's ref and
-// BRIDGE_IMAGE_TAG), and the health endpoint, which only adds. Health that
+// BRIDGE_IMAGE_TAG), and the health endpoint, which only adds. The ref the
+// promoter writes is the release's 40-hex commit, which names no version,
+// so the version comes from BRIDGE_IMAGE_TAG; a vX.Y.Z tag in the ref, from
+// a promotion before the commit-ref change, still names one. Health that
 // does not answer, or answers without a usable version, is logged and
 // skipped: a broken install is exactly the case where health cannot be
 // read, and the release that fixes it must still go through. Only a deploy
@@ -969,8 +1017,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 // nothing is written and the tick retries.
 func (p *Promoter) deployedVersion(target, namespace string, live *HealthPoller, raw string) (string, error) {
 	var newest string
-	// The deploy file first: the source of truth for what is deployed.
-	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" {
+	// The deploy file first: the source of truth for what is deployed. A
+	// commit ref is the normal pinned state and says nothing about the
+	// version on its own; the image tag below does.
+	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" && !isCommitSha(cur) {
 		if usableVersion(cur) {
 			newest = cur
 		} else {
