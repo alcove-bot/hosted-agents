@@ -50,6 +50,11 @@ type ReleaseState struct {
 // status post is retried on every tick until it succeeds, so a GitHub hiccup
 // at the moment of the stop never silences the promoter for good.
 type WakeSignal struct {
+	// Tag names the release the wake is about; Sha is its commit, filled
+	// in when it is known. A wake is owed by tag first: the commit is
+	// resolved at the post, so a wake can be owed before the tag resolves
+	// and never goes to a placeholder like target_commitish ("main").
+	Tag         string `json:"tag,omitempty"`
 	Sha         string `json:"sha"`
 	Context     string `json:"context"`
 	State       string `json:"state"`

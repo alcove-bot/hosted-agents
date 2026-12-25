@@ -46,11 +46,19 @@ func (g *GitLabClient) logf(format string, args ...any) {
 }
 
 func (g *GitLabClient) do(method, path string, body any, out any) (int, error) {
+	code, _, err := g.call(method, path, body, out)
+	return code, err
+}
+
+// call is do, but also returns GitLab's own message from a non-2xx body,
+// whitespace-collapsed and capped, for the pod log. Never put it in a
+// public status.
+func (g *GitLabClient) call(method, path string, body any, out any) (int, string, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		rdr = bytes.NewReader(b)
 	}
@@ -61,16 +69,33 @@ func (g *GitLabClient) do(method, path string, body any, out any) (int, error) {
 	}
 	resp, err := g.client().Do(req)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("%s %s: %w", method, path, err)
+			return resp.StatusCode, "", fmt.Errorf("%s %s: %w", method, path, err)
 		}
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, glMessage(raw), nil
+}
+
+// glMessage reads GitLab's message out of an error response body, the
+// thing that says why a commit or branch call was refused. Shortened:
+// a pod log line, not a transcript of the body.
+func glMessage(raw []byte) string {
+	var e struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &e); err != nil || e.Message == "" {
+		return ""
+	}
+	m := strings.Join(strings.Fields(e.Message), " ")
+	if len(m) > 200 {
+		m = m[:200]
+	}
+	return m
 }
 
 func encPath(p string) string { return url.PathEscape(p) }
@@ -247,57 +272,71 @@ func (g *GitLabClient) upstreamBranchSHA() (string, error) {
 	return branch.Commit.ID, nil
 }
 
-// ensureBranch creates the branch on the fork from the given ref; an
-// existing branch is fine.
-func (g *GitLabClient) ensureBranch(branch, ref string) error {
+// commitBranch creates the branch on the fork and puts the commit on it in
+// one call. The fork lags behind upstream — its own master may be months
+// old — so the branch can never be cut from the fork's head or from a ref
+// the fork holds: start_project and start_sha name the upstream commit the
+// branch starts from, and GitLab resolves that commit through the upstream
+// project, which the fork can always see. force rewrites a leftover branch
+// of an earlier try onto the named start; the caller allows it only on the
+// promoter's own branch and only when no merge request is open from it.
+func (g *GitLabClient) commitBranch(branch, path, content, message, startSHA string, force bool) error {
 	if g.DryRun {
-		g.logf("DRY: would create branch %s from %s", branch, ref)
+		g.logf("DRY: would branch %s from %s and commit %s (%d bytes)", branch, startSHA, path, len(content))
 		return nil
 	}
 	id, err := g.forkProjectID()
 	if err != nil {
 		return err
 	}
-	code, err := g.do(http.MethodPost,
-		fmt.Sprintf("/projects/%d/repository/branches?branch=%s&ref=%s",
-			id, url.QueryEscape(branch), url.QueryEscape(ref)),
-		nil, nil)
-	if err != nil {
-		return err
-	}
-	if code != http.StatusCreated && code != http.StatusBadRequest {
-		return fmt.Errorf("create branch %s: HTTP %d", branch, code)
-	}
-	return nil
-}
-
-// commitFile updates the file on the fork branch with a single commit.
-func (g *GitLabClient) commitFile(branch, path, content, message string) error {
-	if g.DryRun {
-		g.logf("DRY: would commit %s on %s (%d bytes)", path, branch, len(content))
-		return nil
-	}
-	id, err := g.forkProjectID()
+	upID, err := g.upstreamProjectID()
 	if err != nil {
 		return err
 	}
 	payload := map[string]any{
 		"branch":         branch,
 		"commit_message": message,
+		"start_project":  upID,
+		"start_sha":      startSHA,
 		"actions": []map[string]string{{
 			"action":    "update",
 			"file_path": path,
 			"content":   content,
 		}},
 	}
-	code, err := g.do(http.MethodPost, fmt.Sprintf("/projects/%d/repository/commits", id), payload, nil)
+	if force {
+		payload["force"] = true
+	}
+	code, msg, err := g.call(http.MethodPost,
+		fmt.Sprintf("/projects/%d/repository/commits", id), payload, nil)
 	if err != nil {
 		return err
 	}
 	if code < 200 || code >= 300 {
+		if msg != "" {
+			return fmt.Errorf("commit %s on %s: HTTP %d: %s", path, branch, code, msg)
+		}
 		return fmt.Errorf("commit %s on %s: HTTP %d", path, branch, code)
 	}
 	return nil
+}
+
+// openMRForBranch reports whether any merge request is open from the fork
+// branch. Forcing the branch would move the source of such a merge request
+// under it, so force is allowed only when none is. GitLab filters by
+// source_branch itself: an unfiltered list would page, and a first page of
+// a hundred can miss the one merge request that matters.
+func (g *GitLabClient) openMRForBranch(branch string) (bool, error) {
+	var mrs []mrInfo
+	code, err := g.do(http.MethodGet,
+		"/projects/"+encPath(g.Upstream)+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs)
+	if err != nil {
+		return false, err
+	}
+	if code != http.StatusOK {
+		return false, fmt.Errorf("list open MRs for %s: HTTP %d", branch, code)
+	}
+	return len(mrs) > 0, nil
 }
 
 // createMR opens a merge request from the fork branch into the upstream
