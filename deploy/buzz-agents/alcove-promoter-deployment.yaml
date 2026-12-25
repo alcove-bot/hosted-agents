@@ -58,14 +58,19 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.0 (94a0aa8, PR 140 at dbfff4b), registry digest. Pinned by
-        # digest, never a tag. On top of v0.2.0's split config loader,
-        # single-pass rehearsal, explicit -write and non-dumpable process,
-        # this build bakes Red Hat's internal root CA into the system trust
-        # store (its GitLab calls must trust the internal chain) and a
-        # rehearsal passes over a release tag that predates the staging
-        # suite, printing ASSUMED; a real run still fails on it.
-        image: ghcr.io/pulp/alcove-promoter@sha256:f2609d9275e9411492f66e53eebb941c24f39f2a9f1b0b8b4be4a2ce60a13571
+        # v0.3.1 (28702802, PR 167 at 4bb5f3a), registry digest. Pinned by
+        # digest, never a tag. On top of v0.3.0's internal root CA and
+        # rehearsal ASSUMED pass, this build fixes the two v0.63.6
+        # stoppers: the fork branch is cut and committed in one call with
+        # start_project/start_sha (the fork lags behind upstream and the
+        # old branch call failed on its 400, misread as "already exists"),
+        # and a wake is owed by tag with its commit resolved at the post,
+        # never to the target_commitish placeholder "main". GitLab's own
+        # message rides into the pod log; the branch check asks GitLab to
+        # filter by source_branch, and a legacy "main" wake in the state
+        # file is mapped to the one stopped release or dropped with a log
+        # line.
+        image: ghcr.io/pulp/alcove-promoter@sha256:16e825a15580e152a62d68aca77d03a69d056dd2485e25b0008b4de2d5bdb986
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
