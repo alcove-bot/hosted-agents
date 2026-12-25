@@ -936,9 +936,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	// the fork lags behind upstream, so a branch cut from the fork's own
 	// head would fail or leak reversions. A leftover branch from an
 	// earlier try must not block the write, so the branch is forced onto
-	// the pinned sha — but never while a merge request is open from it,
-	// which findMR would have found, and moving an open MR's source is
-	// exactly what force must not do.
+	// the pinned sha — but never while a merge request is open from it:
+	// GitLab refuses the unforced commit with "already exists", the tick
+	// fails with that message in the pod log, and the release stops with
+	// it after ten ticks rather than moving a live review's source.
 	force := true
 	if open, oerr := p.GL.openMRForBranch(branch); oerr != nil {
 		return nil, false, oerr

@@ -323,23 +323,20 @@ func (g *GitLabClient) commitBranch(branch, path, content, message, startSHA str
 
 // openMRForBranch reports whether any merge request is open from the fork
 // branch. Forcing the branch would move the source of such a merge request
-// under it, so force is allowed only when none is.
+// under it, so force is allowed only when none is. GitLab filters by
+// source_branch itself: an unfiltered list would page, and a first page of
+// a hundred can miss the one merge request that matters.
 func (g *GitLabClient) openMRForBranch(branch string) (bool, error) {
 	var mrs []mrInfo
 	code, err := g.do(http.MethodGet,
-		"/projects/"+encPath(g.Upstream)+"/merge_requests?state=opened&per_page=100", nil, &mrs)
+		"/projects/"+encPath(g.Upstream)+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs)
 	if err != nil {
 		return false, err
 	}
 	if code != http.StatusOK {
-		return false, fmt.Errorf("list open MRs: HTTP %d", code)
+		return false, fmt.Errorf("list open MRs for %s: HTTP %d", branch, code)
 	}
-	for i := range mrs {
-		if mrs[i].SourceBranch == branch {
-			return true, nil
-		}
-	}
-	return false, nil
+	return len(mrs) > 0, nil
 }
 
 // createMR opens a merge request from the fork branch into the upstream

@@ -309,10 +309,16 @@ func newFakeGL(t *testing.T) *fakeGL {
 					fmt.Fprint(w, `{"message": "state or search query parameter required"}`)
 					return
 				}
+				// like GitLab: source_branch filters server-side, so a
+				// branch check never depends on paging through hundreds
 				for _, mr := range f.MRs {
-					if mr.State == "opened" {
-						found = append(found, mr)
+					if mr.State != "opened" {
+						continue
 					}
+					if sb := q.Get("source_branch"); sb != "" && mr.SourceBranch != sb {
+						continue
+					}
+					found = append(found, mr)
 				}
 			}
 			out := "[]"
@@ -513,6 +519,14 @@ func newFakeGL(t *testing.T) *fakeGL {
 			}
 			f.Forces = append(f.Forces, payload.Force)
 			_, exists := f.Branches[payload.Branch]
+			if exists && payload.StartSha != "" && !payload.Force {
+				// like real GitLab, read from a live call: a start on a
+				// branch that already exists is refused unless forced;
+				// the commit does not silently land on top.
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"message": "A branch called '%s' already exists. Switch to that branch in order to make changes"}`, payload.Branch)
+				return
+			}
 			if !exists {
 				if payload.StartProject != 11 || payload.StartSha == "" {
 					w.WriteHeader(400)

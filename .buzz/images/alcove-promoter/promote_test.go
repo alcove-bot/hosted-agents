@@ -1643,19 +1643,54 @@ func TestLeftoverBranchDoesNotBlockPromotion(t *testing.T) {
 	}
 }
 
-// A merge request that is open from the branch blocks the force: rewriting
-// the branch would move the source under a live review. The commit still
-// lands, on top of the branch as it is.
+// A merge request that is open from the branch blocks the force, and real
+// GitLab (checked with a live call) refuses a start on a branch that
+// already exists when force is off: the commit does not silently land on
+// top. The tick fails with GitLab's own message in the error, and the
+// release stops with it after ten ticks instead of moving a live review's
+// source.
 func TestOpenMergeRequestBlocksForce(t *testing.T) {
 	s := newStack(t, "v0.1.0", nil)
 	branch := "alcove-v0.1.0-staging"
 	s.gl.MRs = []*glMR{{IID: 5, Title: "some other change", State: "opened",
 		SourceBranch: branch, Author: "bot"}}
-	if err := s.p.Tick(); err != nil {
-		t.Fatal(err)
+	s.gl.Branches[branch] = s.gl.HeadSha // an open MR means the branch exists
+	err := s.p.Tick()
+	if err == nil {
+		t.Fatal("the unforced commit on the open merge request's branch must fail the tick")
+	}
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("the tick error must carry GitLab's refusal, got %q", err.Error())
 	}
 	if len(s.gl.Forces) != 1 || s.gl.Forces[0] {
 		t.Fatalf("the write must not force a branch with an open merge request, got %v", s.gl.Forces)
+	}
+	if titles := s.gl.titles(); len(titles) != 1 {
+		t.Fatalf("no new merge request must be opened, got %v", titles)
+	}
+}
+
+// The branch check asks GitLab to filter by source_branch, so it works
+// however many other merge requests are open: an unfiltered first page of
+// a hundred missed the one that mattered (121 open on the real upstream
+// the day this was written).
+func TestOpenMergeRequestCheckSurvivesManyOpenMRs(t *testing.T) {
+	s := newStack(t, "v0.1.0", nil)
+	branch := "alcove-v0.1.0-staging"
+	mrs := []*glMR{{IID: 1, Title: "some other change", State: "opened",
+		SourceBranch: branch, Author: "bot"}}
+	for i := 0; i < 120; i++ {
+		mrs = append(mrs, &glMR{IID: 10 + i, Title: fmt.Sprintf("unrelated MR %d", i),
+			State: "opened", SourceBranch: fmt.Sprintf("other-branch-%d", i), Author: "someone"})
+	}
+	s.gl.MRs = mrs
+	s.gl.Branches[branch] = s.gl.HeadSha // an open MR means the branch exists
+	err := s.p.Tick()
+	if err == nil {
+		t.Fatal("the unforced commit on the open merge request's branch must fail the tick")
+	}
+	if len(s.gl.Forces) != 1 || s.gl.Forces[0] {
+		t.Fatalf("the branch check must find its merge request among 121 open ones, got forces %v", s.gl.Forces)
 	}
 }
 
