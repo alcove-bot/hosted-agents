@@ -11,7 +11,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 
@@ -140,6 +142,74 @@ class ExecTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"in through the stub\n")
 
+    def client_env(self):
+        # Shrunk stdin timeout so the hang test fails in a second, not ten.
+        return dict(os.environ, BROKER_PORT=str(self.server.port),
+                    BROKER_STDIN_TIMEOUT="1")
+
+    def test_client_stdin_open_and_silent_errors(self):
+        # The hang the fix exists for: stdin is a pipe nobody writes to and
+        # nobody closes. The client must error out, never wait for EOF and
+        # never send an empty body as if the caller had none.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        # Keep proc.stdin open (communicate() would close it and fake an EOF),
+        # and block on stderr until the client gives up and exits on its own.
+        try:
+            err = proc.stderr.read()
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            raise
+        finally:
+            proc.stdin.close()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"no input on stdin for 1 s", err)
+        self.assertIn(b"add </dev/null", err)
+        self.assertEqual(proc.stdout.read(), b"")
+
+    def test_client_stdin_slow_with_data_succeeds(self):
+        # A slow writer is legitimate: bytes arrive inside the timeout, so the
+        # call proceeds and reads to the end exactly as before the fix.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        proc.stdin.write(b"late but present\n")
+        proc.stdin.flush()
+        time.sleep(0.3)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"late but present\n")
+
+    def test_client_stdin_closed_succeeds(self):
+        # </dev/null and a closed pipe: EOF at once, empty stdin, no error.
+        with open(os.devnull, "rb") as devnull:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+                stdin=devnull, capture_output=True, env=self.client_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+
+    def test_client_stdio_roundtrip(self):
+        # broker-client --stdio as a real process, the way the jira-mcp stubs
+        # run it: spawn, one exchange, EOF, exit code. This is the path that
+        # broke when the fix dropped the socket import (nothing else ran the
+        # client in stdio mode), so it must run the process, not the module.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"),
+             "--stdio", "cat"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        proc.stdin.write(b"ping\n")
+        proc.stdin.flush()
+        self.assertEqual(proc.stdout.readline(), b"ping\n")
+        proc.stdin.close()  # stdin EOF: cat exits
+        proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr.read())
+
 
 class SpawnTest(unittest.TestCase):
     def setUp(self):
@@ -250,6 +320,90 @@ class SpawnTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 403)
+
+    def spawn_sh_client(self):
+        # broker-client --stdio sh as a real process, stdin held open the
+        # way an MCP client holds it for the whole session.
+        self.server.stop()
+        self.server = ServerThread(tools=("sh",))
+        self.server.start()
+        return subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"),
+             "--stdio", "sh"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=dict(os.environ, BROKER_PORT=str(self.server.port)))
+
+    def test_stdio_tool_dies_with_stdin_open_still_exits(self):
+        # The mid-session death case (staff review of PR 156): the tool exits
+        # while the client's stdin is still open. The old server never left
+        # its stdin loop, so no exit frame came and the client hung forever.
+        # It must end by itself, with the tool's own exit code.
+        proc = self.spawn_sh_client()
+        proc.stdin.write(b"exit 3\n")
+        proc.stdin.flush()
+        # stdin stays open for the rest of the test: that is the case
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("client hangs after the stdio tool dies with stdin open")
+        self.assertEqual(proc.returncode, 3, proc.stderr.read())
+
+    def test_stdio_signal_death_maps_to_128_plus_signal(self):
+        # A tool killed by a signal has a negative returncode, and the old
+        # rc.to_bytes(4, "big") raised OverflowError on it, so no exit frame
+        # was ever sent. It must map to 128 + signal (TERM -> 143).
+        proc = self.spawn_sh_client()
+        proc.stdin.write(b"kill -TERM $$\n")
+        proc.stdin.flush()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("client hangs after the stdio tool dies by signal")
+        self.assertEqual(proc.returncode, 143, proc.stderr.read())
+
+    def test_lost_connection_kills_process(self):
+        # Today's rule, kept: closing the connection kills the spawned tool.
+        # The sleeper publishes its pid, then sleeps; the test closes the
+        # socket without a stdin EOF and waits for that pid to disappear.
+        tmpdir = tempfile.mkdtemp()
+        script = os.path.join(tmpdir, "broker-test-sleeper")
+        pidfile = os.path.join(tmpdir, "pid")
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
+        os.chmod(script, 0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = tmpdir + os.pathsep + old_path
+        try:
+            self.server.stop()
+            self.server = ServerThread(tools=("broker-test-sleeper",))
+            self.server.start()
+            body = json.dumps({"tool": "broker-test-sleeper"}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.server.port}/spawn", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as resp:
+                port = json.loads(resp.read())["port"]
+            import socket
+            conn = socket.create_connection(("127.0.0.1", port))
+            # No stdin EOF is ever sent: the connection is simply lost.
+            deadline = time.time() + 10
+            while not os.path.exists(pidfile) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(pidfile), "sleeper never started")
+            pid = int(open(pidfile).read().strip())
+            conn.close()  # connection lost, no EOF: the tool must die
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return  # gone: the rule held
+                time.sleep(0.05)
+            self.fail("spawned tool survived the lost connection")
+        finally:
+            os.environ["PATH"] = old_path
 
 
 if __name__ == "__main__":

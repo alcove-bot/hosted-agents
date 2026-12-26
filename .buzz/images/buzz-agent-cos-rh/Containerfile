@@ -2,7 +2,8 @@
 # shared buzz-agent-base plus cos-rh's tamper-proof half, baked root owned per
 # model C: its bin tools (buzz lives in the base; these are agent-register,
 # staff-bench, cos-pending, staff-entrypoint, github-api, and the
-# restart/alive/prestop helpers), the cos-pending approver list (approval-check.env), and the boot
+# restart/alive/prestop helpers, oc-pod-logs for reading this namespace's pod logs through the
+# broker), the cos-pending approver list (approval-check.env), and the boot
 # resume prompt. Charter, heartbeat.md, skills and mcp.json come from the git
 # definition at .buzz/agents/cos-rh/, so a charter or heartbeat edit is a push,
 # not an image rebuild. Built by hosted-agents CI to ghcr.io/pulp/buzz-agent-cos-rh.
@@ -18,7 +19,7 @@
 #
 # v0.2.8 of the base trusts Red Hat IT's Internal Root CA, so cos-rh can verify
 # gitlab.cee.redhat.com (and other Red Hat internal hosts) with TLS verification on.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.7@sha256:2b8b48151931994b227192b8c1df63522ec290b33857e44a0da0bce6080e91c2
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.8@sha256:15dd8c3135fef12d297b07b7051a215cf296d273f8fcd0aea240644653265eff
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 # Tools onto PATH; config into /opt/agent. Root owned so the running agent (an
@@ -34,6 +35,7 @@ RUN chmod 0755 /usr/local/bin/agent-alive-touch /usr/local/bin/agent-prestop \
       /usr/local/bin/agent-restart-floor /usr/local/bin/agent-restart-stuck \
       /usr/local/bin/staff-bench /usr/local/bin/cos-pending /usr/local/bin/staff-entrypoint /usr/local/bin/boot-resume \
       /usr/local/bin/github-api /usr/local/bin/cos-tick \
+ && chmod 0755 /usr/local/bin/oc-pod-logs \
  && chmod 0644 /opt/agent/approval-check.env /opt/agent/boot-resume.md \
  && chmod -R go-w /opt/agent
 USER 1000

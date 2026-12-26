@@ -99,7 +99,7 @@ class ForwardingTest(unittest.TestCase):
 
     def test_experiments_rh(self):
         for name in ("sumo-search", "cloudwatch-logs", "clearance-watch",
-                     "rds-pi", "oc-ro"):
+                     "rds-pi", "oc-ro", "reach-selftest"):
             self.check("buzz-agent-experiments-rh", name)
         self.check("buzz-agent-experiments-rh", "jira-mcp", stdio=True)
         for name in ("gh", "glab"):
@@ -114,7 +114,7 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_alcove_dev(self):
-        for name in ("alcove", "oc-ro"):
+        for name in ("alcove", "oc-ro", "reach-selftest"):
             self.check("buzz-agent-alcove-dev", name)
         # glab delegates its broker forward to gh-file-args, the same as gh.
         src, path = wrapper("buzz-agent-alcove-dev", "glab")
@@ -302,6 +302,50 @@ class ForwardingTest(unittest.TestCase):
                         f"/usr/local/bin/{other}", block,
                         f"{other} is called by name from {name} but is not "
                         "in the Containerfile's chmod 0755 list")
+
+    def test_every_forwarding_tool_is_in_its_deployments_broker_tools(self):
+        # staff ef6d3a00 (Brian's Claude, 2026-12-25): reach-selftest was
+        # missing from the BROKER_TOOLS of experiments-rh and alcove-dev, so
+        # the broker refused it and the entrypoint's boot "|| true" hid the
+        # refusal. Every bin/ tool whose session path execs broker-client must
+        # be allowlisted in its own deployment, in BROKER_TOOLS or
+        # BROKER_SPAWN_TOOLS: the name the stub forwards under is the name the
+        # broker checks. gh-file-args forwards under the name of the tool whose
+        # argv it rewrites (gh or glab), so for it the test requires those two
+        # names instead of its own.
+        repo_root = os.path.dirname(os.path.dirname(IMAGES_SRC))
+        for agent in ("cos-rh", "auditor-rh", "pulpbot",
+                      "experiments-rh", "alcove-dev"):
+            dep = os.path.join(repo_root, "deploy", "buzz-agents",
+                               f"{agent}-deployment.yaml")
+            with open(dep) as f:
+                dep_src = f.read()
+            allowed = set()
+            for env in ("BROKER_TOOLS", "BROKER_SPAWN_TOOLS"):
+                m = re.search(rf"name: {env}\n\s+value: ([^\n]+)", dep_src)
+                if m:
+                    allowed.update(x.strip() for x in m.group(1).split(","))
+            image = os.path.join(IMAGES_SRC, f"buzz-agent-{agent}")
+            for name in sorted(os.listdir(os.path.join(image, "bin"))):
+                if not os.path.isfile(os.path.join(image, "bin", name)):
+                    continue
+                with open(os.path.join(image, "bin", name)) as f:
+                    src = f.read()
+                # the session-path forwards: bash `exec broker-client [flags] NAME`
+                fwd = set(re.findall(
+                    r'exec broker-client(?: --stdio)? "?([a-z0-9-]+)"?', src))
+                # python execvp with a literal tool name
+                fwd.update(re.findall(
+                    r'execvp\("broker-client", \["broker-client", "([a-z0-9-]+)"',
+                    src))
+                if not fwd and 'execvp("broker-client", ["broker-client", tool]' in src:
+                    fwd = {"gh", "glab"}
+                for tool in fwd:
+                    self.assertIn(
+                        tool, allowed,
+                        f"{agent}/bin/{name} forwards to broker tool '{tool}' "
+                        f"but it is not in {agent}-deployment.yaml "
+                        "BROKER_TOOLS/BROKER_SPAWN_TOOLS")
 
     def test_gh_body_guard_refusal_reaches_the_caller(self):
         # The whole broker path with the real guards: gh-file-args rewrites
@@ -1250,6 +1294,12 @@ MANIFEST_ROUTES = [
     [r"^gh api repos/[^/]+/[^/]+/pulls/(\d+)", "pr_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/issues/(\d+)$", "issue_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release\.yml/runs", "release_runs.json"],
+    [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release-tag\.yml/runs", "release_tag_runs.json"],
+    [r"^gh api repos/[^/]+/[^/]+/releases", "releases.json"],
+    # The wake source resolves a release tag to its commit (target_commitish
+    # is only the text "main"), then reads the statuses on that commit.
+    [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/commits/([0-9a-f]+)/statuses", "statuses_{0}.json"],
     [r"^gh api search/issues\?q=.*is:pr", "prs_search.json"],
     [r"^gh api search/issues", "goals_search.json"],
     [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
@@ -1403,6 +1453,19 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("pr_2_review_comments.json", [])
         self.src.write("release_runs.json", {"workflow_runs": [
             {"id": 11, "status": "completed", "conclusion": "success", "head_sha": "b" * 40}]})
+        # The release-tag run source (v0.1.8): starts out successful.
+        self.src.write("release_tag_runs.json", {"workflow_runs": [
+            {"id": 12, "status": "completed", "conclusion": "success", "head_sha": "c" * 40}]})
+        # The promoter wake source (v0.1.8): two releases, each tag resolved
+        # to its own commit, no wake statuses yet.
+        self.src.write("releases.json", [
+            {"tag_name": "v0.63.11", "published_at": iso},
+            {"tag_name": "v0.63.10",
+             "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 7200))}])
+        self.src.write("commit_v0.63.11.json", {"sha": "d" * 40})
+        self.src.write("commit_v0.63.10.json", {"sha": "e" * 40})
+        self.src.write("statuses_" + "d" * 40 + ".json", [])
+        self.src.write("statuses_" + "e" * 40 + ".json", [])
         self.src.write("mr_31.json", {"state": "opened", "updated_at": iso, "detailed_merge_status": "can_be_merged"})
         # The bot's own note never wakes the agent; only other people's do.
         self.src.write("mr_31_notes.json", [
@@ -1477,6 +1540,30 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("release_runs.json", {"workflow_runs": [
             {"id": 12, "status": "completed", "conclusion": "success", "head_sha": "c" * 40}]})
         one_line("Release run changed")
+        # Release tag run (v0.1.8): completes without success.
+        self.src.write("release_tag_runs.json", {"workflow_runs": [
+            {"id": 13, "status": "completed", "conclusion": "failure", "head_sha": "f" * 40}]})
+        one_line("Release tag run on main did not succeed")
+        # Promoter wake (v0.1.8): a new status id on the newest release's
+        # commit prints one line; the v0.63.11 stop of 2026-12-25 is the
+        # fixture shape.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 60))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "PROMOTER stopped: suite_failed", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        one_line("Promoter wake on v0.63.11")
+        # ...but a status by another creator, or in another context, never
+        # wakes the agent, even though both are new status ids.
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 700, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "not the promoter", "created_at": created,
+             "creator": {"login": "stranger"}},
+            {"id": 701, "context": "alcove-line", "state": "failure",
+             "description": "open", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.step()
+        self.assertEqual(self.run_gate(), [], "a status by anyone else, or another context, never wakes the agent")
         # Promotion MR changes.
         self.src.write("mr_31.json", {"state": "merged", "updated_at": iso,
                                       "detailed_merge_status": "merged"})
@@ -1533,6 +1620,62 @@ class AlcoveGateRunTest(unittest.TestCase):
         lines = self.run_gate()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Pull request #2 changed"), lines)
+
+    def test_first_look_prints_a_fresh_stop_during_a_roll(self):
+        # The drill case (2026-12-25): the gate rolls mid-stop, so its state
+        # has no wakes yet, and the newest release carries a failure wake
+        # younger than a day. The first look prints it, so the stop is not
+        # lost; a steady look after that is quiet.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "PROMOTER stopped: suite_failed", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.assertEqual(self.run_gate(),
+                         ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+        self.step()
+        self.assertEqual(self.run_gate(), [])
+
+    def test_first_look_records_an_old_or_non_newest_stop(self):
+        # The refused cases: a failure wake older than a day, even on the
+        # newest release, and a fresh failure wake on an older release, are
+        # recorded on the first look and print nothing.
+        fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 3 * 86400))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 1, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "old stop", "created_at": old,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.src.write("statuses_" + "e" * 40 + ".json", [
+            {"id": 2, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "fresh stop on an older release", "created_at": fresh,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.assertEqual(self.run_gate(), [])
+
+    def test_a_failed_wake_read_keeps_the_recorded_wakes(self):
+        # A release whose commit or statuses cannot be read fails the whole
+        # source (staff review of PR 180): tick catches it, prints the
+        # gate-check line, and leaves the recorded wakes alone, so the next
+        # good look is quiet instead of replaying old wakes as new.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        wake = [{"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+                 "description": "PROMOTER stopped: suite_failed", "created_at": created,
+                 "creator": {"login": "hosted-pulp-bot"}}]
+        self.src.write("statuses_" + "d" * 40 + ".json", wake)
+        self.assertEqual(self.run_gate(),
+                         ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+        # The statuses read fails; the recorded wakes must survive it.
+        self.step()
+        os.remove(os.path.join(self.src.data, "statuses_" + "d" * 40 + ".json"))
+        lines = self.run_gate()
+        self.assertTrue([l for l in lines if l.startswith("Gate check failed (promoter wakes)")],
+                        lines)
+        with open(self.state) as f:
+            self.assertIn("62562406648", json.load(f)["wakes"])
+        # The next good look is quiet: the wake was already seen.
+        self.step()
+        self.src.write("statuses_" + "d" * 40 + ".json", wake)
+        self.assertEqual(self.run_gate(), [])
 
     def test_stall_wakes_only_on_a_verified_yes(self):
         # The record sits past the first 100 comments, the linked comment is
