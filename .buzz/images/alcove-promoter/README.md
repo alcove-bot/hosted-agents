@@ -86,8 +86,13 @@ reviewed pull request.
 
 Configuration on the pod is split by who reviews it: `PROMOTER_CONFIG`
 holds the public part as one env value in the deployment manifest, and
-`PROMOTER_INTERNAL` holds exactly the four install keys from a single-key
-Secret mount; the loader refuses each part's keys in the other. The
+`PROMOTER_INTERNAL` holds exactly the six install keys from a single-key
+Secret mount (the four install keys plus the staging test login the suite
+signs in with); the loader refuses each part's keys in the other. The two
+login keys are optional: the promoter version before this one refuses any
+internal key it does not know, so they land in the Vault entry only after
+this version is live; until then the pod runs on the four old keys and the
+suite reports its work checks as not run. The
 process is non-dumpable from its first instruction, so the staging suite
 it spawns — same user, clean environment — still cannot read its
 environment where the tokens live.

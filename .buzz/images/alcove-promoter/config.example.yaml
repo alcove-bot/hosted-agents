@@ -62,6 +62,27 @@ start_after: v0.63.5
 # is removed and production promotions run on their own.
 hold_production: true
 
+# Whether the staging suite's work checks (sign-in, task on the cluster,
+# cleanup) decide a release or only report beside the health decision.
+# report: they run and their results appear in the promoter log and the
+# staging status text, deciding nothing. decide: a failed work check stops
+# the release like a red health check. Flipping report to decide is a
+# reviewed pull request. Default: report.
+#
+# The work checks need a test login (staging_test_username /
+# staging_test_password, internal keys, not this file). Order: the promoter
+# version running before this one refuses any internal key it does not know,
+# so those two keys go into the Vault entry only after this version is live.
+# Until then they are absent, and the suite reports its work checks as not
+# run (a visible SKIP beside the health decision).
+#
+# This key is new: the promoter version running before this one refuses any
+# key it does not know, in the public part as well. suite_mode reaches the
+# deployment only in the same pull request as the image pin that reads it.
+# Until then the deployment carries no suite_mode line and the promoter
+# defaults to report.
+suite_mode: report
+
 # A hold set by a production failure never lifts by itself: staging was green
 # for the release that broke production too. It ends with this reviewed
 # one-line pull request, naming a release strictly newer than the one that

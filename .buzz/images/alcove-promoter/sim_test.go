@@ -13,11 +13,11 @@ import (
 
 type simSuite struct{ bad map[string]bool }
 
-func (s *simSuite) Run(tag, url string) error {
+func (s *simSuite) Run(tag, url string) (string, error) {
 	if s.bad[tag] {
-		return fmt.Errorf("suite red on %s", tag)
+		return "", fmt.Errorf("suite red on %s", tag)
 	}
-	return nil
+	return "", nil
 }
 
 type simWorld struct {

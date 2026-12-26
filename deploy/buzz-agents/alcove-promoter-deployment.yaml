@@ -24,12 +24,22 @@
 # - PROMOTER_CONFIG below is the public part: everything a reviewed pull
 #   request should decide, start_after and hold_production included. A change
 #   to it is one pull request and restarts the pod.
-# - PROMOTER_INTERNAL is the only part that stays secret, exactly four keys
+# - PROMOTER_INTERNAL is the only part that stays secret, exactly six keys
 #   (staging_namespace, production_namespace, staging_health_url,
-#   production_health_url). It comes by secretKeyRef from the existing
-#   agent-merge-bot-rh Secret; the loader refuses any other key there and
-#   refuses those four in the public part. No new namespace Secret, so no
-#   AppSRE review.
+#   production_health_url, staging_test_username, staging_test_password).
+#   The last two are the ordinary non-admin staging test user the suite
+#   signs in with. It comes by secretKeyRef from the existing
+#   agent-merge-bot-rh Secret as a version bump of that entry; the loader
+#   refuses any other key there and refuses those six in the public part.
+#   The merge-bot pod mounts the same Vault entry and so holds the staging
+#   login too: that is inside our own trust boundary and accepted. No new
+#   namespace Secret, so no AppSRE review. Order: the promoter version
+#   running before this one refuses any internal key it does not know, so
+#   the version bump lands only after this promoter is live. Until then
+#   the pod runs on the four old keys, the two keys are simply empty, and
+#   the suite reports its work checks as not run (a visible SKIP in the
+#   suite output and the staging status) while releases flow on health
+#   alone. Tests hold both states.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -98,10 +108,11 @@ spec:
             secretKeyRef:
               name: agent-alcove-dev
               key: GITLAB_TOKEN
-        # The internal config, exactly four keys (see the header). Written to
+        # The internal config, exactly six keys (see the header). Written to
         # Vault by Brian's Claude as a version bump on the existing
         # agent-merge-bot-rh entry, so the app-interface sync is
-        # self-service.
+        # self-service — but only after this promoter version is live: the
+        # running one refuses the two new keys and would crash-loop on them.
         - name: PROMOTER_INTERNAL
           valueFrom:
             secretKeyRef:
@@ -130,6 +141,11 @@ spec:
             release_run_timeout: 60m
             start_after: v0.63.5
             hold_production: true
+            # No suite_mode here: the deployed promoter v0.3.4 refuses any
+            # key it does not know, so a new public key must never ride a
+            # pull request that does not also pin the image that reads it.
+            # The default is report anyway; the key itself comes in the same
+            # pull request as the image pin that understands it.
         resources:
           requests:
             cpu: 50m
