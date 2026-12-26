@@ -141,11 +141,11 @@ spec:
             release_run_timeout: 60m
             start_after: v0.63.5
             hold_production: true
-            # report: the suite's work checks (sign-in, task, cleanup) run
-            # and report beside the decision but decide nothing. Flipping
-            # this to decide is its own reviewed pull request, after two
-            # releases in a row pass in report mode.
-            suite_mode: report
+            # No suite_mode here: the deployed promoter v0.3.4 refuses any
+            # key it does not know, so a new public key must never ride a
+            # pull request that does not also pin the image that reads it.
+            # The default is report anyway; the key itself comes in the same
+            # pull request as the image pin that understands it.
         resources:
           requests:
             cpu: 50m

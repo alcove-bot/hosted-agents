@@ -75,6 +75,12 @@ hold_production: true
 # so those two keys go into the Vault entry only after this version is live.
 # Until then they are absent, and the suite reports its work checks as not
 # run (a visible SKIP beside the health decision).
+#
+# This key is new: the promoter version running before this one refuses any
+# key it does not know, in the public part as well. suite_mode reaches the
+# deployment only in the same pull request as the image pin that reads it.
+# Until then the deployment carries no suite_mode line and the promoter
+# defaults to report.
 suite_mode: report
 
 # A hold set by a production failure never lifts by itself: staging was green

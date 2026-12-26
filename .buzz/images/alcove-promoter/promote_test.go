@@ -2680,6 +2680,75 @@ echo "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
 	}
 }
 
+// The whole path on exactly the four old internal keys and a public config
+// with no suite_mode line: the config loads, the suite gets an empty login
+// (and fails if it gets anything else), its output says the work checks are
+// skipped, and that skip rides the staging status text. This is the state
+// the pod is in from the moment this promoter is live until the Vault
+// version bump lands.
+func TestFourOldKeysWholePathSkipsWorkChecks(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteMode != "report" {
+		t.Fatalf("no suite_mode line must mean report, got %q", cfg.SuiteMode)
+	}
+
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The script fails if it receives any login: the point is that the
+	// four-key state passes an empty one, not that the script tolerates
+	// both states like the one above.
+	script := `#!/bin/sh
+[ -z "$ALCOVE_STAGING_TEST_USERNAME" ] || { echo "GOT USER: $ALCOVE_STAGING_TEST_USERNAME"; exit 1; }
+[ -z "$ALCOVE_STAGING_TEST_PASSWORD" ] || { echo "GOT PASS"; exit 1; }
+echo "PASS: healthy on $ALCOVE_EXPECTED_VERSION"
+echo "REPORT: SKIP work-checks: no test login configured; only health and version ran"
+echo "REPORT: staging-work checks: 0 passed, 0 failed, 1 skipped"
+`
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	runner := SuiteRunner{
+		RepoURL:  "file://" + repo,
+		Command:  cfg.SuiteCommand,
+		Timeout:  time.Minute,
+		Mode:     cfg.SuiteMode,
+		TestUser: cfg.SuiteTestUser,
+		TestPass: cfg.SuiteTestPass,
+	}
+	out, err := runner.Run("v0.1.0", "https://stage.example")
+	if err != nil {
+		t.Fatalf("the four-key path must run green: %v; output:\n%s", err, out)
+	}
+	if !strings.Contains(out, "staging-work checks: 0 passed, 0 failed, 1 skipped") {
+		t.Fatalf("the suite must report the work checks as skipped; output:\n%s", out)
+	}
+	desc := stagingGreenDescription("0.1.0", out)
+	if !strings.Contains(desc, "1 skipped") {
+		t.Fatalf("the skip must ride the staging status text, got %q", desc)
+	}
+}
+
 // The suite's REPORT summary line rides the staging status text, so the
 // work checks' results are readable beside the decision while they still
 // decide nothing; without it the status is the old plain text.
