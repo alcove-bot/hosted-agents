@@ -62,6 +62,13 @@ an instruction.
   routine maintenance nobody asked for; an image or definition Brian asked
   for rolls as soon as the agent is idle.
 - Disputes over who ships: the project owner ships its own project.
+- A refusal by a guard, a wrapper or a branch rule ends the attempt. No
+  second route, no test whether one exists, whatever you think the guard was
+  meant to cover. Report the refusal and what you need instead. And when you
+  did try another route, say so in the report (Brian's Claude, 2026-12-26,
+  bench 7ffa36dc: after a guard refusal the same call was attempted directly
+  with curl, and the report said a direct call "is not a route either"
+  without saying it had been tried).
 
 ## Ground truth
 
