@@ -614,15 +614,17 @@ class ForwardingTest(unittest.TestCase):
                 for broker_mode in ("", "1"):
                     # In session mode a fake gh-file-args stands in front
                     # of broker-client: nothing in this loop may reach
-                    # the forward.
+                    # the forward. The broker-mode PATH carries the same
+                    # shim, so a refusal is always a guard's.
+                    fake_file_args = os.path.join(d, "gh-file-args")
+                    if not os.path.exists(fake_file_args):
+                        with open(fake_file_args, "w") as f2:
+                            f2.write("#!/bin/sh\necho passed-through\n")
+                        os.chmod(fake_file_args, 0o755)
                     if broker_mode:
-                        envb = dict(env)
+                        envb = dict(env,
+                                    PATH=d + ":" + os.environ["PATH"])
                     else:
-                        fake_file_args = os.path.join(d, "gh-file-args")
-                        if not os.path.exists(fake_file_args):
-                            with open(fake_file_args, "w") as f2:
-                                f2.write("#!/bin/sh\necho passed-through\n")
-                            os.chmod(fake_file_args, 0o755)
                         envb = dict(os.environ,
                                     PATH=d + ":" + os.environ["PATH"])
                     envb["BROKER_MODE"] = broker_mode
@@ -635,7 +637,9 @@ class ForwardingTest(unittest.TestCase):
                     self.assertIn("bench 2026-12-26", p.stderr)
 
             # A raw mutation never passes either, by the existing guard:
-            # the queue commands are the only route to these two.
+            # the queue commands are the only route to these two. The
+            # env carries the same PATH shims as the loop above, so the
+            # broker-mode refusal is the guard's, not a missing helper.
             for argv in (
                 ["graphql", "-f",
                  "query=mutation { enqueuePullRequest(input:{}) "
@@ -644,10 +648,20 @@ class ForwardingTest(unittest.TestCase):
                  "query=mutation { dequeuePullRequest(input:{}) "
                  "{ clientMutationId } }"],
             ):
-                p = broker(*argv)
-                self.assertEqual(p.returncode, 2,
-                                 f"{argv}: must refuse, got {p.stderr}")
-                self.assertIn("d7c9de7f", p.stderr)
+                fake_file_args = os.path.join(d, "gh-file-args")
+                if not os.path.exists(fake_file_args):
+                    with open(fake_file_args, "w") as f2:
+                        f2.write("#!/bin/sh\necho passed-through\n")
+                    os.chmod(fake_file_args, 0o755)
+                for broker_mode in ("", "1"):
+                    envb = dict(env,
+                                PATH=d + ":" + os.environ["PATH"])
+                    envb["BROKER_MODE"] = broker_mode
+                    p = subprocess.run([stub, *argv], capture_output=True,
+                                       text=True, env=envb, input="")
+                    self.assertEqual(p.returncode, 2,
+                                     f"{argv}: must refuse, got {p.stderr}")
+                    self.assertIn("d7c9de7f", p.stderr)
 
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")
