@@ -266,8 +266,11 @@ class ForwardingTest(unittest.TestCase):
         # before the real gh; the built-in self test covers both cases
         # (empty and half-length) and the escape flag.
         src, path = wrapper("buzz-agent-alcove-dev", "gh")
-        call = src.index("gh-body-guard")
-        self.assertLess(src.index("SEC/GH_TOKEN"), call,
+        call = src.index('gh-body-guard "$@"')
+        # The queue branch above loads the token on its own, so the load
+        # this invariant names is the one on the body guard's own path,
+        # the nearest before the call.
+        self.assertLess(src.rindex("SEC/GH_TOKEN", 0, call), call,
                         f"{path}: the body guard runs after the token load")
         self.assertLess(call, src.index("exec /usr/bin/gh"), path)
         self.assertIn("gh-body-guard", src, path)
@@ -494,6 +497,157 @@ class ForwardingTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 0,
                                  f"{argv}: must pass, got {p.stderr}")
                 self.assertIn("passed-through", p.stdout)
+
+    def test_gh_queue_and_unqueue_build_the_mutations(self):
+        # Brian's Claude, bench 2026-12-26: the merge queue is the only
+        # way into main now, and no raw GraphQL is opened for it. The
+        # stub's own two fixed commands build the request: queue resolves
+        # the pull request's node id in alcove-ai/alcove and sends
+        # enqueuePullRequest with pullRequestId and expectedHeadOid;
+        # unqueue sends dequeuePullRequest with the id. The fake gh
+        # refuses what GitHub refuses: a head that is not the pull
+        # request's head fails the mutation, exactly as GitHub's
+        # expectedHeadOid check does.
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        head = "a" * 40
+        other_head = "9" * 40
+        enqueue_query = ("mutation($pr: ID!, $head: GitObjectID!) "
+                         "{ enqueuePullRequest(input:{pullRequestId:$pr, "
+                         "expectedHeadOid:$head}) { clientMutationId } }")
+        dequeue_query = ("mutation($pr: ID!) "
+                         "{ dequeuePullRequest(input:{id:$pr}) "
+                         "{ clientMutationId } }")
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "calls.log")
+            fake = os.path.join(d, "gh")
+            with open(fake, "w") as f:
+                # The fake records every call, answers the node-id read,
+                # and enqueues only the exact request the stub must
+                # build, refusing everything else the way GitHub would.
+                f.write(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' \"$*\" >> {log}\n"
+                    "if [ \"$1\" = api ] && [ \"$2\" = repos/alcove-ai/alcove/pulls/827 ]; then\n"
+                    "  echo PR_node_827\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = api ] && [ \"$2\" = graphql ]; then\n"
+                    "  query= pr= sha=\n"
+                    "  for a in \"$@\"; do\n"
+                    "    case \"$a\" in\n"
+                    "      query=*) query=${a#query=} ;;\n"
+                    "      pr=*) pr=${a#pr=} ;;\n"
+                    "      head=*) sha=${a#head=} ;;\n"
+                    "    esac\n"
+                    "  done\n"
+                    f"  if [ \"$query\" = '{enqueue_query}' ] && [ \"$pr\" = PR_node_827 ] && [ \"$sha\" = '{head}' ]; then\n"
+                    "    printf '{{\"data\":{{}}}}\\n'\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    f"  if [ \"$query\" = '{dequeue_query}' ] && [ \"$pr\" = PR_node_827 ] && [ -z \"$sha\" ]; then\n"
+                    "    printf '{{\"data\":{{}}}}\\n'\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "  echo 'GitHub: the expected head does not match' >&2\n"
+                    "  exit 1\n"
+                    "fi\n"
+                    "echo 'GitHub: unexpected call' >&2\n"
+                    "exit 1\n")
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, BROKER_MODE="1", GH_TOKEN="x",
+                       GH_QUEUE_GH=fake)
+            broker = lambda *argv: subprocess.run(
+                [stub, *argv], capture_output=True, text=True, env=env,
+                input="")
+
+            # Both commands build exactly the expected request.
+            p = broker("queue", "827", head)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            calls = open(log).read().splitlines()
+            self.assertEqual(
+                calls[0],
+                "api repos/alcove-ai/alcove/pulls/827 --jq .node_id",
+                "the node id is read from alcove-ai/alcove only")
+            self.assertEqual(
+                calls[1],
+                f"api graphql -f query={enqueue_query} "
+                f"-F pr=PR_node_827 -F head={head}")
+            open(log, "w").close()
+            p = broker("unqueue", "827")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            calls = open(log).read().splitlines()
+            self.assertEqual(
+                calls[0],
+                "api repos/alcove-ai/alcove/pulls/827 --jq .node_id")
+            self.assertEqual(
+                calls[1],
+                f"api graphql -f query={dequeue_query} "
+                f"-F pr=PR_node_827")
+
+            # GitHub's own refusal comes through: a full 40-hex sha that
+            # is not the pull request's head fails at GitHub, not at the
+            # guard, so the stub exits with gh's status and says so.
+            p = broker("queue", "827", other_head)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("GitHub refused to enqueue", p.stderr)
+
+            # Refused by the guard, in both paths: a short sha, a full
+            # sha in upper case, a missing sha, a non-number pull
+            # request, another repository, a flag (jump has no command of
+            # its own) and extra arguments.
+            for argv in (
+                ["queue", "827", "90b1bc9f"],
+                ["queue", "827", "9" * 39],
+                ["queue", "827", head.upper()],
+                ["queue", "827"],
+                ["queue"],
+                ["queue", "827a", head],
+                ["unqueue", "827", "extra"],
+                ["unqueue"],
+                ["queue", "827", head, "-R", "pulp/hosted-agents"],
+                ["queue", "-R", "alcove-ai/alcove", "827", head],
+                ["unqueue", "-R", "alcove-ai/alcove", "827"],
+                ["queue", "827", head, "--jump"],
+                ["queue", "827", head, "extra"],
+                ["unqueue", "827", "827"],
+            ):
+                for broker_mode in ("", "1"):
+                    # In session mode a fake gh-file-args stands in front
+                    # of broker-client: nothing in this loop may reach
+                    # the forward.
+                    if broker_mode:
+                        envb = dict(env)
+                    else:
+                        fake_file_args = os.path.join(d, "gh-file-args")
+                        if not os.path.exists(fake_file_args):
+                            with open(fake_file_args, "w") as f2:
+                                f2.write("#!/bin/sh\necho passed-through\n")
+                            os.chmod(fake_file_args, 0o755)
+                        envb = dict(os.environ,
+                                    PATH=d + ":" + os.environ["PATH"])
+                    envb["BROKER_MODE"] = broker_mode
+                    p = subprocess.run([stub, *argv], capture_output=True,
+                                       text=True, env=envb, input="")
+                    self.assertEqual(
+                        p.returncode, 2,
+                        f"{argv} broker={broker_mode}: must refuse, "
+                        f"got {p.returncode} {p.stderr}")
+                    self.assertIn("bench 2026-12-26", p.stderr)
+
+            # A raw mutation never passes either, by the existing guard:
+            # the queue commands are the only route to these two.
+            for argv in (
+                ["graphql", "-f",
+                 "query=mutation { enqueuePullRequest(input:{}) "
+                 "{ clientMutationId } }"],
+                ["api", "graphql", "-f",
+                 "query=mutation { dequeuePullRequest(input:{}) "
+                 "{ clientMutationId } }"],
+            ):
+                p = broker(*argv)
+                self.assertEqual(p.returncode, 2,
+                                 f"{argv}: must refuse, got {p.stderr}")
+                self.assertIn("d7c9de7f", p.stderr)
 
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")

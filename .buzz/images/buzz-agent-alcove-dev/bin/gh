@@ -41,8 +41,10 @@
 # containing /issues must be under repos/alcove-ai/alcove-goals/. graphql,
 # both gh graphql and gh api graphql: mutations are refused, in argv and
 # in an @file, which the guard reads and scans; --input, which no scan
-# can read, is refused outright. No mutation is needed today, so the day
-# one is, name it in the guard here.
+# can read, is refused outright. The two the merge queue needs are named
+# as fixed commands instead of raw GraphQL: gh queue and gh unqueue
+# (Brian's Claude, bench 2026-12-26), which the wrapper builds itself,
+# for alcove-ai/alcove only; every other mutation stays refused.
 # gh pr comment and reads on alcove-ai/alcove still pass. gh-label-guard
 # keeps its tested trigger-label check unchanged as the backstop it was.
 #
@@ -222,6 +224,48 @@ gh_issue_write_guard() {
   return 0
 }
 
+# gh queue / gh unqueue (Brian's Claude, bench 2026-12-26): the merge
+# queue is the only way into main now, and no raw GraphQL is opened for
+# it, so the wrapper builds the only two mutations itself, for
+# alcove-ai/alcove only. queue takes a pull request number and the
+# exact 40-hex head sha, always sent as expectedHeadOid, so GitHub
+# itself refuses a head that has moved; unqueue takes only the number.
+# Nothing else passes: no flag, no -R, no extra argument, no query, so
+# nothing that could express a jump is forwarded either; jumping the
+# line is allowed only for the fix of a broken release and gets its own
+# change later. Everything GitHub refuses (a pull request that is not
+# there, a wrong head, a dequeue of what is not enqueued) fails at
+# GitHub and the caller sees that failure.
+gh_queue_guard() {
+  case "${1:-}" in
+    queue)
+      if [ "$#" -ne 3 ]; then
+        echo "gh: 'queue' takes exactly a pull request number and its full 40-hex head sha, in alcove-ai/alcove (Brian's Claude, bench 2026-12-26)" >&2
+        return 2
+      fi
+      ;;
+    unqueue)
+      if [ "$#" -ne 2 ]; then
+        echo "gh: 'unqueue' takes exactly a pull request number, in alcove-ai/alcove, and nothing else (Brian's Claude, bench 2026-12-26)" >&2
+        return 2
+      fi
+      ;;
+  esac
+  pr="${2:-}"
+  case "$pr" in ''|*[!0-9]*)
+    echo "gh: refusing '$1 $pr': the pull request must be a number (Brian's Claude, bench 2026-12-26)" >&2
+    return 2 ;;
+  esac
+  if [ "$1" = "queue" ]; then
+    sha="${3:-}"
+    if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "gh: refusing '$1 $pr $sha': the head sha must be the full 40 hex characters of the exact head being queued (Brian's Claude, bench 2026-12-26)" >&2
+      return 2
+    fi
+  fi
+  return 0
+}
+
 if [ -z "${BROKER_MODE:-}" ]; then
   # Session side: the guard reads the original arguments (the --input file
   # and any -F/--field @file value are session files it can read), then
@@ -229,6 +273,9 @@ if [ -z "${BROKER_MODE:-}" ]; then
   # execs broker-client; it never returns.
   gh_issue_write_guard "$@" || exit $?
   case "${1:-}" in
+    queue|unqueue)
+      gh_queue_guard "$@" || exit $?
+      ;;
     issue|pr|api|graphql)
       gh-label-guard "$@" || exit $?
       ;;
@@ -237,6 +284,49 @@ if [ -z "${BROKER_MODE:-}" ]; then
 fi
 
 # ---- broker side ----
+case "${1:-}" in
+  queue|unqueue)
+    # The merge-queue commands never reach the real gh, gh-file-args or
+    # the body guard: this branch validates the same arguments the
+    # session side validated (a direct broker call meets it here),
+    # sources the token the same way as the path below, resolves the
+    # pull request's node id in alcove-ai/alcove, and sends the one
+    # mutation the command names. GH_QUEUE_GH names the real gh for the
+    # tests, the same shape as gh-body-guard's GH_BODY_GUARD_GH; the
+    # default stays the absolute /usr/bin/gh, never a PATH lookup.
+    gh_queue_guard "$@" || exit $?
+    SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
+    if [ -n "${GH_TOKEN:-}" ]; then :
+    elif [ -s "$SEC/GH_TOKEN" ]; then export GH_TOKEN="$(cat "$SEC/GH_TOKEN")"
+    else echo "gh: no GH_TOKEN at $SEC/GH_TOKEN; GitHub calls have no credentials" >&2; exit 2
+    fi
+    export GH_HOST="${GH_HOST:-github.com}"
+    real_gh="${GH_QUEUE_GH:-/usr/bin/gh}"
+    pr="$2"
+    node_id="$("$real_gh" api "repos/alcove-ai/alcove/pulls/$pr" --jq .node_id)" || {
+      echo "gh: $1: cannot read pull request $pr in alcove-ai/alcove" >&2
+      exit 2
+    }
+    case "$node_id" in ''|*[!A-Za-z0-9_/+=]*)
+      echo "gh: $1: pull request $pr returned a malformed id" >&2
+      exit 2 ;;
+    esac
+    if [ "$1" = "queue" ]; then
+      "$real_gh" api graphql \
+        -f query='mutation($pr: ID!, $head: GitObjectID!) { enqueuePullRequest(input:{pullRequestId:$pr, expectedHeadOid:$head}) { clientMutationId } }' \
+        -F pr="$node_id" -F head="$3"
+      rc=$?
+      [ "$rc" -eq 0 ] || echo "gh: queue: GitHub refused to enqueue pull request $pr at $3" >&2
+      exit "$rc"
+    fi
+    "$real_gh" api graphql \
+      -f query='mutation($pr: ID!) { dequeuePullRequest(input:{id:$pr}) { clientMutationId } }' \
+      -F pr="$node_id"
+    rc=$?
+    [ "$rc" -eq 0 ] || echo "gh: unqueue: GitHub refused to dequeue pull request $pr" >&2
+    exit "$rc"
+    ;;
+esac
 # gh-file-args captures the forwarded stdin to the temp file it names in
 # tmp, refuses every file argument that is not that temp file, and sets
 # "$@" to the rewritten argv. It prints nothing on a refusal.
