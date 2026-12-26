@@ -529,7 +529,11 @@ class ForwardingTest(unittest.TestCase):
         # unqueue sends dequeuePullRequest with the id. The fake gh
         # refuses what GitHub refuses: a head that is not the pull
         # request's head fails the mutation, exactly as GitHub's
-        # expectedHeadOid check does.
+        # expectedHeadOid check does. The fake answers with the real
+        # node id of pull request 827, PR_kwDOR0K-ic8AAAABaOLTyg: the
+        # hyphen is in the part that names the repository, so it is in
+        # every real id, and a check that refused it would refuse every
+        # real pull request (Brian's Claude, bench 2026-12-26).
         stub = os.path.join(ALCOVE_BIN, "gh")
         head = "a" * 40
         other_head = "9" * 40
@@ -539,6 +543,7 @@ class ForwardingTest(unittest.TestCase):
         dequeue_query = ("mutation($pr: ID!) "
                          "{ dequeuePullRequest(input:{id:$pr}) "
                          "{ clientMutationId } }")
+        node_id = "PR_kwDOR0K-ic8AAAABaOLTyg"
         with tempfile.TemporaryDirectory() as d:
             log = os.path.join(d, "calls.log")
             fake = os.path.join(d, "gh")
@@ -550,7 +555,7 @@ class ForwardingTest(unittest.TestCase):
                     "#!/bin/sh\n"
                     f"printf '%s\\n' \"$*\" >> {log}\n"
                     "if [ \"$1\" = api ] && [ \"$2\" = repos/alcove-ai/alcove/pulls/827 ]; then\n"
-                    "  echo PR_node_827\n"
+                    f"  echo {node_id}\n"
                     "  exit 0\n"
                     "fi\n"
                     "if [ \"$1\" = api ] && [ \"$2\" = graphql ]; then\n"
@@ -562,11 +567,11 @@ class ForwardingTest(unittest.TestCase):
                     "      head=*) sha=${a#head=} ;;\n"
                     "    esac\n"
                     "  done\n"
-                    f"  if [ \"$query\" = '{enqueue_query}' ] && [ \"$pr\" = PR_node_827 ] && [ \"$sha\" = '{head}' ]; then\n"
+                    f"  if [ \"$query\" = '{enqueue_query}' ] && [ \"$pr\" = '{node_id}' ] && [ \"$sha\" = '{head}' ]; then\n"
                     "    printf '{{\"data\":{{}}}}\\n'\n"
                     "    exit 0\n"
                     "  fi\n"
-                    f"  if [ \"$query\" = '{dequeue_query}' ] && [ \"$pr\" = PR_node_827 ] && [ -z \"$sha\" ]; then\n"
+                    f"  if [ \"$query\" = '{dequeue_query}' ] && [ \"$pr\" = '{node_id}' ] && [ -z \"$sha\" ]; then\n"
                     "    printf '{{\"data\":{{}}}}\\n'\n"
                     "    exit 0\n"
                     "  fi\n"
@@ -593,7 +598,8 @@ class ForwardingTest(unittest.TestCase):
             self.assertEqual(
                 calls[1],
                 f"api graphql -f query={enqueue_query} "
-                f"-F pr=PR_node_827 -F head={head}")
+                f"-f pr={node_id} -f head={head}",
+                "pr and head go as text, never typed by -F")
             open(log, "w").close()
             p = broker("unqueue", "827")
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -604,7 +610,31 @@ class ForwardingTest(unittest.TestCase):
             self.assertEqual(
                 calls[1],
                 f"api graphql -f query={dequeue_query} "
-                f"-F pr=PR_node_827")
+                f"-f pr={node_id}")
+
+            # The session side forwards a good queue and a good unqueue
+            # unchanged: the guards pass and gh-file-args session
+            # receives the argv exactly as the caller typed it
+            # (Brian's Claude, bench 2026-12-26: only refusals were
+            # tested there before).
+            session_log = os.path.join(d, "session.log")
+            session_fake = os.path.join(d, "gh-file-args-session")
+            with open(session_fake, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"printf '%s\\n' \"$*\" >> {session_log}\n")
+            os.chmod(session_fake, 0o755)
+            session_dir = os.path.join(d, "session-bin")
+            os.makedirs(session_dir, exist_ok=True)
+            os.symlink(session_fake, os.path.join(session_dir, "gh-file-args"))
+            env_session = dict(os.environ,
+                               PATH=session_dir + ":" + os.environ["PATH"])
+            for argv in (["queue", "827", head], ["unqueue", "827"]):
+                p = subprocess.run([stub, *argv], capture_output=True,
+                                   text=True, env=env_session, input="")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                forwarded = open(session_log).read().splitlines()[-1].split(" ")
+                self.assertEqual(forwarded, ["session", *argv],
+                                 f"{argv}: forwarded unchanged")
 
             # GitHub's own refusal comes through: a full 40-hex sha that
             # is not the pull request's head fails at GitHub, not at the

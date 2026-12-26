@@ -230,6 +230,9 @@ gh_issue_write_guard() {
 # alcove-ai/alcove only. queue takes a pull request number and the
 # exact 40-hex head sha, always sent as expectedHeadOid, so GitHub
 # itself refuses a head that has moved; unqueue takes only the number.
+# The id and the head go with -f, never -F: -F converts values (numbers,
+# true, false, @file), and these two must always travel as text
+# (Brian's Claude, bench 2026-12-26).
 # Nothing else passes: no flag, no -R, no extra argument, no query, so
 # nothing that could express a jump is forwarded either; jumping the
 # line is allowed only for the fix of a broken release and gets its own
@@ -307,21 +310,25 @@ case "${1:-}" in
       echo "gh: $1: cannot read pull request $pr in alcove-ai/alcove" >&2
       exit 2
     }
-    case "$node_id" in ''|*[!A-Za-z0-9_/+=]*)
+    # The hyphen is allowed: GitHub's node ids carry one, in the part
+    # that names the repository (PR_kwDOR0K-ic8AAAABaOLTyg is a real
+    # one), so without it every real pull request reads as malformed
+    # (Brian's Claude, bench 2026-12-26).
+    case "$node_id" in ''|*[!A-Za-z0-9_/+=-]*)
       echo "gh: $1: pull request $pr returned a malformed id" >&2
       exit 2 ;;
     esac
     if [ "$1" = "queue" ]; then
       "$real_gh" api graphql \
         -f query='mutation($pr: ID!, $head: GitObjectID!) { enqueuePullRequest(input:{pullRequestId:$pr, expectedHeadOid:$head}) { clientMutationId } }' \
-        -F pr="$node_id" -F head="$3"
+        -f pr="$node_id" -f head="$3"
       rc=$?
       [ "$rc" -eq 0 ] || echo "gh: queue: GitHub refused to enqueue pull request $pr at $3" >&2
       exit "$rc"
     fi
     "$real_gh" api graphql \
       -f query='mutation($pr: ID!) { dequeuePullRequest(input:{id:$pr}) { clientMutationId } }' \
-      -F pr="$node_id"
+      -f pr="$node_id"
     rc=$?
     [ "$rc" -eq 0 ] || echo "gh: unqueue: GitHub refused to dequeue pull request $pr" >&2
     exit "$rc"
