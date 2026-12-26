@@ -68,6 +68,13 @@ hold_production: true
 # staging status text, deciding nothing. decide: a failed work check stops
 # the release like a red health check. Flipping report to decide is a
 # reviewed pull request. Default: report.
+#
+# The work checks need a test login (staging_test_username /
+# staging_test_password, internal keys, not this file). Order: the promoter
+# version running before this one refuses any internal key it does not know,
+# so those two keys go into the Vault entry only after this version is live.
+# Until then they are absent, and the suite reports its work checks as not
+# run (a visible SKIP beside the health decision).
 suite_mode: report
 
 # A hold set by a production failure never lifts by itself: staging was green

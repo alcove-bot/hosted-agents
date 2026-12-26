@@ -41,7 +41,11 @@ type Config struct {
 	// the suite signs in as. Optional: while they are empty the suite
 	// skips its work checks (a visible SKIP in the suite output and the
 	// staging status text), so releases keep flowing in the window before
-	// the credential lands. They point at the staging install only and can
+	// the credential lands. Order matters: the promoter version running
+	// before this one refuses any internal key it does not know, so the
+	// two keys go into the Vault entry only after this version is live;
+	// until then the pod runs on the four old keys and reports the work
+	// checks as not run. They point at the staging install only and can
 	// move nothing on production.
 	SuiteTestUser string
 	SuiteTestPass string
@@ -111,6 +115,12 @@ var internalKeys = map[string]bool{
 // URLs, and the staging test login the suite signs in with. The login is an
 // ordinary non-admin staging user; the merge-bot pod mounts the same Vault
 // entry and so holds it too, which is inside our own trust boundary.
+//
+// The two login keys are optional on purpose: the promoter version running
+// before this one refuses any internal key it does not know, so the Vault
+// entry keeps exactly the four old keys until this version is live, and the
+// loader must start and work with them absent. In that state the suite
+// reports its work checks as not run and releases flow on health alone.
 func LoadEnvConfig() (Config, error) {
 	cfg := defaultConfig()
 	pub, internal := os.Getenv("PROMOTER_CONFIG"), os.Getenv("PROMOTER_INTERNAL")

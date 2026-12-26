@@ -292,6 +292,26 @@ spec:
 
 // --- the staging suite's login and mode ---
 
+// The four old keys alone start and run the promoter: the promoter version
+// running before this one refuses any internal key it does not know, so the
+// Vault entry keeps exactly these four until this version is live. In that
+// state the login is empty and the suite reports its work checks as not run.
+func TestLoadEnvConfigFourOldKeysRunThePromoter(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteTestUser != "" || cfg.SuiteTestPass != "" {
+		t.Fatalf("with only the four old keys the suite login must be empty, got %q/%q",
+			cfg.SuiteTestUser, cfg.SuiteTestPass)
+	}
+	if cfg.SuiteMode != "report" {
+		t.Fatalf("suite_mode must default to report, got %q", cfg.SuiteMode)
+	}
+}
+
 // The six internal keys load; the staging test login rides the same
 // single-key Secret mount as the install keys.
 func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {

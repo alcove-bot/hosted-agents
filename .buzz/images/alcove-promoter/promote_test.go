@@ -2613,6 +2613,73 @@ func TestSuiteRunnerPassesOnlySuiteEnv(t *testing.T) {
 	}
 }
 
+// The suite runs in both secret states, and each reports its own result:
+// with only the four old internal keys the login is empty, the suite skips
+// its work checks and its REPORT summary says so (readable in the staging
+// status text), while the release still goes green on health alone; with the
+// six keys the login is passed and the work checks run. The script mimics
+// the real run.sh skip branch so the promoter side of the contract is held:
+// the two states differ only in what the Secret mount provides.
+func TestSuiteRunnerBothSecretStates(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+[ -n "$ALCOVE_TARGET_URL" ] || exit 1
+echo "PASS: healthy on $ALCOVE_EXPECTED_VERSION"
+if [ -z "$ALCOVE_STAGING_TEST_USERNAME" ] || [ -z "$ALCOVE_STAGING_TEST_PASSWORD" ]; then
+  echo "REPORT: SKIP work-checks: no test login configured; only health and version ran"
+  echo "REPORT: staging-work checks: 0 passed, 0 failed, 1 skipped"
+  exit 0
+fi
+echo "REPORT: PASS sign-in: signed in as $ALCOVE_STAGING_TEST_USERNAME"
+echo "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
+`
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	runner := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute, Mode: "report"}
+
+	// Four old keys: empty login, work checks reported as not run, release green.
+	out, err := runner.Run("v0.1.0", "https://stage.example")
+	if err != nil {
+		t.Fatalf("with the four old keys the suite must pass: %v", err)
+	}
+	if !strings.Contains(out, "staging-work checks: 0 passed, 0 failed, 1 skipped") {
+		t.Fatalf("the four-key state must report the work checks as skipped, output:\n%s", out)
+	}
+	desc := stagingGreenDescription("0.1.0", out)
+	if !strings.Contains(desc, "1 skipped") {
+		t.Fatalf("the skip must ride the staging status text, got %q", desc)
+	}
+
+	// Six keys: the login is passed and the work checks run.
+	runner.TestUser, runner.TestPass = "suite", "s3cret"
+	out, err = runner.Run("v0.1.0", "https://stage.example")
+	if err != nil {
+		t.Fatalf("with the six keys the suite must pass: %v", err)
+	}
+	if !strings.Contains(out, "sign-in: signed in as suite") ||
+		!strings.Contains(out, "staging-work checks: 6 passed, 0 failed, 0 skipped") {
+		t.Fatalf("the six-key state must run the work checks, output:\n%s", out)
+	}
+}
+
 // The suite's REPORT summary line rides the staging status text, so the
 // work checks' results are readable beside the decision while they still
 // decide nothing; without it the status is the old plain text.
@@ -2622,6 +2689,11 @@ func TestStagingGreenDescription(t *testing.T) {
 	want := "staging green on 9.9.9; REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The four-key state's summary (work checks not run) rides the same way.
+	skipOut := "PASS: healthy on 9.9.9\nREPORT: SKIP work-checks: no test login configured\nREPORT: staging-work checks: 0 passed, 0 failed, 1 skipped\n"
+	if got := stagingGreenDescription("9.9.9", skipOut); !strings.Contains(got, "1 skipped") {
+		t.Fatalf("the skipped summary must ride the status text, got %q", got)
 	}
 	if got := stagingGreenDescription("9.9.9", "PASS: healthy on 9.9.9"); got != "staging green on 9.9.9" {
 		t.Fatalf("output without a REPORT line must give the plain text, got %q", got)

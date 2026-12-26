@@ -33,9 +33,13 @@
 #   refuses any other key there and refuses those six in the public part.
 #   The merge-bot pod mounts the same Vault entry and so holds the staging
 #   login too: that is inside our own trust boundary and accepted. No new
-#   namespace Secret, so no AppSRE review. While the version bump has not
-#   landed the two keys are simply empty and the suite skips its work
-#   checks (a visible SKIP in the suite output and the staging status).
+#   namespace Secret, so no AppSRE review. Order: the promoter version
+#   running before this one refuses any internal key it does not know, so
+#   the version bump lands only after this promoter is live. Until then
+#   the pod runs on the four old keys, the two keys are simply empty, and
+#   the suite reports its work checks as not run (a visible SKIP in the
+#   suite output and the staging status) while releases flow on health
+#   alone. Tests hold both states.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -107,7 +111,8 @@ spec:
         # The internal config, exactly six keys (see the header). Written to
         # Vault by Brian's Claude as a version bump on the existing
         # agent-merge-bot-rh entry, so the app-interface sync is
-        # self-service.
+        # self-service — but only after this promoter version is live: the
+        # running one refuses the two new keys and would crash-loop on them.
         - name: PROMOTER_INTERNAL
           valueFrom:
             secretKeyRef:
