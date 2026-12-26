@@ -7,9 +7,9 @@ Status: design posted for review.
 
 alcove-dev, the developer agent for github.com/alcove-ai/alcove. It owns all
 changes to Alcove: PRs and merges on the repo, releases (tag push), and
-promotion of released images to staging. No production environment exists;
-staging (crcs02ue1.pulp-stage and pulp-stage.hcmais01ue1) is the only
-deployment, and a regression gets fixed forward with more fixes.
+promotion of released images to staging and then to production. There are two
+installs: staging is CRC (crcs02ue1) and production is HCM (hcmais01ue1), and
+a regression on either gets fixed forward with more fixes.
 
 Identity: RH relay agent owned by cos-rh, modeled on experiments-rh
 (.buzz/agents/experiments-rh/ as the template). Home channel #alcove-bench.
@@ -36,7 +36,7 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
   https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/220277
   (0.63.1) and .../218468 (0.62.1).
 - The OpenShift template deploys from ref: main, not the release tag. A merged
-  template change reaches staging on the next deploy regardless of image
+  template change reaches each install on its next deploy regardless of image
   version, and conversely an image bump does not pick up template changes
   unless something redeploys. alcove-dev must call this out in every
   promotion MR and in its release notes to the team.
@@ -71,11 +71,12 @@ Approver set: Brian, Dennis, Decko, plus Brian's Claude speaking for Brian.
    exist, then promote.
 3. Promotion: the app-interface MR as described, /lgtm self-service, babysit
    to merge, verify staging picked up the new images through the promoter
-   and its checks (oc-ro cannot read the staging install).
-4. Fix forward: staging regressions get fixed with more fixes, no rollbacks
-   to older tags unless an approver asks.
-5. Out of scope: production (there is none), anything outside alcove-ai/
-   alcove and its app-interface deploy file.
+   and its checks (oc-ro cannot read the staging install). Production
+   follows only on green and only while production is not held.
+4. Fix forward: staging or production regressions get fixed with more fixes,
+   no rollbacks to older tags unless an approver asks.
+5. Out of scope: anything outside alcove-ai/alcove and its app-interface
+   deploy file beyond the promotion image bumps.
 
 ### Release gate (proves images build before tagging)
 
@@ -94,9 +95,11 @@ cut an x.1 after re-running the gate.
 
 - GitHub (updated 2026-12-22, Brian's Claude's audit): the GitHub identity
   is alcove-bot, not hosted-pulp-bot (Vault version 2 replaced GH_TOKEN with
-  alcove-bot's own classic token, note buzz-alcove-dev). It has write (push)
-  on alcove-ai/alcove and admin there, and the "Protect main" ruleset
-  requires 0 approvals, so merge and v* tag push both work. ghcr pushes come
+  alcove-bot's own classic token, note buzz-alcove-dev). It has write (push,
+  not admin) on alcove-ai/alcove and alcove-ai/alcove-goals; it is an outside
+  collaborator, no longer an organization member, and the "Protect main" ruleset
+  requires 0 approvals but does require code owner review, so merge works only
+  when the change's code owner has reviewed, and v* tag push works. ghcr pushes come
   from GITHUB_TOKEN in Actions. PulpBot keeps hosted-pulp-bot; the two
   identities are separate from Vault version 2 on.
 - GitLab (updated 2026-12-22): the promotion MR goes from the hosted-pulp
@@ -108,21 +111,21 @@ cut an x.1 after re-running the gate.
 - Registry: an image tag buzz-agent-alcove-dev-v0.1.0 pushed by whichever RH
   identity holds registry push access (same open ask as PulpBot's image
   job).
-- Staging verification: Alcove runs in pulp-stage on hcmais01ue1, and the
+- Production verification: Alcove runs in pulp-stage on hcmais01ue1, and the
   !224109 read-only tokens cover the four Pulp namespaces only. Approved
   (Brian's Claude, 2026-12-22): a pulp-agents-readonly ServiceAccount for
   pulp-stage.hcmais01ue1 added the same way !224109 did, mounted optional
   into the broker with an oc-ro wrapper (get/list/watch, no secrets; the
   wrapper's cluster name is pulp-stage-rosa). The app-interface MR is
   !224826 via PulpBot, folded with the Secret version bump.
-- Alcove admin on staging: an admin account "alcove-dev" on the staging
+- Alcove admin on production: an admin account "alcove-dev" on the production
   Bridge (hcmais01ue1) with an admin API token, in Vault as ALCOVE_TOKEN,
   ALCOVE_USER and ALCOVE_URL since version 3 (2026-12-22, staff 7ab6f3b7;
   personal apat_ tokens go as Basic auth user:token, never Bearer). Reached
   through an `alcove` CLI broker wrapper in BROKER_TOOLS: the token is held
-  by the broker sidecar, never the session container, pinned to the staging
+  by the broker sidecar, never the session container, pinned to the production
   Bridge. alcove-dev owns and maintains the Alcove CLI as well as the
-  server, and uses it as an admin on staging.
+  server, and uses it as an admin on production.
 - Dev environment (see below) may need cluster resources: an ask once the
   shape is decided.
 
