@@ -939,6 +939,9 @@ type fakeSuite struct {
 	mu    sync.Mutex
 	Calls int
 	Err   error
+	// Out is the suite output returned to the promoter; the status text
+	// reads its REPORT summary line.
+	Out string
 	// Tags the suite ran against, in order.
 	Tags []string
 	// TargetURLs the suite was given, in order; asserted to be install
@@ -946,16 +949,16 @@ type fakeSuite struct {
 	TargetURLs []string
 }
 
-func (s *fakeSuite) Run(tag, targetURL string) error {
+func (s *fakeSuite) Run(tag, targetURL string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.Contains(targetURL, "/api/v1/health") {
-		return fmt.Errorf("suite got a health URL %q, not an install base URL", targetURL)
+		return "", fmt.Errorf("suite got a health URL %q, not an install base URL", targetURL)
 	}
 	s.Calls++
 	s.Tags = append(s.Tags, tag)
 	s.TargetURLs = append(s.TargetURLs, targetURL)
-	return s.Err
+	return s.Out, s.Err
 }
 
 // --- a whole fake stack ---

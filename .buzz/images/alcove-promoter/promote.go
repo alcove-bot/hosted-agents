@@ -617,11 +617,15 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	}
 
 	// --- wait for staging to run the new version ---
+	// suiteOut carries the suite's output out of both branches so the
+	// staging status text can include its REPORT summary line.
+	suiteOut := ""
 	if p.rehearsing {
 		if h, ok, herr := p.Staging.CheckVersion(tag); herr != nil || !ok {
 			p.logf("ASSUMED: staging would come up on %s (it reports %+v now)", tag, h)
 			p.logf("ASSUMED: staging suite green on %s", tag)
-		} else if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+		} else if out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+			p.logf("staging suite output:\n%s", out)
 			// In rehearsal only, a release older than the staging suite
 			// cannot run it; the assumption is printed and the pass goes
 			// on. A real promotion still fails on it below.
@@ -662,14 +666,34 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		}
 		// --- the staging suite. Runs once per release; a restart before it
 		// passed runs it, a restart after does not. ---
-		if err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL))
+		suiteOut = out
+		if strings.TrimSpace(out) != "" {
+			p.logf("staging suite output:\n%s", out)
+		}
+		if err != nil {
 			return p.stop(rel, "suite_failed", err.Error())
 		}
 	}
 	p.GH.PostStatus(rel.Sha, "alcove-promoter/staging", "success",
-		"staging green on "+trimV(tag))
+		stagingGreenDescription(trimV(tag), suiteOut))
 	p.setPhase(tag, PhaseStagingGreen, "")
 	return nil
+}
+
+// stagingGreenDescription carries the suite's REPORT summary line into the
+// staging status text. While suite_mode is report the work checks decide
+// nothing, but their result must still be visible here, beside the decision,
+// so two passing releases in a row can be read off the statuses before the
+// flip to decide.
+func stagingGreenDescription(version, suiteOut string) string {
+	for _, line := range strings.Split(suiteOut, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "REPORT: staging-work checks: ") {
+			return "staging green on " + version + "; " + line
+		}
+	}
+	return "staging green on " + version
 }
 
 func (p *Promoter) promoteProduction(rel Release) error {

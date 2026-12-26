@@ -32,6 +32,19 @@ type Config struct {
 
 	// Suite
 	SuiteCommand string // run with ALCOVE_TARGET_URL, ALCOVE_EXPECTED_VERSION, cwd = cloned repo at the tag
+	// SuiteMode is report or decide: whether the suite's work checks
+	// (sign-in, task, cleanup) decide a release or only report beside the
+	// health decision. It lives in the public part on purpose: flipping it
+	// to decide is a reviewed pull request, not a Vault write.
+	SuiteMode string
+	// SuiteTestUser and SuiteTestPass are the ordinary staging test user
+	// the suite signs in as. Optional: while they are empty the suite
+	// skips its work checks (a visible SKIP in the suite output and the
+	// staging status text), so releases keep flowing in the window before
+	// the credential lands. They point at the staging install only and can
+	// move nothing on production.
+	SuiteTestUser string
+	SuiteTestPass string
 
 	// Behavior
 	StateFile          string
@@ -85,14 +98,19 @@ var internalKeys = map[string]bool{
 	"production_namespace":  true,
 	"staging_health_url":    true,
 	"production_health_url": true,
+	"staging_test_username": true,
+	"staging_test_password": true,
 }
 
 // LoadEnvConfig reads the split configuration: PROMOTER_CONFIG holds the
 // public part straight from the deployment manifest (one reviewed pull
-// request, one pod restart), PROMOTER_INTERNAL the four install keys from a
-// single-key Secret mount. The loader refuses the four in the public part
+// request, one pod restart), PROMOTER_INTERNAL the six install keys from a
+// single-key Secret mount. The loader refuses the six in the public part
 // and anything else in the internal part, so neither side can quietly grow
-// the other's keys.
+// the other's keys. The six are exactly: the two namespaces, the two health
+// URLs, and the staging test login the suite signs in with. The login is an
+// ordinary non-admin staging user; the merge-bot pod mounts the same Vault
+// entry and so holds it too, which is inside our own trust boundary.
 func LoadEnvConfig() (Config, error) {
 	cfg := defaultConfig()
 	pub, internal := os.Getenv("PROMOTER_CONFIG"), os.Getenv("PROMOTER_INTERNAL")
@@ -175,6 +193,15 @@ func parseConfig(cfg *Config, source, data string, allowed func(string) bool) er
 			cfg.ProductionHealthURL = val
 		case "suite_command":
 			cfg.SuiteCommand = val
+		case "suite_mode":
+			if val != "report" && val != "decide" {
+				return fmt.Errorf("config %s:%d: suite_mode must be report or decide, got %q", source, i+1, val)
+			}
+			cfg.SuiteMode = val
+		case "staging_test_username":
+			cfg.SuiteTestUser = val
+		case "staging_test_password":
+			cfg.SuiteTestPass = val
 		case "state_file":
 			cfg.StateFile = val
 		case "poll_interval":
@@ -251,6 +278,9 @@ func validateConfig(cfg Config, source string) (Config, error) {
 	// release run timeout instead of taking the literal zero.
 	if cfg.HealthTimeout == 0 {
 		cfg.HealthTimeout = 60 * time.Minute
+	}
+	if cfg.SuiteMode == "" {
+		cfg.SuiteMode = "report"
 	}
 	return cfg, nil
 }

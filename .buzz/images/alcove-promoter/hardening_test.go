@@ -289,3 +289,75 @@ spec:
 		})
 	}
 }
+
+// --- the staging suite's login and mode ---
+
+// The six internal keys load; the staging test login rides the same
+// single-key Secret mount as the install keys.
+func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
+		"staging_test_username: suite\n"+
+		"staging_test_password: s3cret\n")
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteTestUser != "suite" || cfg.SuiteTestPass != "s3cret" {
+		t.Fatalf("suite login wrong: %q/%q", cfg.SuiteTestUser, cfg.SuiteTestPass)
+	}
+	if cfg.SuiteMode != "report" {
+		t.Fatalf("suite_mode must default to report, got %q", cfg.SuiteMode)
+	}
+}
+
+// A seventh key in the internal part: refused. The internal part holds
+// exactly the six keys and can never quietly grow anything else.
+func TestLoadEnvConfigRefusesSeventhInternalKey(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
+		"staging_test_username: suite\n"+
+		"staging_test_password: s3cret\n"+
+		"staging_test_token: nope\n")
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "staging_test_token") {
+		t.Fatalf("the internal part must refuse a seventh key: %v", err)
+	}
+}
+
+// The test login is internal, so the reviewed public part must refuse it:
+// a password never sits in a pull request.
+func TestLoadEnvConfigRefusesSuiteLoginInPublic(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"staging_test_password: s3cret\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "staging_test_password") {
+		t.Fatalf("the public part must refuse the test password: %v", err)
+	}
+}
+
+// suite_mode lives in the reviewed public part, must validate, and must be
+// refused in the internal part: flipping the work checks to decide is a
+// reviewed pull request, never a Vault write.
+func TestLoadEnvConfigSuiteMode(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_mode: decide\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteMode != "decide" {
+		t.Fatalf("suite_mode wrong: %q", cfg.SuiteMode)
+	}
+
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_mode: banana\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_mode") {
+		t.Fatalf("suite_mode must validate: %v", err)
+	}
+
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"suite_mode: decide\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_mode") {
+		t.Fatalf("the internal part must refuse suite_mode: %v", err)
+	}
+}

@@ -161,7 +161,7 @@ func TestSuiteRunnerReportsMissingSuiteFile(t *testing.T) {
 	run("tag", "v0.1.0")
 
 	s := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
-	err := s.Run("v0.1.0", "http://example.invalid")
+	_, err := s.Run("v0.1.0", "http://example.invalid")
 	if !errors.Is(err, errSuiteMissing) {
 		t.Fatalf("want errSuiteMissing, got %v", err)
 	}
@@ -176,7 +176,7 @@ func TestSuiteRunnerReportsMissingSuiteFile(t *testing.T) {
 	run("commit", "-qm", "add suite")
 	run("tag", "-f", "v0.1.0")
 	s2 := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
-	if err := s2.Run("v0.1.0", "http://example.invalid"); err != nil {
+	if _, err := s2.Run("v0.1.0", "http://example.invalid"); err != nil {
 		t.Fatalf("suite with the file present must run: %v", err)
 	}
 }
@@ -2551,5 +2551,79 @@ func TestLineStatusRefreshedDuringStagingWait(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the new head must carry the open line status, got %v on %v", statuses, shas)
+	}
+}
+
+// The suite receives its mode and its own login, and nothing else from the
+// promoter's environment: the promoter's tokens must never reach the suite.
+func TestSuiteRunnerPassesOnlySuiteEnv(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The suite script prints its environment; the test asserts on it.
+	script := "#!/bin/sh\nenv\n"
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	t.Setenv("GITLAB_TOKEN", "promoter-gitlab-token")
+	t.Setenv("GH_TOKEN", "promoter-github-token")
+	t.Setenv("PROMOTER_INTERNAL", "promoter-internal-config")
+	s := SuiteRunner{
+		RepoURL:  "file://" + repo,
+		Command:  "./staging-tests/run.sh",
+		Timeout:  time.Minute,
+		Mode:     "report",
+		TestUser: "suite",
+		TestPass: "s3cret",
+	}
+	out, err := s.Run("v0.1.0", "https://stage.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ALCOVE_TARGET_URL=https://stage.example",
+		"ALCOVE_EXPECTED_VERSION=0.1.0",
+		"ALCOVE_SUITE_MODE=report",
+		"ALCOVE_STAGING_TEST_USERNAME=suite",
+		"ALCOVE_STAGING_TEST_PASSWORD=s3cret",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("suite env must contain %s; output:\n%s", want, out)
+		}
+	}
+	for _, banned := range []string{"GITLAB_TOKEN", "GH_TOKEN", "PROMOTER_INTERNAL", "promoter-gitlab-token"} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("suite env must not contain %s; output:\n%s", banned, out)
+		}
+	}
+}
+
+// The suite's REPORT summary line rides the staging status text, so the
+// work checks' results are readable beside the decision while they still
+// decide nothing; without it the status is the old plain text.
+func TestStagingGreenDescription(t *testing.T) {
+	out := "PASS: healthy on 9.9.9\nREPORT: PASS sign-in: ok\nREPORT: staging-work checks: 6 passed, 0 failed, 0 skipped\n"
+	got := stagingGreenDescription("9.9.9", out)
+	want := "staging green on 9.9.9; REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := stagingGreenDescription("9.9.9", "PASS: healthy on 9.9.9"); got != "staging green on 9.9.9" {
+		t.Fatalf("output without a REPORT line must give the plain text, got %q", got)
 	}
 }
