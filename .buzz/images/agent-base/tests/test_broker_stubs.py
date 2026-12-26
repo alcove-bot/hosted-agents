@@ -57,6 +57,28 @@ def wrapper(image, name):
         return f.read(), path
 
 
+def write_pass_through_gh_file_args(path):
+    """A real stand-in for gh-file-args on the test PATH.
+
+    The stub sources whatever `gh-file-args broker "$@"` prints, so an
+    echo would be run as a command ("...: command not found") instead of
+    rewriting the argv. This one prints exactly what the real helper
+    prints when nothing was captured from stdin: tmp= and set -- with
+    every argument shell-quoted, so "$@" reaches the guard unchanged
+    (cos-rh review of PR 190, 2026-12-26).
+    """
+    with open(path, "w") as f:
+        f.write(
+            "#!/usr/bin/env python3\n"
+            "import shlex, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] in ('broker', 'session', 'glab-broker', 'glab-session'):\n"
+            "    args = args[1:]\n"
+            "print('tmp=')\n"
+            "print('set -- ' + ' '.join(shlex.quote(a) for a in args))\n")
+    os.chmod(path, 0o755)
+
+
 class ForwardingTest(unittest.TestCase):
     def check(self, image, name, stdio=False):
         src, path = wrapper(image, name)
@@ -618,9 +640,7 @@ class ForwardingTest(unittest.TestCase):
                     # shim, so a refusal is always a guard's.
                     fake_file_args = os.path.join(d, "gh-file-args")
                     if not os.path.exists(fake_file_args):
-                        with open(fake_file_args, "w") as f2:
-                            f2.write("#!/bin/sh\necho passed-through\n")
-                        os.chmod(fake_file_args, 0o755)
+                        write_pass_through_gh_file_args(fake_file_args)
                     if broker_mode:
                         envb = dict(env,
                                     PATH=d + ":" + os.environ["PATH"])
@@ -637,9 +657,14 @@ class ForwardingTest(unittest.TestCase):
                     self.assertIn("bench 2026-12-26", p.stderr)
 
             # A raw mutation never passes either, by the existing guard:
-            # the queue commands are the only route to these two. The
-            # env carries the same PATH shims as the loop above, so the
-            # broker-mode refusal is the guard's, not a missing helper.
+            # the queue commands are the only route to these two. In
+            # broker mode the call reaches gh-file-args broker before
+            # gh_issue_write_guard (bin/gh), so a real stand-in sits on
+            # PATH: it prints the pass-through snippet the stub sources
+            # (tmp= and set -- with the argv shell-quoted), the same
+            # shape the real helper prints when nothing was captured.
+            # The refusal is then the guard's own, with nothing else on
+            # stderr.
             for argv in (
                 ["graphql", "-f",
                  "query=mutation { enqueuePullRequest(input:{}) "
@@ -650,9 +675,7 @@ class ForwardingTest(unittest.TestCase):
             ):
                 fake_file_args = os.path.join(d, "gh-file-args")
                 if not os.path.exists(fake_file_args):
-                    with open(fake_file_args, "w") as f2:
-                        f2.write("#!/bin/sh\necho passed-through\n")
-                    os.chmod(fake_file_args, 0o755)
+                    write_pass_through_gh_file_args(fake_file_args)
                 for broker_mode in ("", "1"):
                     envb = dict(env,
                                 PATH=d + ":" + os.environ["PATH"])
@@ -662,6 +685,9 @@ class ForwardingTest(unittest.TestCase):
                     self.assertEqual(p.returncode, 2,
                                      f"{argv}: must refuse, got {p.stderr}")
                     self.assertIn("d7c9de7f", p.stderr)
+                    self.assertNotIn("command not found", p.stderr,
+                                      f"{argv} broker={broker_mode}: the "
+                                      "shim must not be the refusal")
 
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")
