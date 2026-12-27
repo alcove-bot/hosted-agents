@@ -95,7 +95,13 @@ if [ "$al_cred" = yes ]; then
     al_reach="reachable (HTTP $code from the Bridge)"
   fi
   if command -v alcove >/dev/null; then
-    if out="$(timeout 30 alcove list --output json 2>&1)"; then
+    # 45 s, past the CLI's own 30 s request budget, so the CLI's error text
+    # lands in $out instead of being killed mid print by an outer timeout of
+    # the same size (2026-12-27: the row's timeout 30 raced the CLI's own 30 s
+    # timeout and lost the error, so the table said "failed: " with nothing
+    # after it).
+    out="$(timeout 45 alcove list --output json 2>&1)"; rc=$?
+    if [ "$rc" = 0 ]; then
       # Only a readable JSON answer is a pass (staff ef6d3a00, fault 3): any
       # other answer, a login page included, is unknown. The CLI prints a
       # sessions object, so an empty session list still passes: the read
@@ -107,7 +113,14 @@ if [ "$al_cred" = yes ]; then
         al_proof="unknown: alcove list answered but not with a readable session list: $(printf '%s' "$out" | tail -1)"
       fi
     else
-      al_proof="alcove list failed: $(printf '%s' "$out" | tail -1)"
+      # The exit code is printed with the failure, and empty output says so:
+      # a killed hang must never read as a bare "failed: " again. 124 is
+      # timeout(1) itself; the CLI's own errors arrive as text.
+      if [ -n "$out" ]; then
+        al_proof="alcove list failed (exit $rc): $(printf '%s' "$out" | tail -1)"
+      else
+        al_proof="alcove list failed (exit $rc): no output at all"
+      fi
     fi
   else
     al_proof="skipped: no alcove CLI"

@@ -3712,5 +3712,53 @@ class GoalConfirmTest(unittest.TestCase):
             self.assertEqual(rec.group("author"), ev_c2["pubkey"][:8])
 
 
+class ReachSelftestRowTest(unittest.TestCase):
+    # The alcove row's failure line must carry the exit code and say plainly
+    # when the CLI produced nothing. On 2026-12-27 the CLI hung on a dead
+    # router address and the row's outer timeout killed it before its own
+    # error printed, so the table read "alcove list failed: " with nothing
+    # after it (Brian's Claude, bench 115eee39). Without the exit code in the
+    # row an empty failure never says anything again.
+    def test_alcove_row_failure_prints_exit_code_and_empty_output(self):
+        sec = tempfile.mkdtemp(prefix="selftest-sec-")
+        self.addCleanup(shutil.rmtree, sec, ignore_errors=True)
+        for name in ("ALCOVE_URL", "ALCOVE_USER", "ALCOVE_TOKEN"):
+            with open(os.path.join(sec, name), "w") as f:
+                f.write("x\n")
+
+        stubs = tempfile.mkdtemp(prefix="selftest-path-")
+        self.addCleanup(shutil.rmtree, stubs, ignore_errors=True)
+
+        def stub(name, body):
+            path = os.path.join(stubs, name)
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+
+        # A CLI that hangs, prints nothing, and ends as timeout(1) leaves a
+        # killed child: exit 124 with no output. That is the shape of the
+        # live incident, reached here in ~1 s instead of 45 so the test stays
+        # fast; the row only sees the exit code and the streams, which this
+        # reproduces exactly.
+        stub("alcove", "#!/bin/sh\nsleep 1\nexit 124\n")
+        # http_code runs curl for the reach column; any 200 answer will do.
+        stub("curl", "#!/bin/sh\nprintf '200\\n'\n")
+
+        scrubbed = {k: v for k, v in list(os.environ.items())
+                    if k not in ("GH_TOKEN", "GITLAB_TOKEN")}
+        scrubbed.update(PATH=stubs + ":" + ALCOVE_BIN + ":" + scrubbed["PATH"],
+                        BROKER_MODE="1", AGENT_SECRET_DIR=sec)
+
+        p = subprocess.run(
+            [os.path.join(ALCOVE_BIN, "reach-selftest")],
+            capture_output=True, text=True, env=scrubbed, input="", timeout=120)
+        self.assertEqual(p.returncode, 0,
+                         "the table must be produced even with a failed row")
+        self.assertRegex(
+            p.stdout, r"alcove list failed \(exit 124\): no output at all",
+            "a killed hang must print its exit code and say there was no "
+            "output at all")
+
+
 if __name__ == "__main__":
     unittest.main()
