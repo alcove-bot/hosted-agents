@@ -35,10 +35,15 @@
 # `alcove --team X run` and `alcove --team X workflows run` are refused like
 # their bare forms, and it allows only the read commands of each group.
 # Reading (workflows and runs list, export, agents list and
-# check-credentials, logs, status) stays open, and user management is fully
-# open (Brian, 2026-12-27, relayed by Brian's Claude, beside 3b66fbde):
-# every `users ...` subcommand plus teams member add and remove, so the
-# admin can put a new user into the team that owns the schedules. `|| exit $?` (not
+# check-credentials, logs, status) stays open, and user management is open
+# (Brian, 2026-12-27, relayed by Brian's Claude, beside 3b66fbde): the five
+# `users` subcommands by name (list, create, delete, reset-password,
+# set-admin) plus teams member add and remove, so the admin can put a new
+# user into the team that owns the schedules; a users subcommand added
+# tomorrow is refused until someone decides. --password-out/--token-out
+# with `-` (stdout) is refused on both paths: through the broker, stdout
+# goes back into the session transcript, so a secret goes only to a file
+# path in the sidecar, a directory the session cannot read. `|| exit $?` (not
 # `if ! ...; then exit $?`, whose $? is the inverted status, staff review of
 # PR 97): a refusal must reach the caller as the guard's own nonzero exit
 # code, never as success.
