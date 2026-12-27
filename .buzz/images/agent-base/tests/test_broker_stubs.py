@@ -559,6 +559,7 @@ class ForwardingTest(unittest.TestCase):
                 json.dump({
                     "repos/alcove-ai/alcove/pulls/827": {
                         "head": {"sha": "a" * 40},
+                        "changed_files": 1,
                         "body": "Goal: https://github.com/alcove-ai/alcove-goals/issues/3\n"},
                     "repos/alcove-ai/alcove-goals/issues/3": {"body": goal_body},
                     "repos/alcove-ai/alcove-goals/issues/3/comments": [
@@ -579,7 +580,15 @@ class ForwardingTest(unittest.TestCase):
                         "base = args[1].split('?')[0]\n"
                         "fix = json.load(open(os.environ['GH_AREA_GUARD_FIXTURE']))\n"
                         "if base in fix:\n"
-                        "    print(json.dumps(fix[base])); sys.exit(0)\n"
+                        "    data = fix[base]\n"
+                        "    if isinstance(data, list):\n"
+                        "        import urllib.parse\n"
+                        "        q = urllib.parse.urlsplit(args[1]).query\n"
+                        "        params = dict(urllib.parse.parse_qsl(q))\n"
+                        "        pp = int(params.get('per_page', 30))\n"
+                        "        pg = int(params.get('page', 1))\n"
+                        "        data = data[(pg - 1) * pp: pg * pp]\n"
+                        "    print(json.dumps(data)); sys.exit(0)\n"
                         "print(f'unexpected api path {base}', file=sys.stderr); sys.exit(1)\n")
             os.chmod(guard_fake, 0o755)
             log = os.path.join(d, "calls.log")
@@ -797,17 +806,26 @@ class ForwardingTest(unittest.TestCase):
             return {"user": {"login": "alcove-bot"}, "body": line}
 
         def build_fixture(files, pr_body=None, goal_n=3, body=None, rec=None,
-                          issues=None, comments=None, statuses=(), reviews=()):
+                          issues=None, comments=None, statuses=(), reviews=(),
+                          changed_files=None, reviews_all=None, comments_all=None):
             body = goal_body() if body is None else body
             issues = {str(goal_n): {"body": body, "state": "open",
                                     "state_reason": None}} if issues is None else issues
             comments = {str(goal_n): [record_for(body)]} if comments is None else comments
             pr_body = ("Goal: https://github.com/alcove-ai/alcove-goals/"
                        f"issues/{goal_n}\n") if pr_body is None else pr_body
+            file_entries = [f if isinstance(f, dict) else {"filename": f}
+                            for f in files]
+            if changed_files is None:
+                changed_files = len(file_entries)
+            if comments_all is not None:
+                comments = {str(goal_n): comments_all + comments[str(goal_n)]}
+            if reviews_all is not None:
+                reviews = reviews_all + list(reviews)
             fix = {f"repos/alcove-ai/alcove/pulls/827": {"head": {"sha": head},
+                                                         "changed_files": changed_files,
                                                          "body": pr_body},
-                   "repos/alcove-ai/alcove/pulls/827/files": [
-                       {"filename": f} for f in files],
+                   "repos/alcove-ai/alcove/pulls/827/files": file_entries,
                    "repos/alcove-ai/alcove/pulls/827/reviews": list(reviews),
                    "repos/alcove-ai/alcove/commits/main/statuses": list(statuses)}
             for n, info in issues.items():
@@ -843,7 +861,15 @@ class ForwardingTest(unittest.TestCase):
                         "base = args[1].split('?')[0]\n"
                         "fix = json.load(open(os.environ['GH_AREA_GUARD_FIXTURE']))\n"
                         "if base in fix:\n"
-                        "    print(json.dumps(fix[base])); sys.exit(0)\n"
+                        "    data = fix[base]\n"
+                        "    if isinstance(data, list):\n"
+                        "        import urllib.parse\n"
+                        "        q = urllib.parse.urlsplit(args[1]).query\n"
+                        "        params = dict(urllib.parse.parse_qsl(q))\n"
+                        "        pp = int(params.get('per_page', 30))\n"
+                        "        pg = int(params.get('page', 1))\n"
+                        "        data = data[(pg - 1) * pp: pg * pp]\n"
+                        "    print(json.dumps(data)); sys.exit(0)\n"
                         "print(f'unexpected api path {base}', file=sys.stderr); sys.exit(1)\n")
             os.chmod(guard_fake, 0o755)
 
@@ -882,8 +908,29 @@ class ForwardingTest(unittest.TestCase):
                  build_fixture(["internal/bridge/api.go", "web/js/app.js"]),
                  ["queue", "827", head], "web/js/app.js belongs to area web"),
                 ("file no area covers",
-                 build_fixture(["Makefile"]),
-                 ["queue", "827", head], "no area covers Makefile"),
+                 build_fixture(["starter-agents/agent.yaml"]),
+                 ["queue", "827", head],
+                 "no area covers starter-agents/agent.yaml"),
+                ("rename out of another area",
+                 build_fixture([{"filename": "internal/bridge/x.go",
+                                 "previous_filename": "web/x.go"}]),
+                 ["queue", "827", head], "web/x.go belongs to area web"),
+                ("mapped file outside the goal's areas",
+                 build_fixture(["Makefile", "scripts/k3s-setup.sh"]),
+                 ["queue", "827", head], "Makefile belongs to area ci"),
+                ("changed-file count does not match",
+                 build_fixture(["internal/bridge/api.go"], changed_files=2),
+                 ["queue", "827", head], "the file list is unknown"),
+                ("more than 1000 comments",
+                 build_fixture(["internal/bridge/api.go"],
+                                comments_all=[{"body": "filler"}] * 1001),
+                 ["queue", "827", head],
+                 "more than 1000 comments"),
+                ("more than 1000 reviews",
+                 build_fixture(["internal/bridge/api.go"],
+                                reviews_all=[{"body": "filler"}] * 1001),
+                 ["queue", "827", head],
+                 "more than 1000 reviews"),
                 ("predecessor still open",
                  build_fixture(["internal/bridge/api.go"],
                                 body=goal_body(comes_after="#5"),
@@ -935,6 +982,9 @@ class ForwardingTest(unittest.TestCase):
             for name, fix in (
                 ("own area", build_fixture(["internal/bridge/api.go"])),
                 ("common set", build_fixture(["docs/x.md", "x_test.go", "go.mod"])),
+                ("rename inside the goal's area",
+                 build_fixture([{"filename": "internal/bridge/y.go",
+                                 "previous_filename": "internal/bridge/x.go"}])),
                 ("predecessor completed",
                  build_fixture(["internal/bridge/api.go"],
                                 body=goal_body(comes_after="#5"),

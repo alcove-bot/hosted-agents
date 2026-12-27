@@ -21,8 +21,15 @@ alcove-ai/alcove when:
   - or any file the pull request changes is outside the goal's named
     areas. The fixed area table below maps each shared corner of the
     alcove tree to exactly one area, and a file no area covers is refused
-    with the reason, never silently passed. The common set (documentation
-    files, test files, go.mod and go.sum) passes for any goal.
+    with the reason, never silently passed. The common set (everything
+    under docs/, documentation files, test files, go.mod and go.sum)
+    passes for any goal. A renamed file is checked under both its names,
+    so a move out of an area cannot hide behind its new name.
+
+A list that pages past what the guard reads (more than 1000 comments or
+reviews, or a changed-files count that does not match what was read) is
+unknown, not clean, and the queue refuses rather than checking a
+partial list.
 
 A line-fix passes the area rule and the order rule one way only: the
 standing reviewer's approval (hosted-pulp-bot, cos-rh's shared GitHub
@@ -55,6 +62,9 @@ REPO = "alcove-ai/alcove"
 REVIEWER_LOGIN = "hosted-pulp-bot"
 LINE_CONTEXT = "alcove-line"
 LINE_STOP = re.compile(r"^stopped at (v\S+) on (\S+) since (\S+)")
+# The named release in a line-fix approval: compared whole, never as a
+# substring, so 'line-fix: v0.63.17' does not validate a stop at v0.63.1.
+LINE_FIX_TAG = re.compile(r"line-fix:\s*(v\S+)")
 # 'Goal: <issues/4 url>' (the shape PRs 820/821 use) or the short
 # 'Goal: alcove-ai/alcove-goals#4' spelling; nothing else counts.
 GOAL_LINK = re.compile(
@@ -99,13 +109,40 @@ AREA_TABLE = (
     ("build/Containerfile.skiff-", "skiff"),
     ("cmd/skiff-init/", "skiff"),
     ("deploy/", "deploy"),
+    # The rest of the reviewer's mapping (bench 2026-12-27): top-level
+    # helpers in cmd/ follow what they build or poke, the bridge's own
+    # example config is bridge, and the repo-wide build and CI files are
+    # ci. These sit below the more specific entries above, so
+    # scripts/check-migrations.sh stays migrations and scripts/install.*
+    # stays cli.
+    ("alcove.yaml.example", "bridge"),
+    ("cmd/debug-env/", "bridge"),
+    ("cmd/hashpw/", "bridge"),
+    ("cmd/shim/", "bridge"),
+    ("cmd/test-agent/", "bridge"),
+    ("build/Containerfile.mcp-test", "ci"),
+    ("build/certs/", "ci"),
+    ("Makefile", "ci"),
+    (".containerignore", "ci"),
+    (".gitignore", "ci"),
+    (".air.toml", "ci"),
+    ("scripts/", "ci"),
+    (".staging-drill", "staging-tests"),
+)
+# Top-level Go files under internal/ (internal/types.go and its future
+# neighbors) belong to the bridge: the types the bridge and its client
+# libs share (the reviewer's mapping). Expressed as a regex because the
+# table is prefixes; the subpackages above are covered by the table.
+AREA_RULES = (
+    (re.compile(r"internal/[^/]+\.go$"), "bridge"),
 )
 # The common set every goal's areas include (goal 4, section 4):
-# documentation files, test files, go.mod and go.sum. A docs-only or
-# test-only change passes for any goal.
+# everything under docs/, documentation files elsewhere, test files,
+# go.mod and go.sum. A docs-only or test-only change passes for any goal.
 COMMON_DOC = re.compile(r"\.(md|rst|txt)$")
 COMMON_TEST = re.compile(r"(_test\.(go|py|sh|rb)$|^test[-_].*\.(sh|py|bats)$|^test_.+\.(py|sh)$)")
 COMMON_FILES = ("go.mod", "go.sum")
+COMMON_DIRS = ("docs/",)
 
 
 def _load_goal_yes():
@@ -143,13 +180,35 @@ def area_of(path, areas):
         return None
     if COMMON_TEST.search(base):
         return None
+    if path.startswith(COMMON_DIRS):
+        return None
     for prefix, area in AREA_TABLE:
         if path.startswith(prefix):
             if area in areas:
                 return None
             return (f"{path} belongs to area {area}; the goal names "
                     f"{', '.join(areas) if areas else 'no area'}")
+    for pattern, area in AREA_RULES:
+        if pattern.search(path):
+            if area in areas:
+                return None
+            return (f"{path} belongs to area {area}; the goal names "
+                    f"{', '.join(areas) if areas else 'no area'}")
     return f"no area covers {path}; the area table in gh-area-guard maps it, or the refusal stands"
+
+
+def paths_of(file_entries):
+    """Every path a pull request's file entries touch: the current name
+    and, for a rename, the name it left (previous_filename). A move from
+    web/x.go to internal/bridge/x.go takes a file out of web, so the old
+    name is checked under web too, not only the new name under bridge."""
+    out = []
+    for f in file_entries or []:
+        out.append(f.get("filename"))
+        prev = f.get("previous_filename")
+        if prev and prev != f.get("filename"):
+            out.append(prev)
+    return out
 
 
 def line_stop(statuses):
@@ -180,7 +239,7 @@ def line_fix_pass(reviews, head_sha, stop):
     if stop is None:
         return "the line is open, so no line-fix bypasses the area and order rules"
     tag, since = stop
-    named = [r for r in shaped if f"line-fix: {tag}" in (r.get("body") or "")]
+    named = [r for r in shaped if tag in LINE_FIX_TAG.findall(r.get("body") or "")]
     if not named:
         return (f"no approval by {REVIEWER_LOGIN} on head {head_sha[:7]} names the stopped "
                 f"release with 'line-fix: {tag}'")
@@ -280,13 +339,16 @@ def main(argv):
         return json.loads(p.stdout)
 
     def paged(path_fmt):
+        """One list page by page, up to 10 pages of 100: (items,
+        truncated). truncated means page 10 came back full, so more may
+        exist that this never saw."""
         out, sep = [], "&" if "?" in path_fmt else "?"
         for page in range(1, 11):
             batch = gh(f"{path_fmt}{sep}per_page=100&page={page}")
             out.extend(batch)
             if len(batch) < 100:
-                break
-        return out
+                return out, False
+        return out, True
 
     pull = gh(f"repos/{REPO}/pulls/{pr}")
     head_sha = ((pull.get("head") or {}).get("sha") or "")
@@ -299,7 +361,10 @@ def main(argv):
     issue = gh(f"repos/{gy.REPO}/issues/{goal_n}")
     if "pull_request" in issue:
         raise Refusal(f"the Goal: line names #{goal_n}, which is a pull request, not a goal ticket")
-    comments = paged(f"repos/{gy.REPO}/issues/{goal_n}/comments")
+    comments, truncated = paged(f"repos/{gy.REPO}/issues/{goal_n}/comments")
+    if truncated:
+        raise Refusal(f"goal #{goal_n} has more than 1000 comments, so the goal-yes record "
+                      "cannot be confirmed; refusing rather than checking a partial list")
 
     # The order chain: every comes-after goal fetched, closed ones included,
     # until the chain ends. A 404 inside the walk is named, not flattened
@@ -334,9 +399,21 @@ def main(argv):
         order_info[cur]["comes_after"] = pparsed.get("comes_after")
         cur = pparsed.get("comes_after")
 
-    files = [f.get("filename") for f in paged(f"repos/{REPO}/pulls/{pr}/files")]
-    reviews = paged(f"repos/{REPO}/pulls/{pr}/reviews")
-    statuses = paged(f"repos/{REPO}/commits/main/statuses") if any(
+    file_entries, _ = paged(f"repos/{REPO}/pulls/{pr}/files")
+    changed = pull.get("changed_files")
+    # Ten pages cover at most 1000 entries; anything bigger (or a
+    # changed_files count that does not match what was read) is unknown,
+    # not clean, and refuses instead of checking a partial file list.
+    if not isinstance(changed, int) or len(file_entries) != changed:
+        raise Refusal(f"pull request {pr} lists {len(file_entries)} changed file entries "
+                      f"where its changed_files says {changed}; the file list is unknown, "
+                      "so the area rule refuses")
+    files = paths_of(file_entries)
+    reviews, truncated = paged(f"repos/{REPO}/pulls/{pr}/reviews")
+    if truncated:
+        raise Refusal(f"pull request {pr} has more than 1000 reviews, so a line-fix approval "
+                      "cannot be confirmed; refusing rather than checking a partial list")
+    statuses = paged(f"repos/{REPO}/commits/main/statuses")[0] if any(
         (r.get("user") or {}).get("login") == REVIEWER_LOGIN and "line-fix:" in (r.get("body") or "")
         for r in reviews) else []
     check_queue(goal_n, issue, comments, files, statuses, reviews, head_sha, order_info)
@@ -380,21 +457,40 @@ def self_test():
         ("cmd/release-tag/main.go", "ci"), ("build/Containerfile.skiff-base", "skiff"),
         ("cmd/skiff-init/main.go", "skiff"), ("deploy/openshift/template.yaml", "deploy"),
         ("internal/auth/auth.go", "bridge"), ("internal/runtime/podman.go", "bridge"),
-        ("Makefile", None), ("scripts/k3s-setup.sh", None),
+        # The reviewer's mapping (bench 2026-12-27): the 13 files of the
+        # 40 merged pull requests that the thin table would have refused.
+        ("internal/types.go", "bridge"), ("alcove.yaml.example", "bridge"),
+        ("cmd/debug-env/main.go", "bridge"), ("cmd/hashpw/main.go", "bridge"),
+        ("cmd/shim/main.go", "bridge"), ("cmd/test-agent/main.go", "bridge"),
+        ("build/Containerfile.mcp-test", "ci"), ("build/certs/ca.pem", "ci"),
+        ("Makefile", "ci"), (".containerignore", "ci"), (".gitignore", "ci"),
+        (".air.toml", "ci"), ("scripts/k3s-setup.sh", "ci"),
+        (".staging-drill/config", "staging-tests"),
         ("starter-agents/agent.yaml", None), ("build/Containerfile.dev", None),
     ):
         if want is None:
-            reason = area_of(path, {a for _, a in AREA_TABLE})
+            reason = area_of(path, {a for _, a in AREA_TABLE} | {a for _, a in AREA_RULES})
             check(f"unmapped {path} refused", reason is not None and f"no area covers {path}" in reason, True)
         else:
             check(f"own area {path}", area_of(path, {want}), None)
             other = "cli" if want != "cli" else "bridge"
             check(f"other area {path} refused", area_of(path, {other}) is not None, True)
     # The common set passes for a goal with no area at all.
-    for path in ("docs/changelog.md", "README.md", "internal/bridge/api_test.go",
+    for path in ("docs/changelog.md", "docs/design/menus.txt", "README.md",
+                 "internal/bridge/api_test.go",
                  "scripts/test-credentials.sh", "test_foo.py", "go.mod", "go.sum"):
         check(f"common {path}", area_of(path, set()), None)
     check("non-test .go not common", area_of("internal/bridge/api.go", set()) is not None, True)
+
+    # Renames: both names are checked, so a move out of an uncovered
+    # area cannot hide behind its new name (review item 1).
+    check("plain file", paths_of([{"filename": "web/app.js"}]), ["web/app.js"])
+    check("rename lists both", paths_of([{"filename": "internal/bridge/x.go",
+                                          "previous_filename": "web/x.go"}]),
+          ["internal/bridge/x.go", "web/x.go"])
+    check("same-dir rename", paths_of([{"filename": "internal/bridge/y.go",
+                                        "previous_filename": "internal/bridge/x.go"}]),
+          ["internal/bridge/y.go", "internal/bridge/x.go"])
 
     # Records: valid, stale and legacy, through goal-yes's own logic.
     goal_body = ("## Goal\nx\n\n## Acceptance criteria\n- works\n\n"
@@ -433,6 +529,16 @@ def self_test():
     check("no line-fix while open",
           line_fix_pass([rev(body=lf, commit=head)], head, None) is not None, True)
     check("wrong tag", line_fix_pass([rev(body="line-fix: v0.63.18", commit=head)], head, stop) is not None, True)
+    # The tag is compared whole, never as a substring: a stop at v0.63.1
+    # is not covered by 'line-fix: v0.63.17' (review item 3).
+    check("longer tag does not cover a shorter stop",
+          line_fix_pass([rev(body=lf, commit=head)], head, ("v0.63.1", "2026-12-26T21:38:17Z")) is not None, True)
+    check("exact shorter tag passes",
+          line_fix_pass([rev(body="line-fix: v0.63.1", commit=head)], head,
+                        ("v0.63.1", "2026-12-26T21:38:17Z")), None)
+    check("tag with trailing words does not cover another stop",
+          line_fix_pass([rev(body="line-fix: v0.63.17 for the bridge", commit=head)], head,
+                        ("v0.63.1", "2026-12-26T21:38:17Z")) is not None, True)
     check("wrong login", line_fix_pass([rev(login="bmbouter", body=lf, commit=head)], head, stop) is not None, True)
     check("ordinary approval", line_fix_pass([rev(body="approve", commit=head)], head, stop) is not None, True)
     check("old head", line_fix_pass([rev(body=lf, commit="b" * 40)], head, stop) is not None, True)
@@ -482,8 +588,16 @@ def self_test():
     r = refused("outside areas", queue_check, 4, goal_body, good,
                 ["internal/bridge/api.go", "web/js/app.js"])
     check("outside reason", "area rule" in r and "web/js/app.js belongs to area web" in r, True)
-    r = refused("unmapped file", queue_check, 4, goal_body, good, ["Makefile"])
-    check("unmapped reason", "no area covers Makefile" in r, True)
+    r = refused("unmapped file", queue_check, 4, goal_body, good,
+                ["starter-agents/agent.yaml"])
+    check("unmapped reason", "no area covers starter-agents/agent.yaml" in r, True)
+    # A rename is checked under both names (review item 1): moving
+    # web/x.go into the goal's area still refuses for the name it left.
+    r = refused("rename hides the old area", queue_check, 4, goal_body, good,
+                ["internal/bridge/x.go", "web/x.go"])
+    check("rename reason", "area rule" in r and "web/x.go belongs to area web" in r, True)
+    check("rename inside the goal's area passes", queue_check(
+        4, goal_body, good, ["internal/bridge/y.go", "internal/bridge/x.go"]), None)
     check("common set passes", queue_check(4, goal_body, good, ["docs/x.md", "x_test.go"]), None)
     check("own area passes", queue_check(4, goal_body, good, ["internal/bridge/api.go"]), None)
     # A line-fix on the current head passes the area rule and the order
