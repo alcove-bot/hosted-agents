@@ -24,8 +24,9 @@ no yes of its own. This tool does the recording a person can trust:
     comes-after: #5        (or 'none'; an issue in this goals repo)
     areas: bridge          (words from the fixed list AREAS)
   and the tool refuses a yes when the section or either line is missing,
-  an area word is not on the list, comes-after names the goal itself or an
-  issue that is not in this repo, the comes-after links across open goals
+  either line appears twice, an area word is not on the list, comes-after
+  names the goal itself, an issue that is not in this repo, or a pull
+  request in it, the comes-after links across open goals
   form a circle, or another approved open goal shares an area with this
   goal and neither names the other in comes-after, directly or through a
   chain. Goals approved before the rule carry no Order section and no
@@ -163,20 +164,24 @@ def parse_order(sec):
     """comes-after and areas out of an Order section's text. Pure: no I/O,
     so the gate and the selftests can parse any goal's section. Returns
     {"comes_after": int|None, "areas": [words]} or {"error": reason}."""
-    ca = re.search(r"^comes-after:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
-    ar = re.search(r"^areas:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
+    ca = re.findall(r"^comes-after:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
+    ar = re.findall(r"^areas:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
     if not ca:
         return {"error": "the Order section has no comes-after line; a goal with no predecessor writes 'comes-after: none'"}
+    if len(ca) > 1:
+        return {"error": f"the Order section has {len(ca)} comes-after lines; exactly one is allowed, the second is not silently ignored"}
     if not ar:
         return {"error": "the Order section has no areas line"}
-    val = ca.group(1).lstrip("#").strip()
+    if len(ar) > 1:
+        return {"error": f"the Order section has {len(ar)} areas lines; exactly one is allowed, the second is not silently ignored"}
+    val = ca[0].lstrip("#").strip()
     if val.lower() == "none":
         comes_after = None
     elif val.isdigit():
         comes_after = int(val)
     else:
-        return {"error": f"comes-after must be 'none' or '#<issue number in this goals repo>, not '{ca.group(1)}'"}
-    words = [w for w in re.split(r"[,\s]+", ar.group(1).lower()) if w]
+        return {"error": f"comes-after must be 'none' or '#<issue number in this goals repo>, not '{ca[0]}'"}
+    words = [w for w in re.split(r"[,\s]+", ar[0].lower()) if w]
     if not words:
         return {"error": "the areas line names no area"}
     bad = sorted({w for w in words if w not in AREAS})
@@ -294,8 +299,9 @@ def gh_paged(path_fmt, max_pages=10):
     """Every page, not just the first 100: a record on a long issue must not
     be missed (the same shape as the gate)."""
     out = []
+    sep = "&" if "?" in path_fmt else "?"
     for page in range(1, max_pages + 1):
-        batch = gh(f"{path_fmt}?per_page=100&page={page}")
+        batch = gh(f"{path_fmt}{sep}per_page=100&page={page}")
         out.extend(batch)
         if len(batch) < 100:
             break
@@ -326,10 +332,13 @@ def record_of(body, comments):
 def open_goals():
     """Every open issue in this goals repo with its body and comments:
     Alcove's workflows do not listen here, so every open issue is a goal
-    (staff afd3fdf5)."""
-    items = gh(f"search/issues?q=repo:{REPO}+is:issue+is:open&per_page=100").get("items") or []
+    (staff afd3fdf5). The issues endpoint is read paged, not search/issues:
+    the search index runs behind and can miss a new ticket. The endpoint
+    returns pull requests too, so those are left out."""
     out = []
-    for i in items:
+    for i in gh_paged(f"repos/{REPO}/issues?state=open"):
+        if "pull_request" in i:
+            continue
         n = i["number"]
         out.append({"number": n,
                     "issue": gh(f"repos/{REPO}/issues/{n}"),
@@ -376,9 +385,18 @@ def order_graph(issue_n, issue):
         if comes_after == int(issue_n):
             raise Refusal(f"issue #{issue_n} names itself in comes-after: a goal cannot come after itself")
         try:
-            gh(f"repos/{REPO}/issues/{comes_after}")
-        except Exception:
-            raise Refusal(f"comes-after #{comes_after} is not an issue in {REPO}")
+            pred = gh(f"repos/{REPO}/issues/{comes_after}")
+        except RuntimeError as e:
+            # Only a 404 says the number is not an issue here; any other
+            # failure (timeout, 5xx) leaves the predecessor's state unknown,
+            # which is never the same as 'does not exist'.
+            if "HTTP 404" in str(e):
+                raise Refusal(f"comes-after #{comes_after} is not an issue in {REPO}")
+            raise Refusal(f"the lookup of comes-after #{comes_after} failed, so whether it is an issue here is unknown: {e}")
+        if "pull_request" in pred:
+            # The issues endpoint returns pull requests too, so a PR number
+            # would otherwise pass for an issue.
+            raise Refusal(f"comes-after #{comes_after} is a pull request, not an issue in {REPO}")
 
     # The open goals' order lines and records, this goal included, for the
     # circle and shared-area checks.
@@ -534,6 +552,11 @@ def self_test():
     check("missing comes-after", "no comes-after" in parse_order("areas: bridge\n").get("error", ""), True)
     check("missing areas", "no areas" in parse_order("comes-after: none\n").get("error", ""), True)
     check("bad comes-after value", "not 'soon'" in parse_order("comes-after: soon\nareas: bridge\n").get("error", ""), True)
+    # A second line of either kind is refused, not silently ignored.
+    err = parse_order("comes-after: none\ncomes-after: #5\nareas: bridge\n").get("error", "")
+    check("duplicate comes-after refused", "2 comes-after lines" in err, True)
+    err = parse_order("comes-after: none\nareas: bridge\nareas: ci\n").get("error", "")
+    check("duplicate areas refused", "2 areas lines" in err, True)
     err = parse_order("comes-after: none\nareas: bridge, nope\n").get("error", "")
     check("unknown area named", "unknown area nope" in err, True)
     check("unknown area prints the list", "the fixed list is: " + ", ".join(AREAS) in err, True)

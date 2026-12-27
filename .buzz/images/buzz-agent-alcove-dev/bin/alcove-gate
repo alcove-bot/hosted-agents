@@ -58,7 +58,13 @@ posted by alcove-bot whose criteria hash matches the current body, whose
 linked yes the gate verifies itself: the comment's author is one of the three
 GitHub logins, or the Buzz event is BIP340-signed by one of the three's
 pubkeys or Brian's Claude passing on Brian's yes, and it is about that goal)
-that still has open checkboxes and has not moved for STALL_S also wakes. A
+that still has open checkboxes and has not moved for STALL_S also wakes,
+except while the order rule holds it (goal 4, section 1): a goal whose
+record carries an order hash and whose comes-after names an open approved
+goal stays quiet until that predecessor is closed as completed; a
+predecessor closed as not planned, or open with no approved record, prints
+one line saying the successor needs a decision, once, and the successor
+stays waiting until an approver decides. A
 failing source prints a brief line at most once an hour, and never stops the
 rest. Exits 0 always.
 
@@ -263,8 +269,9 @@ def gh_paged(path_fmt, max_pages=MAX_PAGES):
     """Every page, not just the first 100 (staff review of PR 97): a yes on a
     long issue must not get lost."""
     out = []
+    sep = "&" if "?" in path_fmt else "?"
     for page in range(1, max_pages + 1):
-        batch = gh(f"{path_fmt}?per_page={PER_PAGE}&page={page}")
+        batch = gh(f"{path_fmt}{sep}per_page={PER_PAGE}&page={page}")
         out.extend(batch)
         if len(batch) < PER_PAGE:
             break
@@ -272,8 +279,15 @@ def gh_paged(path_fmt, max_pages=MAX_PAGES):
 
 
 def goal_issues():
-    items = gh(f"search/issues?q=repo:{GOALS_REPO}+is:issue+is:open&per_page=100").get("items") or []
-    return [gh(f"repos/{GOALS_REPO}/issues/{i['number']}") for i in items]
+    """Every open issue, from the issues endpoint paged (the search index
+    runs behind and can miss a new ticket), with pull requests left out:
+    the endpoint returns those too."""
+    out = []
+    for i in gh_paged(f"repos/{GOALS_REPO}/issues?state=open"):
+        if "pull_request" in i:
+            continue
+        out.append(gh(f"repos/{GOALS_REPO}/issues/{i['number']}"))
+    return out
 
 
 def goal_comments(n):
@@ -504,10 +518,66 @@ def buzz_approver_posts(since):
     return out
 
 
+def hold_kind(rec, body, open_approved):
+    """The order hold (goal 4, section 1): what keeps an approved goal
+    quiet. 'wait' when the goal it names in comes-after is open and approved
+    (the gate stays quiet about the successor until the predecessor is
+    closed as completed); 'decide' when that predecessor is open with no
+    approved record, so the successor needs an approver decision; 'closed'
+    when the predecessor is not among the open goals, so the caller resolves
+    how it closed; None when nothing holds the goal. A before-the-rule
+    record (no order hash) never holds, and a goal with no predecessor never
+    holds. Pure: the caller does the I/O."""
+    if rec is None or rec.group("order") is None:
+        return None
+    sec = goal_yes.order_section(body or "")
+    if sec is None:
+        return None
+    p = goal_yes.parse_order(sec)
+    if "error" in p or p["comes_after"] is None:
+        return None
+    if p["comes_after"] in open_approved:
+        return "wait" if open_approved[p["comes_after"]] else "decide"
+    return "closed"
+
+
+def order_hold(state, now, brief, n, rec, g, open_approved):
+    """hold_kind plus the closed-predecessor read: a predecessor that closed
+    as completed frees the successor (None); a predecessor that closed any
+    other way, or whose read fails, keeps the successor waiting ('wait' on a
+    failed read, 'decide' on anything else, so the successor is neither
+    silently freed nor silently blocked)."""
+    kind = hold_kind(rec, g.get("body"), open_approved)
+    if kind is None or kind in ("wait", "decide"):
+        return kind
+    pred_n = goal_yes.parse_order(goal_yes.order_section(g.get("body") or ""))["comes_after"]
+    try:
+        pred = gh(f"repos/{GOALS_REPO}/issues/{pred_n}")
+    except Exception as e:
+        failed(state, f"predecessor of goal #{n}", e, now, brief)
+        return "wait"
+    if pred.get("state") == "closed" and (pred.get("state_reason") or "") == "completed":
+        return None
+    return "decide"
+
+
 def diff_goals(old, goals, comments_by_issue, now, brief):
-    """Fingerprints goal issues; briefs on change and on a stalled approved goal."""
+    """Fingerprints goal issues; briefs on change and on a stalled approved
+    goal. The order rule (goal 4, section 1) is here too: an approved goal
+    that names a predecessor in comes-after stays quiet while the
+    predecessor is open and approved, and is freed only when the predecessor
+    closed as completed. A predecessor closed any other way, or open with no
+    approved record, prints one line saying the successor needs a decision,
+    once; the successor stays waiting until an approver approves the
+    predecessor or its comes-after line is amended."""
     oldg = old.setdefault("goals", {})
     seen = set()
+    # First pass: each open goal's approved record, so a predecessor later
+    # in the list is known when its successor is held against it.
+    open_approved = {}
+    for g in goals:
+        n0 = str(g["number"])
+        open_approved[g["number"]] = approved(g, comments_by_issue.setdefault(n0, goal_comments(g["number"])), old)
     for g in goals:
         n = str(g["number"])
         seen.add(n)
@@ -528,8 +598,19 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             if was is not None:
                 brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look).")
             oldg[n] = fp
-        rec = approved(g, comments, old)
-        if rec:
+        rec = open_approved[g["number"]]
+        hold = order_hold(old, now, brief, n, rec, g, open_approved) if rec else None
+        if hold == "decide":
+            decide = old.setdefault("order_decide", {})
+            pred_n = goal_yes.parse_order(goal_yes.order_section(g.get("body") or ""))["comes_after"]
+            # Once per goal and predecessor: an amended comes-after line
+            # (a fresh order hash, so a fresh yes) can meet a new decision.
+            if f"{n}:{pred_n}" not in decide:
+                decide[f"{n}:{pred_n}"] = now
+                brief.append(f"Approved goal #{n} waits on goal #{pred_n}, which closed as not planned or has no approved record; "
+                             f"it needs a decision: an approver approves the predecessor, or the comes-after line of issue #{n} is amended. "
+                             f"Until then the goal stays waiting.")
+        if rec and hold is None:
             moved = max(_iso(g.get("updated_at")), max((_iso(c.get("updated_at")) for c in comments), default=0))
             if OPEN_STEP.search(g.get("body") or "") and now - moved > STALL_S:
                 stalled = old.setdefault("stalled", {})
@@ -717,6 +798,25 @@ def self_test():
     check("criteria edit still un-approves with order fields",
           bool(matched_record({"body": obody.replace("- it works", "- it works!")},
                               [orec(oh)])), False)
+
+    # The order hold (goal 4, section 1): only a record with an order hash
+    # is held, and only while its comes-after names something. The
+    # predecessor decides: open and approved -> wait (quiet); open with no
+    # approved record -> decide; closed is resolved by order_hold, not here.
+    wbody = obody.replace("comes-after: none", "comes-after: #2")
+    mwait = YES_LINE.search(orec(goal_yes.order_hash(wbody))["body"])
+    check("waiting goal held", hold_kind(mwait, wbody, {2: True}), "wait")
+    check("unapproved predecessor needs a decision",
+          hold_kind(mwait, wbody, {2: False}), "decide")
+    check("closed predecessor resolved by order_hold",
+          hold_kind(mwait, wbody, {}), "closed")
+    check("no predecessor never held", hold_kind(YES_LINE.search(orec(oh)["body"]), obody, {}), None)
+    check("pre-rule record never held",
+          hold_kind(YES_LINE.search(orec(None)["body"]), wbody, {2: True}), None)
+    # A goal whose Order section fails to parse is never held for order
+    # (order_hash would not match its record anyway).
+    check("unparsable order never held",
+          hold_kind(mwait, wbody.replace("areas: bridge", "areas: nope"), {2: True}), None)
     check("open steps", bool(OPEN_STEP.search("- [ ] first\n- [x] done")), True)
     check("no open steps", bool(OPEN_STEP.search("- [x] done")), False)
     check("mr numbers", mr_numbers(

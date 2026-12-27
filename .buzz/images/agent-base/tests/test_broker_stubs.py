@@ -1488,8 +1488,17 @@ for route in manifest["routes"]:
             f.write(joined + "\\n")
         print("{}")
         sys.exit(0)
-    with open(os.path.join(data, fn.format(*m.groups()))) as f:
-        doc = json.load(f)
+    try:
+        with open(os.path.join(data, fn.format(*m.groups()))) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        # A route that matches with no fixture behind it plays the real
+        # API's 404: goal-yes tells 'not an issue' from 'lookup failed' on
+        # exactly this stderr shape.
+        if name == "gh":
+            print("gh: Not Found (HTTP 404)", file=sys.stderr)
+            sys.exit(1)
+        raise
     if isinstance(doc, str):
         # A plain-text fixture (the oc-ro table and describe outputs) is
         # served raw, the way the real command prints it.
@@ -1525,7 +1534,10 @@ MANIFEST_ROUTES = [
     [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/commits/([0-9a-f]+)/statuses", "statuses_{0}.json"],
     [r"^gh api search/issues\?q=.*is:pr", "prs_search.json"],
-    [r"^gh api search/issues", "goals_search.json"],
+    # The open-goals list (goal 4, section 1): the issues endpoint, not the
+    # search index, with pull requests served in the list and filtered out
+    # by the callers.
+    [r"^gh api repos/[^/]+/[^/]+/issues\?state=open", "goals_open.json"],
     [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
     [r"^glab api projects/\d+/merge_requests/(\d+)/notes", "mr_{0}_notes.json"],
     [r"^glab api projects/\d+/merge_requests/(\d+)$", "mr_{0}.json"],
@@ -1664,7 +1676,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                          "updated_at": iso})
         comments.append({"id": 900, "user": {"login": "alcove-bot"}, "body": self.record,
                          "updated_at": iso})
-        self.src.write("goals_search.json", {"items": [{"number": 1}]})
+        self.src.write("goals_open.json", [{"number": 1}])
         self.src.write("issue_1.json", {"number": 1, "state": "open", "body": self.goal_body,
                                          "labels": [{"name": "alcove-dev-goal"}],
                                          "updated_at": iso})
@@ -1932,9 +1944,11 @@ class GoalOrderTest(unittest.TestCase):
     exit code or on the missing reason. The cases are the A1 list from the
     goal 4 ticket: a missing comes-after line; a missing areas line; an
     area word not on the list; a comes-after naming an issue that does not
-    exist; a circle of two; two open goals sharing an area with no order;
-    plus a goal naming itself, the legal orders that must record, and
-    before-the-rule records never constraining a new goal."""
+    exist, or a pull request, or a second line of either kind; a circle of
+    two; two open goals sharing an area with no order; plus a goal naming
+    itself, a failed predecessor lookup that is never 'not an issue', the
+    legal orders that must record, and before-the-rule records never
+    constraining a new goal."""
 
     def setUp(self):
         self.src = StubSource()
@@ -1948,7 +1962,8 @@ class GoalOrderTest(unittest.TestCase):
 
     def write_goal(self, n, body, state="open", record=None, labels=None):
         """A goal fixture: the issue, its comments (an optional goal-yes
-        record among them) and its place in the open-issues search."""
+        record among them) and its place in the open-issues list. state
+        'closed' leaves the list, the way a closed issue does."""
         iso = "2026-12-23T00:00:00Z"
         self.src.write(f"issue_{n}.json", {"number": n, "state": state, "body": body,
                                            "labels": labels or [{"name": "alcove-dev-goal"}],
@@ -1958,11 +1973,11 @@ class GoalOrderTest(unittest.TestCase):
             comments.append({"id": 900 + n, "user": {"login": "alcove-bot"},
                              "body": record, "updated_at": iso})
         self.src.write(f"issue_{n}_comments.json", comments)
-        goals = self.src.read("goals_search.json") if self.src.exists("goals_search.json") \
-            else {"items": []}
-        if state == "open" and n not in [i["number"] for i in goals["items"]]:
-            goals["items"].append({"number": n})
-        self.src.write("goals_search.json", goals)
+        goals = self.src.read("goals_open.json") if self.src.exists("goals_open.json") \
+            else []
+        if state == "open" and n not in [i["number"] for i in goals]:
+            goals.append({"number": n})
+        self.src.write("goals_open.json", goals)
         self.src.write(f"comment_{500 + n}.json", {
             "user": {"login": "decko"},
             "issue_url": f"https://api.github.com/repos/alcove-ai/alcove/issues/{n}",
@@ -2090,6 +2105,183 @@ class GoalOrderTest(unittest.TestCase):
         self.write_goal(1, self.body(comes_after="none", areas="bridge"))
         self.records("1", "--comment", "501", contains=["areas=bridge"])
 
+    def test_duplicate_comes_after_line_is_refused(self):
+        # A second comes-after line must not be silently ignored.
+        body = self.body().replace("comes-after: none\n",
+                                   "comes-after: none\ncomes-after: #2\n")
+        self.write_goal(1, body)
+        self.refuse("1", "--comment", "501", reason="2 comes-after lines")
+
+    def test_duplicate_areas_line_is_refused(self):
+        body = self.body().replace("areas: bridge\n", "areas: bridge\nareas: ci\n")
+        self.write_goal(1, body)
+        self.refuse("1", "--comment", "501", reason="2 areas lines")
+
+    def test_comes_after_a_pull_request_is_refused(self):
+        # The issues endpoint returns pull requests too, so #5 with a
+        # pull_request key would otherwise pass for an issue.
+        self.src.write("issue_5.json", {"number": 5, "state": "open", "body": "",
+                                        "labels": [], "updated_at": "2026-12-23T00:00:00Z",
+                                        "pull_request": {"url": "https://api.github.com/repos/alcove-ai/alcove-goals/pulls/5"}})
+        self.write_goal(1, self.body(comes_after="#5"))
+        self.refuse("1", "--comment", "501", reason="comes-after #5 is a pull request")
+
+    def test_a_pull_request_in_the_open_list_is_not_a_goal(self):
+        # A PR in the open-issues list is skipped: were it fetched as a goal,
+        # the missing issue_9 fixture would fail the whole run instead of
+        # recording.
+        self.src.write("goals_open.json", [{"number": 9, "pull_request": {"url": "x"}}])
+        self.write_goal(1, self.body(comes_after="none", areas="bridge"))
+        self.records("1", "--comment", "501", contains=["areas=bridge"])
+
+    def test_a_failed_predecessor_lookup_is_not_not_an_issue(self):
+        # issue_6 exists as a fixture but is not valid JSON, so the read
+        # fails without a 404: the refusal must say the lookup failed, not
+        # that the issue does not exist. Unknown is never clean.
+        with open(os.path.join(self.src.data, "issue_6.json"), "w") as f:
+            f.write("{not json")
+        self.write_goal(1, self.body(comes_after="#6"))
+        p = self.run_tool("1", "--comment", "501")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("the lookup of comes-after #6 failed", p.stderr)
+        self.assertNotIn("is not an issue", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")))
+
+
+class GoalOrderGateTest(unittest.TestCase):
+    """The order hold in the whole gate (goal 4, section 1, the A2 cases):
+    an approved goal that names a predecessor in comes-after stays quiet
+    while the predecessor is open and approved; a completed close of the
+    predecessor frees it and its stall wake returns; a not-planned close and
+    an open unapproved predecessor print the decision line once, and the
+    successor stays waiting."""
+
+    T0 = 1790000000
+
+    def setUp(self):
+        self.src = StubSource()
+        self.addCleanup(self.src.cleanup)
+        self.gate = os.path.join(ALCOVE_BIN, "alcove-gate")
+        self.state = os.path.join(self.src.dir, "state.json")
+        self.t = self.T0
+        self.iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 600))
+        self.src.write("goals_open.json", [])
+        self.src.write("prs_search.json", {"items": []})
+        self.src.write("release_runs.json", {"workflow_runs": []})
+        self.src.write("release_tag_runs.json", {"workflow_runs": []})
+        self.src.write("releases.json", [])
+        self.src.write_pods(("alcove-bridge-1", True))
+        self.src.write("buzz_events.json", [])
+
+    def body(self, comes_after):
+        order = f"comes-after: {comes_after}\nareas: bridge\n"
+        return ("## Goal\nShip it.\n\n## Acceptance criteria\n- [ ] it works\n\n"
+                "## Order\n\n" + order + "\n## Approach\nlater\n")
+
+    def write_goal(self, n, body, record=True):
+        self.src.write(f"issue_{n}.json", {"number": n, "state": "open", "body": body,
+                                           "labels": [], "updated_at": self.iso})
+        comments = []
+        if record:
+            chash = GOAL_YES.criteria_hash(body)
+            oh = GOAL_YES.order_hash(body)
+            areas = ",".join(GOAL_YES.parse_order(GOAL_YES.order_section(body))["areas"])
+            comments.append({"id": 900 + n, "user": {"login": "alcove-bot"},
+                             "updated_at": self.iso,
+                             "body": (f"goal-yes: by=Decko de Brito author=decko criteria_sha256={chash} "
+                                      f"order_sha256={oh} areas={areas} "
+                                      f"yes=https://github.com/alcove-ai/alcove/issues/{n}"
+                                      f"#issuecomment-{500 + n} at=2026-12-23T00:00:00Z")})
+        self.src.write(f"issue_{n}_comments.json", comments)
+        self.src.write(f"comment_{500 + n}.json", {
+            "user": {"login": "decko"},
+            "issue_url": f"https://api.github.com/repos/alcove-ai/alcove/issues/{n}"})
+        goals = self.src.read("goals_open.json")
+        goals.append({"number": n})
+        self.src.write("goals_open.json", goals)
+
+    def close_goal(self, n, reason):
+        goals = [i for i in self.src.read("goals_open.json") if i["number"] != n]
+        self.src.write("goals_open.json", goals)
+        issue = self.src.read(f"issue_{n}.json")
+        issue["state"] = "closed"
+        issue["state_reason"] = reason
+        self.src.write(f"issue_{n}.json", issue)
+
+    def run_gate(self, stall=100):
+        env = self.src.env(GATE_STATE=self.state, GATE_NOW=str(self.t), GATE_STALL_S=str(stall))
+        p = subprocess.run(["python3", self.gate], capture_output=True, text=True, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return [l for l in p.stdout.splitlines() if l.strip()]
+
+    def waiting_lines(self, lines):
+        return [l for l in lines if "Approved goal #1" in l]
+
+    def test_waiting_goal_stays_quiet_until_the_predecessor_completes(self):
+        self.write_goal(2, self.body("none"))
+        self.write_goal(1, self.body("#2"))
+        # The predecessor's own stall wake is fine on the first look; the
+        # waiting goal must print nothing of its own.
+        lines = self.run_gate()
+        self.assertEqual(self.waiting_lines(lines), [], lines)
+        self.t += 60
+        self.assertEqual(self.run_gate(), [], "a waiting goal stays quiet, even stalled")
+        # The predecessor closes as completed: the successor is freed and
+        # its stall wake returns.
+        self.t += 60
+        self.close_goal(2, "completed")
+        lines = self.run_gate()
+        self.assertTrue(any(l.startswith("Goal issue #2 is gone") for l in lines), lines)
+        self.assertEqual(self.waiting_lines(lines),
+                         ["Approved goal #1 still has open steps and nothing has moved "
+                          "for 0 h. Take its next open step."], lines)
+        self.t += 60
+        self.assertEqual(self.run_gate(), [])
+
+    def test_not_planned_close_prints_the_decision_line_once(self):
+        self.write_goal(2, self.body("none"))
+        self.write_goal(1, self.body("#2"))
+        self.run_gate()
+        self.t += 60
+        self.close_goal(2, "not_planned")
+        lines = self.run_gate()
+        self.assertTrue(any(l.startswith("Goal issue #2 is gone") for l in lines), lines)
+        self.assertEqual(self.waiting_lines(lines),
+                         ["Approved goal #1 waits on goal #2, which closed as not planned "
+                          "or has no approved record; it needs a decision: an approver "
+                          "approves the predecessor, or the comes-after line of issue #1 "
+                          "is amended. Until then the goal stays waiting."], lines)
+        self.t += 60
+        self.assertEqual(self.run_gate(), [], "the decision line prints once")
+
+    def test_open_unapproved_predecessor_prints_the_decision_line_once(self):
+        self.write_goal(2, self.body("none"), record=False)
+        self.write_goal(1, self.body("#2"))
+        lines = self.run_gate()
+        self.assertEqual(self.waiting_lines(lines),
+                         ["Approved goal #1 waits on goal #2, which closed as not planned "
+                          "or has no approved record; it needs a decision: an approver "
+                          "approves the predecessor, or the comes-after line of issue #1 "
+                          "is amended. Until then the goal stays waiting."], lines)
+        self.t += 60
+        self.assertEqual(self.run_gate(), [], "the decision line prints once")
+
+    def test_a_pre_rule_goal_is_never_held(self):
+        # A record with no order hash (approved before the rule) never holds:
+        # the stall wake fires even though another open approved goal exists.
+        self.write_goal(2, self.body("none"))
+        body = self.body("#2")
+        self.write_goal(1, body, record=False)
+        comments = self.src.read("issue_1_comments.json")
+        chash = GOAL_YES.criteria_hash(body)
+        comments.append({"id": 990, "user": {"login": "alcove-bot"}, "updated_at": self.iso,
+                         "body": (f"goal-yes: by=Decko de Brito author=decko criteria_sha256={chash} "
+                                  f"yes=https://github.com/alcove-ai/alcove/issues/1"
+                                  f"#issuecomment-501 at=2026-12-23T00:00:00Z")})
+        self.src.write("issue_1_comments.json", comments)
+        lines = self.run_gate()
+        self.assertTrue(any("Approved goal #1 still has open steps" in l for l in lines), lines)
+
 
 class GoalYesTest(unittest.TestCase):
     """goal-yes run for real: the login set, the same-issue and same-goal
@@ -2101,7 +2293,7 @@ class GoalYesTest(unittest.TestCase):
         self.tool = os.path.join(ALCOVE_BIN, "goal-yes")
         body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
                 "## Order\n\ncomes-after: none\nareas: bridge\n\n## Approach\nlater\n")
-        self.src.write("goals_search.json", {"items": []})
+        self.src.write("goals_open.json", [])
         self.src.write("issue_1.json", {"number": 1, "state": "open", "body": body,
                                         "labels": [{"name": "alcove-dev-goal"},
                                                    {"name": "bug"}],
