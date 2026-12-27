@@ -65,7 +65,7 @@ spec:
       # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:PENDING-V0.1.11-BUILD  # v0.1.11, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0db0c5d6ac17e2ac60b2bf82db8819ea161f935e30aac81d852d3a71278a9f6e  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
         restartPolicy: Always
         command:
@@ -157,12 +157,11 @@ spec:
         # confirmation of an Order-lines change as the one order-yes line,
         # and the gate's own re-check of the record a confirmation stands
         # on. Built on cos-rh's new agent-base, which carries the memory
-        # fix and the fast stop, so this restart waits for cos-rh's build
-        # and the digest comes from cos-rh. DIGEST PENDING until then; this
-        # draft must not leave draft before the digest is filled in.
+        # fix and the fast stop, so this restart waited for cos-rh's build;
+        # the registry digest above is cos-rh's build of v0.1.11.
         # Rollback digest:
         # efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2 (v0.1.9).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:PENDING-V0.1.11-BUILD  # v0.1.11, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0db0c5d6ac17e2ac60b2bf82db8819ea161f935e30aac81d852d3a71278a9f6e  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
