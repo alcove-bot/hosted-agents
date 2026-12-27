@@ -2403,13 +2403,15 @@ class GoalYesTest(unittest.TestCase):
 class GoalConfirmTest(unittest.TestCase):
     """cos-rh's confirmation of a change to the Order lines (Brian's third
     decision on the goal 4 plan, 2026-12-27): accepted only in the Buzz
-    path, only on top of an approver's earlier record with the same
-    criteria hash, never for a first yes and never for new acceptance
-    criteria. Run in process so the tests can hand the tool a test
-    confirmer key; the crypto is the module's own BIP340 verify. Take the
-    approver-record requirement out of goal-yes and the refusal tests here
-    fail on the exit code; take the confirmation rule out of the gate's
-    matched_record and the alcove-gate self test fails."""
+    path, only as the one order-yes line carrying the goal number and the
+    Order section's full hash, only on top of an approver's earlier record
+    with the same criteria hash, never for a first yes and never for new
+    acceptance criteria. Run in process so the tests can hand the tools
+    test keys; the crypto is the module's own BIP340 verify. Take the
+    approver-record requirement or the order-yes line check out of goal-yes
+    and the refusal tests here fail on the exit code; take the confirmation
+    rule or the base verification out of the gate and the
+    test_an_approver_record_that_does_not_verify... test fails."""
 
     def setUp(self):
         self.src = StubSource()
@@ -2419,6 +2421,11 @@ class GoalConfirmTest(unittest.TestCase):
     def body(self, areas):
         return ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
                 f"## Order\n\ncomes-after: none\nareas: {areas}\n\n## Approach\nlater\n")
+
+    def order_yes_for(self, body):
+        """The line cos-rh sends: goal number and the full hash of the Order
+        section, nothing else (staff review of PR 224, 2026-12-27)."""
+        return GOAL_YES.order_yes_line("1", GOAL_YES.order_hash(body))
 
     def approver_record(self, body):
         chash = GOAL_YES.criteria_hash(body)
@@ -2439,9 +2446,10 @@ class GoalConfirmTest(unittest.TestCase):
                     if record else [])
         self.src.write("issue_1_comments.json", comments)
 
-    def confirm(self, x=0xC05E, content="confirming the Order lines change on goal #1"):
+    def confirm(self, x=0xC05E, content=None):
         """Load the tool in process with a test confirmer key, sign a bench
-        event with it and run the confirmation. Returns (tool, event)."""
+        event with it and have it ready in the buzz fixture. Returns
+        (tool, event)."""
         gy = load_module("goal_yes_confirm", self.tool)
         ev = signed_event(gy, content, x, int(time.time()))
         self.src.write("buzz_events.json", [ev])
@@ -2452,31 +2460,38 @@ class GoalConfirmTest(unittest.TestCase):
         with open(os.path.join(self.src.data, "comment_log")) as f:
             return f.read()
 
+    def refused(self, gy, ev, stderr_part=None):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = gy.main(["goal-yes", "1", "--buzz", ev["id"]])
+        self.assertEqual(rc, 2, err.getvalue())
+        if stderr_part:
+            self.assertIn(stderr_part, err.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")),
+                         "a refused confirmation posts no record")
+
     def test_confirmation_after_an_order_lines_edit_records(self):
         # Decko said yes with areas: bridge; the Order lines were then
         # edited to areas: bridge, ci (same criteria), which un-approves the
-        # goal; cos-rh's confirmation records the new order hash on top of
+        # goal; cos-rh's order-yes line records the new order hash on top of
         # Decko's earlier record.
-        self.write_goal(self.body("bridge, ci"), record=self.approver_record(self.body("bridge")))
+        new_body = self.body("bridge, ci")
+        self.write_goal(new_body, record=self.approver_record(self.body("bridge")))
         with unittest.mock.patch.dict(os.environ, self.src.env()):
-            gy, ev = self.confirm()
+            gy, ev = self.confirm(content=self.order_yes_for(new_body))
             self.assertEqual(gy.main(["goal-yes", "1", "--buzz", ev["id"]]), 0)
             log = self.comment_log()
             self.assertIn("by=cos-rh author=" + ev["pubkey"][:8], log)
-            self.assertIn("order_sha256=" + gy.order_hash(self.body("bridge, ci")), log)
+            self.assertIn("order_sha256=" + gy.order_hash(new_body), log)
             self.assertIn("areas=bridge,ci", log)
-            self.assertIn("criteria_sha256=" + gy.criteria_hash(self.body("bridge, ci")), log)
+            self.assertIn("criteria_sha256=" + gy.criteria_hash(new_body), log)
 
     def test_a_first_yes_from_cos_rh_is_refused(self):
         # No approver's record at all: the confirmation is a first yes and
         # must be refused with nothing recorded.
         self.write_goal(self.body("bridge"))
         with unittest.mock.patch.dict(os.environ, self.src.env()):
-            gy, ev = self.confirm()
-            rc = gy.main(["goal-yes", "1", "--buzz", ev["id"]])
-            self.assertEqual(rc, 2)
-            self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")),
-                             "a refused confirmation posts no record")
+            gy, ev = self.confirm(content=self.order_yes_for(self.body("bridge")))
+            self.refused(gy, ev, "no approver's earlier record")
         # The same event from an approver's key records, so the refusal is
         # the confirmation rule, not the fixtures.
         self.write_goal(self.body("bridge"))
@@ -2488,49 +2503,143 @@ class GoalConfirmTest(unittest.TestCase):
 
     def test_cos_rh_cannot_confirm_new_criteria(self):
         # An approver's record exists, but the acceptance criteria were
-        # edited after it: the confirmation must be refused, because a
-        # criteria change still needs Brian, Dennis or Decko.
+        # edited after it: the order-yes line is refused, because a criteria
+        # change still needs Brian, Dennis or Decko.
         edited = self.body("bridge").replace("- it works", "- it works better")
         self.write_goal(edited, record=self.approver_record(self.body("bridge")))
         with unittest.mock.patch.dict(os.environ, self.src.env()):
-            gy, ev = self.confirm()
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                rc = gy.main(["goal-yes", "1", "--buzz", ev["id"]])
-            self.assertEqual(rc, 2)
-            self.assertIn("still needs Brian, Dennis or Decko", err.getvalue())
-            self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")))
+            gy, ev = self.confirm(content=self.order_yes_for(edited))
+            self.refused(gy, ev, "still needs Brian, Dennis or Decko")
 
-    def test_confirmation_must_name_the_goal(self):
+    def test_an_ordinary_message_from_cos_rh_is_refused(self):
+        # cos-rh writes about goals all day (staff review of PR 224): a
+        # message from its key that merely names the goal is not a
+        # confirmation. It must be exactly the order-yes line.
         self.write_goal(self.body("bridge"), record=self.approver_record(self.body("bridge")))
         with unittest.mock.patch.dict(os.environ, self.src.env()):
-            gy, ev = self.confirm(content="confirmed, some other goal")
-            rc = gy.main(["goal-yes", "1", "--buzz", ev["id"]])
-            self.assertEqual(rc, 2)
-            self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")))
+            gy, ev = self.confirm(content="yes on goal #1, the Order lines change is confirmed")
+            self.refused(gy, ev, "order-yes: #1")
 
-    def test_gate_verifies_a_cos_rh_confirmation_itself(self):
-        # alcove-gate's own re-check of a confirmation record's linked buzz
-        # event: cos-rh's key verifies like an approver's, and the record
-        # counts only through matched_record's approver-record requirement
-        # (checked in the alcove-gate self test).
-        gate = load_module("alcove_gate_confirm", os.path.join(ALCOVE_BIN, "alcove-gate"))
+    def test_an_order_yes_with_an_older_order_hash_is_refused(self):
+        # The confirmation line carries the hash of an older Order text
+        # (areas: bridge), while the body stands at areas: bridge, ci: the
+        # confirmation must name what it confirms, so it is refused.
+        new_body = self.body("bridge, ci")
+        self.write_goal(new_body, record=self.approver_record(self.body("bridge")))
         with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gy, ev = self.confirm(content=self.order_yes_for(self.body("bridge")))
+            # The refusal names the line cos-rh must send: the goal number
+            # and the hash of the Order section as it now stands.
+            self.refused(gy, ev, self.order_yes_for(new_body))
+
+    def test_order_print_mode(self):
+        # Read only: cos-rh takes the confirmation line from the ticket
+        # itself. Nothing is written.
+        self.write_goal(self.body("bridge, ci"))
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gy = load_module("goal_yes_order_mode", self.tool)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(gy.main(["goal-yes", "--order", "1"]), 0)
+            self.assertIn("goal: #1", out.getvalue())
+            self.assertIn("comes-after: none", out.getvalue())
+            self.assertIn("areas: bridge,ci", out.getvalue())
+            self.assertIn("order_sha256: " + gy.order_hash(self.body("bridge, ci")),
+                          out.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")))
+        # An issue with no Order section prints its own refusal.
+        self.write_goal("## Goal\nx\n\n## Acceptance criteria\n- it works\n")
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gy = load_module("goal_yes_order_mode2", self.tool)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(gy.main(["goal-yes", "--order", "1"]), 2)
+            self.assertIn("no '## Order' section", err.getvalue())
+
+    def _gate_with_confirmation(self, good_approver_link):
+        """The gate with test keys loaded, over a goal whose Order lines were
+        edited after the approver's record: returns (gate, issue, comments,
+        approver key8, confirmer key8). The approver record always claims the
+        test approver's key8 and is always matched as the base; only its
+        link differs — a verifying event, or one signed by a stranger."""
+        gate = load_module("alcove_gate_confirm", os.path.join(ALCOVE_BIN, "alcove-gate"))
+        x_a, x_c = 0x1234567890ABCDEF, 0xC05E
+        ev_a = signed_event(gate.goal_yes, "yes on goal #1, go ahead", x_a, int(time.time()))
+        ev_bad = signed_event(gate.goal_yes, "yes on goal #1, go ahead", 0x99999, int(time.time()))
+        ev_c = signed_event(gate.goal_yes, self.order_yes_for(self.body("bridge, ci")),
+                            x_c, int(time.time()))
+        self.src.write("buzz_events.json",
+                       [ev_c, ev_a if good_approver_link else ev_bad])
+        gate.APPROVERS = {ev_a["pubkey"]: "Test Approver"}
+        gate.APPROVER_AUTHORS = {ev_a["pubkey"][:8]}
+        gate.goal_yes.CONFIRMER_KEYS = {ev_c["pubkey"]: "cos-rh"}
+        gate.CONFIRMER_AUTHORS = {ev_c["pubkey"][:8]}
+        new_body = self.body("bridge, ci")
+        ch = GOAL_YES.criteria_hash(new_body)
+        approver_rec = (f"goal-yes: by=Test Approver author={ev_a['pubkey'][:8]} "
+                        f"criteria_sha256={ch} "
+                        f"order_sha256={GOAL_YES.order_hash(self.body('bridge'))} areas=bridge "
+                        f"yes=buzz:chan/{ev_a['id'] if good_approver_link else ev_bad['id']} at=t")
+        confirm_rec = (f"goal-yes: by=cos-rh author={ev_c['pubkey'][:8]} "
+                       f"criteria_sha256={ch} "
+                       f"order_sha256={GOAL_YES.order_hash(new_body)} areas=bridge,ci "
+                       f"yes=buzz:chan/{ev_c['id']} at=t")
+        comments = [{"user": {"login": "alcove-bot"}, "body": approver_rec},
+                    {"user": {"login": "alcove-bot"}, "body": confirm_rec}]
+        return gate, {"number": 1, "body": new_body}, comments, ev_a, ev_c
+
+    def test_gate_accepts_only_the_order_yes_line_from_cos_rh(self):
+        # The gate's own re-check of a confirmation's linked buzz event: an
+        # ordinary message from cos-rh that names the goal does not verify
+        # one, and neither does the right line with the wrong hash.
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gate = load_module("alcove_gate_confirm2", os.path.join(ALCOVE_BIN, "alcove-gate"))
             x = 0xC05E
             ev = signed_event(gate.goal_yes, "confirming the Order lines change on goal #1",
                               x, int(time.time()))
             self.src.write("buzz_events.json", [ev])
             gate.goal_yes.CONFIRMER_KEYS = {ev["pubkey"]: "cos-rh"}
             gate.CONFIRMER_AUTHORS = {ev["pubkey"][:8]}
+            oh = "1" * 64
             record = (f"goal-yes: by=cos-rh author={ev['pubkey'][:8]} "
-                      f"criteria_sha256={'0' * 64} order_sha256={'1' * 64} areas=bridge "
+                      f"criteria_sha256={'0' * 64} order_sha256={oh} areas=bridge "
                       f"yes=buzz:chan/{ev['id']} at=t")
-            self.assertTrue(gate._verify_yes("1", gate.YES_LINE.search(record)))
-            # A stranger's key never verifies, even on a well-formed record.
-            ev2 = signed_event(gate.goal_yes, "confirming goal #1", 0x99999, int(time.time()))
-            self.src.write("buzz_events.json", [ev2])
-            record2 = record.replace(ev["id"], ev2["id"]).replace(ev["pubkey"][:8], ev2["pubkey"][:8])
-            self.assertFalse(gate._verify_yes("1", gate.YES_LINE.search(record2)))
+            # An ordinary message naming the goal: not a confirmation.
+            self.assertFalse(gate._verify_yes("1", gate.YES_LINE.search(record)))
+            # The order-yes line with the record's own order hash verifies.
+            good = signed_event(gate.goal_yes, gate.goal_yes.order_yes_line("1", oh),
+                                x, int(time.time()))
+            self.src.write("buzz_events.json", [good])
+            self.assertTrue(gate._verify_yes("1", gate.YES_LINE.search(
+                record.replace(ev["id"], good["id"]))))
+            # The line with an older Order text's hash does not.
+            older = signed_event(gate.goal_yes, gate.goal_yes.order_yes_line("1", "2" * 64),
+                                 x, int(time.time()))
+            self.src.write("buzz_events.json", [older])
+            self.assertFalse(gate._verify_yes("1", gate.YES_LINE.search(
+                record.replace(ev["id"], older["id"]))))
+            # A stranger's key never verifies, even on the exact line.
+            stranger = signed_event(gate.goal_yes, gate.goal_yes.order_yes_line("1", oh),
+                                    0x99999, int(time.time()))
+            self.src.write("buzz_events.json", [stranger])
+            self.assertFalse(gate._verify_yes("1", gate.YES_LINE.search(
+                record.replace(ev["id"], stranger["id"]).replace(
+                    ev["pubkey"][:8], stranger["pubkey"][:8]))))
+
+    def test_an_approver_record_that_does_not_verify_carries_no_confirmation(self):
+        # The approver record below a confirmation is believed for its
+        # author field, and alcove-bot writes those comments, so that field
+        # alone proves nothing (staff review of PR 224): the gate verifies
+        # the approver record's link too, and holds the goal when it fails.
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gate, issue, comments, ev_a, ev_c = self._gate_with_confirmation(False)
+            self.assertIsNone(gate.approved(issue, comments, {}))
+            # With the approver's event verifying, the same confirmation
+            # carries: the fixtures, not the rule, are what failed above.
+            gate2, issue2, comments2, ev_a2, ev_c2 = self._gate_with_confirmation(True)
+            rec = gate2.approved(issue2, comments2, {})
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.group("author"), ev_c2["pubkey"][:8])
 
 
 if __name__ == "__main__":

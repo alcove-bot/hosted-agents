@@ -59,8 +59,10 @@ linked yes the gate verifies itself: the comment's author is one of the three
 GitHub logins, or the Buzz event is BIP340-signed by one of the three's
 pubkeys or Brian's Claude passing on Brian's yes, or by cos-rh confirming an
 Order-lines change on top of an approver's earlier record with the same
-criteria hash (Brian's third decision on the goal 4 plan, 2026-12-27), and it
-is about that goal)
+criteria hash, both records' links verified, the confirmation accepted only
+as the one order-yes line carrying the goal number and the Order section's
+full hash (Brian's third decision on the goal 4 plan, 2026-12-27; staff
+review of PR 224), and it is about that goal)
 that still has open checkboxes and has not moved for STALL_S also wakes,
 except while the order rule holds it (goal 4, section 1): a goal whose
 record carries an order hash and whose comes-after names an open approved
@@ -173,18 +175,21 @@ def author_of(c):
 def matched_record(issue, comments):
     """The newest goal-yes record comment written by alcove-bot (the only
     identity allowed to post a record) whose criteria hash matches the body,
-    or None. A criteria change or a record from any other commenter means the
-    goal has no approved record. A record with an order hash (a goal approved
-    after the order rule) must also match the body's Order section, so an
-    order-lines edit after the yes un-approves the goal exactly like a
-    criteria edit; a record with no order hash is a before-the-rule goal and
-    is never held for order. A confirmation record (by=cos-rh) counts only
-    when an approver's record with the same criteria hash appears before it
-    (Brian's third decision on the goal 4 plan, 2026-12-27)."""
+    as (record, base) or (None, None). A criteria change or a record from any
+    other commenter means the goal has no approved record. A record with an
+    order hash (a goal approved after the order rule) must also match the
+    body's Order section, so an order-lines edit after the yes un-approves
+    the goal exactly like a criteria edit; a record with no order hash is a
+    before-the-rule goal and is never held for order. A confirmation record
+    (by=cos-rh) counts only when an approver's record with the same criteria
+    hash appears before it (Brian's third decision on the goal 4 plan,
+    2026-12-27); base is that approver's record — the thing the confirmation
+    stands on, whose own link the caller verifies — and is the record itself
+    for every other record."""
     want = criteria_hash(issue.get("body") or "")
     want_order = goal_yes.order_hash(issue.get("body") or "")
     rec = None
-    approver_seen = False  # an approver's record with this criteria hash, seen so far
+    base = None  # the newest approver's record with this criteria hash seen so far
     for c in comments:
         if author_of(c) != GH_AUTHOR:
             continue
@@ -197,26 +202,31 @@ def matched_record(issue, comments):
             # Order-lines edit after the yes is exactly what a confirmation
             # repairs. It is not the matched record, only the proof.
             if m.group("author") in APPROVER_AUTHORS:
-                approver_seen = True
+                base = m
             continue
         if m.group("author") in CONFIRMER_AUTHORS:
             # A cos-rh confirmation (Brian's third decision, 2026-12-27):
             # it counts only on top of an approver's earlier record with the
             # same criteria hash, so it can never stand in for a first yes
             # or for new acceptance criteria.
-            if not approver_seen:
+            if base is None:
                 continue
         elif m.group("author") in APPROVER_AUTHORS:
-            approver_seen = True
+            base = m
         rec = m
-    return rec
+    return (rec, base) if rec is not None else (None, None)
 
 
 def approved(issue, comments, state):
     """A matched record only counts when the gate verifies its linked yes
-    itself (see verify_yes)."""
-    rec = matched_record(issue, comments)
+    itself (see verify_yes). A confirmation counts only when the approver's
+    record it stands on verifies too (staff review of PR 224, 2026-12-27):
+    alcove-bot writes every record comment, so a record's author field alone
+    proves nothing, and the newest link is cos-rh's."""
+    rec, base = matched_record(issue, comments)
     if rec is None:
+        return None
+    if base is not rec and not verify_yes(str(issue["number"]), base, state):
         return None
     return rec if verify_yes(str(issue["number"]), rec, state) else None
 
@@ -252,8 +262,17 @@ def _verify_yes(issue_n, m):
                 if not goal_yes.verify_event(e):
                     return False
                 pk = str(e.get("pubkey") or "").lower()
-                if author != pk[:8] or (pk not in APPROVERS
-                                        and pk not in goal_yes.CONFIRMER_KEYS):
+                if author != pk[:8]:
+                    return False
+                if pk in goal_yes.CONFIRMER_KEYS:
+                    # A confirmation record: cos-rh's key is accepted for
+                    # the order-yes line only, checked against the order
+                    # hash in the record (staff review of PR 224,
+                    # 2026-12-27). Any other message from that key — even
+                    # one naming the goal — proves nothing.
+                    return goal_yes.is_order_yes(str(e.get("content") or ""),
+                                                 issue_n, m.group("order"))
+                if pk not in APPROVERS:
                     return False
                 return goal_yes.mentions_issue(str(e.get("content") or ""), issue_n)
         return False
@@ -780,15 +799,15 @@ def self_test():
 
     comments = [{"user": {"login": "stranger"}, "body": "noise"},
                 rec(h1)]
-    check("record matches", bool(matched_record({"body": body}, comments)), True)
+    check("record matches", bool(matched_record({"body": body}, comments)[0]), True)
     check("criteria change unapproves",
-          bool(matched_record({"body": body.replace("tests pass", "tests pass!")}, comments)), False)
+          bool(matched_record({"body": body.replace("tests pass", "tests pass!")}, comments)[0]), False)
     check("wrong hash not approved",
           bool(matched_record({"body": body}, [{"body": "goal-yes: by=x author=y criteria_sha256="
-                                     + "0" * 64 + " yes=z at=t"}])), False)
+                                     + "0" * 64 + " yes=z at=t"}])[0]), False)
     # A record from anyone but alcove-bot never counts, even well formed.
     forged = [rec(h1, login="stranger")]
-    check("record from a stranger ignored", matched_record({"body": body}, forged), None)
+    check("record from a stranger ignored", matched_record({"body": body}, forged), (None, None))
     # A real record's by= carries spaces (the old \S+ gate never matched it).
     m = YES_LINE.search(rec(h1)["body"])
     check("by with spaces", m.group("by"), "Brian Bouterse")
@@ -813,20 +832,20 @@ def self_test():
                 f"at=2026-12-23T00:00:00Z"}
 
     check("post-rule record matches",
-          bool(matched_record({"body": obody}, [orec(oh)])), True)
+          bool(matched_record({"body": obody}, [orec(oh)])[0]), True)
     check("order-lines edit un-approves",
-          bool(matched_record({"body": obody.replace("areas: bridge", "areas: ci")}, [orec(oh)])), False)
+          bool(matched_record({"body": obody.replace("areas: bridge", "areas: ci")}, [orec(oh)])[0]), False)
     check("whitespace edit in Order keeps approval",
           bool(matched_record({"body": obody.replace("areas: bridge\n\n## Approach",
                                                      "areas: bridge  \n\n\n## Approach")},
-                              [orec(oh)])), True)
+                              [orec(oh)])[0]), True)
     check("pre-rule record never held for order",
-          bool(matched_record({"body": obody}, [orec(None)])), True)
+          bool(matched_record({"body": obody}, [orec(None)])[0]), True)
     check("pre-rule record valid with no Order section",
-          bool(matched_record({"body": body}, [orec(None, h1)])), True)
+          bool(matched_record({"body": body}, [orec(None, h1)])[0]), True)
     check("criteria edit still un-approves with order fields",
           bool(matched_record({"body": obody.replace("- it works", "- it works!")},
-                              [orec(oh)])), False)
+                              [orec(oh)])[0]), False)
 
     # The order hold (goal 4, section 1): only a record with an order hash
     # is held, and only while its comes-after names something. The
@@ -862,24 +881,29 @@ def self_test():
 
     new_order = goal_yes.order_hash(obody.replace("comes-after: none", "comes-after: #2"))
     approver_and_confirmation = [crec(ch, "decko", oh), crec(ch, cos8, new_order)]
-    check("confirmation on an approver's record matches",
-          bool(matched_record({"body": obody.replace("comes-after: none", "comes-after: #2")},
-                              approver_and_confirmation)), True)
+    mrec, mbase = matched_record({"body": obody.replace("comes-after: none", "comes-after: #2")},
+                                  approver_and_confirmation)
+    check("confirmation on an approver's record matches", bool(mrec), True)
+    check("confirmation stands on the approver's record", mbase.group("author"), "decko")
     check("confirmation alone never approves",
           bool(matched_record({"body": obody.replace("comes-after: none", "comes-after: #2")},
-                              [crec(ch, cos8, new_order)])), False)
+                              [crec(ch, cos8, new_order)])[0]), False)
     check("confirmation after a criteria edit never approves",
           bool(matched_record({"body": obody.replace("- it works", "- it works!")},
-                              approver_and_confirmation)), False)
+                              approver_and_confirmation)[0]), False)
     check("confirmation before the approver's record never approves",
           bool(matched_record({"body": obody.replace("comes-after: none", "comes-after: #2")},
-                              list(reversed(approver_and_confirmation)))), False)
+                              list(reversed(approver_and_confirmation)))[0]), False)
     # A confirmation keeps counting after the approver's record below it
     # stops matching the body (an Order-lines edit was the point): the
     # newest matching record is the confirmation itself.
     check("approver's older record may stop matching",
           matched_record({"body": obody.replace("comes-after: none", "comes-after: #2")},
-                         approver_and_confirmation).group("author"), cos8)
+                         approver_and_confirmation)[0].group("author"), cos8)
+    # An approver's own matching record is its own base: there is nothing
+    # below it to verify separately.
+    solo = matched_record({"body": obody}, [orec(oh)])
+    check("approver's record is its own base", solo[0] is solo[1], True)
     check("open steps", bool(OPEN_STEP.search("- [ ] first\n- [x] done")), True)
     check("no open steps", bool(OPEN_STEP.search("- [x] done")), False)
     check("mr numbers", mr_numbers(
