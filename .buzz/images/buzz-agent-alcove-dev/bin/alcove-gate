@@ -1757,22 +1757,28 @@ def self_test():
         check("live holder: still nothing spawned", spawned, [])
         # the success path: lease taken before spawn, claim names the task
         give_lease("3", "t3")
+        # The synthetic pids sit above the kernel's pid ceiling (pid_max
+        # tops out at 2**22), so they are never a live process on any
+        # machine and the takeover below is deterministic; a small pid
+        # like 4242 can be a real runner process, which flipped this
+        # check red on CI on 2026-12-27 while the tested code was right.
+        dead_pid, dead_pid2 = 2 ** 31, 2 ** 31 + 1
         ok_start = start_goal_task(st, now, [], "3", g3,
-                                   spawn=lambda acp, tf, td, wd: spawned.append(tf) or 4242)
+                                   spawn=lambda acp, tf, td, wd: spawned.append(tf) or dead_pid)
         check("start under the cap", ok_start, True)
         check("spawned exactly one task", len(spawned), 1)
         c3 = read_claim("3")
         check("claim names the task", (c3 or {}).get("holder", {}).get("task_id"), f"goal-3-{now}")
-        check("claim names the spawned pid", (c3 or {}).get("holder", {}).get("pid"), 4242)
+        check("claim names the spawned pid", (c3 or {}).get("holder", {}).get("pid"), dead_pid)
         check("the spawn leaves the thread alone", (c3 or {}).get("thread"), None)
         # the spawned pid replaces the gate's own in the holder, start time
         # and all; a thread recorded between take and spawn survives
         set_claim_thread("3", f"goal-3-{now}", "root-3")
         ok_start = start_goal_task(st, now + 1, [], "3", g3,
-                                   spawn=lambda acp, tf, td, wd: spawned.append(tf) or 4243)
+                                   spawn=lambda acp, tf, td, wd: spawned.append(tf) or dead_pid2)
         c3 = read_claim("3")
         check("second task keeps the recorded thread", (c3 or {}).get("thread"), "root-3")
-        check("second claim names the new pid", (c3 or {}).get("holder", {}).get("pid"), 4243)
+        check("second claim names the new pid", (c3 or {}).get("holder", {}).get("pid"), dead_pid2)
         task = json.load(open(spawned[0]))
         check("task file shape",
               (task["version"], task["taskId"], task["maxDurationMs"]),

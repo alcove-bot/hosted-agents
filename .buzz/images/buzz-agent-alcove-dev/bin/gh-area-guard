@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""gh-area-guard: the hard area rule at the merge queue (goal 4, section 4).
+
+  gh-area-guard <pr> <head-sha>      # run by the gh wrapper's queue branch
+  GH_AREA_GUARD_SELFTEST=1 gh-area-guard   # run the pure-function tests and exit
+
+The gate's unnamed-area wake is only the early hint; this is the hard check,
+and it runs on the broker side, where the token lives, just before the
+enqueue mutation. It refuses `gh queue` for a pull request in
+alcove-ai/alcove when:
+
+  - the pull request names no goal ticket (a 'Goal:' line carrying
+    https://github.com/alcove-ai/alcove-goals/issues/<n>, the shape the
+    goal pull requests already use);
+  - its goal has no valid yes: no goal-yes record on the goal ticket, or
+    the recorded hashes do not match the ticket body. The record logic is
+    goal-yes's own, imported, so the gate, the recorder and this guard can
+    never disagree about what a valid record is;
+  - a goal approved under the order rule has a comes-after goal that is
+    not closed as completed (state_reason completed, not just closed);
+  - or any file the pull request changes is outside the goal's named
+    areas. The fixed area table below maps each shared corner of the
+    alcove tree to exactly one area, and a file no area covers is refused
+    with the reason, never silently passed. The common set (everything
+    under docs/, documentation files, test files, go.mod and go.sum)
+    passes for any goal. A renamed file is checked under both its names,
+    so a move out of an area cannot hide behind its new name.
+
+A list that pages past what the guard reads (more than 1000 comments or
+reviews, or a changed-files count that does not match what was read) is
+unknown, not clean, and the queue refuses rather than checking a
+partial list.
+
+A line-fix passes the area rule and the order rule one way only: the
+standing reviewer's approval (hosted-pulp-bot, cos-rh's shared GitHub
+identity) on the pull request's current head, whose body names the stopped
+release ('line-fix: v0.63.17') and which is newer than the stop, read from
+the promoter's alcove-line status on main. The yes check still applies to
+a line-fix pull request; only the area and order checks are bypassed.
+Nothing else passes: not a link in the body, not an ordinary approval, not
+a line-fix while the line is open.
+
+Goals approved before the order rule carry records with no order hash.
+They keep passing with a valid criteria hash alone, exactly as before, and
+the area and order checks never apply to them (goal 4's legacy line).
+
+The tool never mutates anything: it reads and refuses. Errors print as
+'gh: queue: ...' so the caller sees a refusal, never a crash.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPO = "alcove-ai/alcove"
+# The standing reviewer's GitHub identity: cos-rh pushes reviews as
+# hosted-pulp-bot, the login the org chart maps to cos-rh (shared with
+# PulpBot and experiments-rh; the promoter's statuses come from it too).
+REVIEWER_LOGIN = "hosted-pulp-bot"
+LINE_CONTEXT = "alcove-line"
+LINE_STOP = re.compile(r"^stopped at (v\S+) on (\S+) since (\S+)")
+# The named release in a line-fix approval: compared whole, never as a
+# substring, so 'line-fix: v0.63.17' does not validate a stop at v0.63.1.
+LINE_FIX_TAG = re.compile(r"line-fix:\s*(v\S+)")
+# 'Goal: <issues/4 url>' (the shape PRs 820/821 use) or the short
+# 'Goal: alcove-ai/alcove-goals#4' spelling; nothing else counts.
+GOAL_LINK = re.compile(
+    r"Goal:\s*(?:https://github\.com/alcove-ai/alcove-goals/issues/(\d+)"
+    r"|alcove-ai/alcove-goals#(\d+))")
+# The fixed area table (goal 4, section 4): every shared file maps to
+# exactly one area, first match wins, and adding or moving a line is a
+# reviewed code change, the same as the area list in goal-yes. A file that
+# no rule below covers and no goal named is refused with the reason: the
+# reviewer then extends the table or the goal names the area, and the
+# refusal says which.
+#   migrations  the bridge's SQL migrations and their check scripts
+#   bridge      the bridge server, its auth backend and its client libs
+#   gate        the gate proxy
+#   cli         the alcove CLI and what it installs
+#   web         the web UI
+#   staging-tests  the post-promotion staging suite
+#   ci          CI and the release tooling
+#   skiff       the task container images
+#   deploy      the repo's own deploy templates
+AREA_TABLE = (
+    ("internal/bridge/migrations/", "migrations"),
+    ("scripts/check-migration", "migrations"),
+    ("internal/bridge/", "bridge"),
+    ("cmd/bridge/", "bridge"),
+    ("internal/auth/", "bridge"),
+    ("internal/hail/", "bridge"),
+    ("internal/ledger/", "bridge"),
+    ("internal/runtime/", "bridge"),
+    ("build/Containerfile.bridge", "bridge"),
+    ("internal/gate/", "gate"),
+    ("cmd/gate/", "gate"),
+    ("build/Containerfile.gate", "gate"),
+    ("cmd/alcove/", "cli"),
+    ("build/alcove-credential-helper", "cli"),
+    ("scripts/install.", "cli"),
+    ("web/", "web"),
+    ("staging-tests/", "staging-tests"),
+    ("internal/releasetag/", "ci"),
+    ("cmd/release-tag/", "ci"),
+    (".github/", "ci"),
+    ("build/Containerfile.skiff-", "skiff"),
+    ("cmd/skiff-init/", "skiff"),
+    ("deploy/", "deploy"),
+    # The rest of the reviewer's mapping (bench 2026-12-27): top-level
+    # helpers in cmd/ follow what they build or poke, the bridge's own
+    # example config is bridge, and the repo-wide build and CI files are
+    # ci. These sit below the more specific entries above, so
+    # scripts/check-migrations.sh stays migrations and scripts/install.*
+    # stays cli.
+    ("alcove.yaml.example", "bridge"),
+    ("cmd/debug-env/", "bridge"),
+    ("cmd/hashpw/", "bridge"),
+    ("cmd/shim/", "bridge"),
+    ("cmd/test-agent/", "bridge"),
+    ("build/Containerfile.mcp-test", "ci"),
+    ("build/certs/", "ci"),
+    ("Makefile", "ci"),
+    (".containerignore", "ci"),
+    (".gitignore", "ci"),
+    (".air.toml", "ci"),
+    ("scripts/", "ci"),
+    (".staging-drill", "staging-tests"),
+)
+# Top-level Go files under internal/ (internal/types.go and its future
+# neighbors) belong to the bridge: the types the bridge and its client
+# libs share (the reviewer's mapping). Expressed as a regex because the
+# table is prefixes; the subpackages above are covered by the table.
+AREA_RULES = (
+    (re.compile(r"internal/[^/]+\.go$"), "bridge"),
+)
+# The common set every goal's areas include (goal 4, section 4):
+# everything under docs/, documentation files elsewhere, test files,
+# go.mod and go.sum. A docs-only or test-only change passes for any goal.
+COMMON_DOC = re.compile(r"\.(md|rst|txt)$")
+COMMON_TEST = re.compile(r"(_test\.(go|py|sh|rb)$|^test[-_].*\.(sh|py|bats)$|^test_.+\.(py|sh)$)")
+COMMON_FILES = ("go.mod", "go.sum")
+COMMON_DIRS = ("docs/",)
+
+
+def _load_goal_yes():
+    """goal-yes as a module, from beside this file (deployed both live in
+    /usr/local/bin, both in bin/ in a checkout): the record line, the
+    normalized hashing and the order parsing are defined once, so a change
+    to any of them cannot fork between the tools."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "goal-yes")
+    spec = importlib.util.spec_from_file_location(
+        "goal_yes", path, loader=importlib.machinery.SourceFileLoader("goal_yes", path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gy = _load_goal_yes()
+
+
+class Refusal(Exception):
+    """A refused enqueue: the message is the reason, printed as the
+    wrapper's own refusal, never as a crash."""
+
+
+def goal_of(body):
+    m = GOAL_LINK.search(body or "")
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+def area_of(path, areas):
+    """The area check for one file: None when the goal may change it
+    (its own area, the common set), else the refusal reason."""
+    base = path.rsplit("/", 1)[-1]
+    if base in COMMON_FILES or COMMON_DOC.search(base):
+        return None
+    if COMMON_TEST.search(base):
+        return None
+    if path.startswith(COMMON_DIRS):
+        return None
+    for prefix, area in AREA_TABLE:
+        if path.startswith(prefix):
+            if area in areas:
+                return None
+            return (f"{path} belongs to area {area}; the goal names "
+                    f"{', '.join(areas) if areas else 'no area'}")
+    for pattern, area in AREA_RULES:
+        if pattern.search(path):
+            if area in areas:
+                return None
+            return (f"{path} belongs to area {area}; the goal names "
+                    f"{', '.join(areas) if areas else 'no area'}")
+    return f"no area covers {path}; the area table in gh-area-guard maps it, or the refusal stands"
+
+
+def paths_of(file_entries):
+    """Every path a pull request's file entries touch: the current name
+    and, for a rename, the name it left (previous_filename). A move from
+    web/x.go to internal/bridge/x.go takes a file out of web, so the old
+    name is checked under web too, not only the new name under bridge."""
+    out = []
+    for f in file_entries or []:
+        out.append(f.get("filename"))
+        prev = f.get("previous_filename")
+        if prev and prev != f.get("filename"):
+            out.append(prev)
+    return out
+
+
+def line_stop(statuses):
+    """The stopped line out of main's statuses, newest first: None when the
+    line is open, else (tag, since_iso). A stopped description that does
+    not parse is still a stop, with an unknown tag: it can never validate a
+    line-fix, and that refusal names it."""
+    for s in statuses or []:
+        if (s.get("context") or "") != LINE_CONTEXT:
+            continue
+        if s.get("state") == "success":
+            return None
+        m = LINE_STOP.match(s.get("description") or "")
+        return (m.group(1), m.group(3)) if m else ("unknown", "")
+    return None
+
+
+def line_fix_pass(reviews, head_sha, stop):
+    """The line-fix exception (goal 4, section 4). stop is line_stop's
+    result for main; reviews are the pull request's, newest first. Returns
+    None when the exception applies, else the reason it does not."""
+    shaped = [r for r in reviews or []
+              if (r.get("user") or {}).get("login") == REVIEWER_LOGIN
+              and r.get("state") == "APPROVED"
+              and "line-fix:" in (r.get("body") or "")]
+    if not shaped:
+        return f"no approval by {REVIEWER_LOGIN} names a stopped release with a line-fix"
+    if stop is None:
+        return "the line is open, so no line-fix bypasses the area and order rules"
+    tag, since = stop
+    named = [r for r in shaped if tag in LINE_FIX_TAG.findall(r.get("body") or "")]
+    if not named:
+        return (f"no approval by {REVIEWER_LOGIN} on head {head_sha[:7]} names the stopped "
+                f"release with 'line-fix: {tag}'")
+    for r in named:
+        if r.get("commit_id") != head_sha:
+            continue
+        if since and (r.get("submitted_at") or "") <= since:
+            continue
+        return None
+    return (f"the line-fix approval naming {tag} is not on the head being queued or is not "
+            f"newer than the stop at {since}")
+
+
+def chain_open(goal_n, order_info):
+    """The comes-after chain of goal_n through order_info
+    {n: state, state_reason, comes_after}: the predecessors that are not
+    closed as completed, oldest-blocking first. A link goal-yes's order
+    rule already refused (a circle) is walked defensively and stops."""
+    blocked = []
+    seen, cur = set(), goal_n
+    while cur not in seen:
+        seen.add(cur)
+        info = order_info.get(cur) or {}
+        ca = info.get("comes_after")
+        if ca is None:
+            break
+        pred = order_info.get(ca)
+        if pred is None:
+            blocked.append((ca, "not an issue in the goals repo"))
+            break
+        if pred.get("state") != "closed" or pred.get("state_reason") != "completed":
+            why = pred.get("state") or "unknown"
+            if pred.get("state_reason"):
+                why = f"{why} ({pred['state_reason']})"
+            blocked.append((ca, why))
+            break
+        cur = ca
+    return blocked
+
+
+def check_queue(goal_n, issue, comments, files, statuses, reviews, head_sha, order_info=None):
+    """The whole rule, pure: all data in, None or a Refusal out, so the
+    selftests run exactly the code the broker path runs.
+
+    issue/comments: the goal ticket and its comments (GitHub API shape).
+    files: the pull request's changed paths. statuses: main's commit
+    statuses. reviews: the pull request's reviews. head_sha: the head being
+    queued. order_info: the comes-after chain main already walked,
+    {n: state, state_reason, comes_after}, the goal itself included.
+    """
+    body = issue.get("body") or ""
+    rec = gy.record_of(body, comments)
+    if rec is None:
+        raise Refusal(f"goal #{goal_n} has no valid goal-yes record "
+                      "(no record comment, or the recorded hashes do not match the ticket body)")
+    # A record with no order hash is a before-the-rule goal: a valid
+    # criteria hash is all the queue wrapper asks of it, exactly as today.
+    if rec.group("order") is None:
+        return None
+    areas = rec.group("areas").split(",")
+    sec = gy.order_section(body)
+    parsed = gy.parse_order(sec) if sec is not None else {}
+    # The record's order hash matched the body, so the section parsed when
+    # it was recorded; a refusal here is a tool bug, not a data state.
+    if "error" in parsed:
+        raise Refusal(f"goal #{goal_n}'s Order section no longer parses: {parsed['error']}")
+    line_fix = line_fix_pass(reviews, head_sha, line_stop(statuses))
+    if parsed.get("comes_after") is not None:
+        info = dict(order_info or {})
+        info.setdefault(goal_n, {"comes_after": parsed["comes_after"]})
+        blocked = chain_open(goal_n, info)
+        if blocked and line_fix is not None:
+            n, why = blocked[0]
+            raise Refusal(f"the order rule: comes-after #{n} is {why}, not closed as completed; "
+                          f"a line-fix would pass this ({line_fix})")
+    bad = [reason for reason in (area_of(p, areas) for p in files) if reason]
+    if bad and line_fix is not None:
+        raise Refusal(f"the area rule: {line_fix}; outside the goal's areas: "
+                      f"{'; '.join(bad[:5])}{' and more' if len(bad) > 5 else ''}")
+    return None
+
+
+def main(argv):
+    args = argv[1:]
+    if os.environ.get("GH_AREA_GUARD_SELFTEST"):
+        return self_test()
+    if len(args) != 2 or not args[0].isdigit() or not re.fullmatch(r"[0-9a-f]{40}", args[1]):
+        print("gh: queue: gh-area-guard takes a pull request number and its full 40-hex head sha", file=sys.stderr)
+        return 2
+    pr, want_head = args
+    real_gh = os.environ.get("GH_AREA_GUARD_GH", "/usr/bin/gh")
+
+    def gh(path):
+        p = subprocess.run([real_gh, "api", path], capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            raise Refusal(f"cannot read {path}: {p.stderr.strip()[:160]}")
+        return json.loads(p.stdout)
+
+    def paged(path_fmt):
+        """One list page by page, up to 10 pages of 100: (items,
+        truncated). truncated means page 10 came back full, so more may
+        exist that this never saw."""
+        out, sep = [], "&" if "?" in path_fmt else "?"
+        for page in range(1, 11):
+            batch = gh(f"{path_fmt}{sep}per_page=100&page={page}")
+            out.extend(batch)
+            if len(batch) < 100:
+                return out, False
+        return out, True
+
+    pull = gh(f"repos/{REPO}/pulls/{pr}")
+    head_sha = ((pull.get("head") or {}).get("sha") or "")
+    if head_sha != want_head:
+        raise Refusal(f"head moved: the pull request is at {head_sha[:7]}, not the {want_head[:7]} being queued")
+    goal_n = goal_of(pull.get("body") or "")
+    if goal_n is None:
+        raise Refusal(f"pull request {pr} names no goal ticket; its body needs a 'Goal:' line "
+                      "carrying the alcove-ai/alcove-goals issue")
+    issue = gh(f"repos/{gy.REPO}/issues/{goal_n}")
+    if "pull_request" in issue:
+        raise Refusal(f"the Goal: line names #{goal_n}, which is a pull request, not a goal ticket")
+    comments, truncated = paged(f"repos/{gy.REPO}/issues/{goal_n}/comments")
+    if truncated:
+        raise Refusal(f"goal #{goal_n} has more than 1000 comments, so the goal-yes record "
+                      "cannot be confirmed; refusing rather than checking a partial list")
+
+    # The order chain: every comes-after goal fetched, closed ones included,
+    # until the chain ends. A 404 inside the walk is named, not flattened
+    # into a pass.
+    order_info = {}
+    body = issue.get("body") or ""
+    sec = gy.order_section(body)
+    parsed = gy.parse_order(sec) if sec is not None else {"comes_after": None}
+    cur = parsed.get("comes_after")
+    order_info[goal_n] = {"state": issue.get("state"), "state_reason": issue.get("state_reason"),
+                          "comes_after": cur}
+    seen = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        try:
+            pred = gh(f"repos/{gy.REPO}/issues/{cur}")
+        except Refusal as e:
+            if "HTTP 404" in str(e):
+                order_info[cur] = None
+                break
+            raise Refusal(f"the lookup of comes-after #{cur} failed, so its state is unknown: {e}")
+        order_info[cur] = {"state": pred.get("state"), "state_reason": pred.get("state_reason"),
+                           "comes_after": None}
+        if "pull_request" in pred:
+            order_info[cur] = None
+            break
+        pbody = pred.get("body") or ""
+        psec = gy.order_section(pbody)
+        pparsed = gy.parse_order(psec) if psec is not None else {"comes_after": None}
+        if "error" in pparsed:
+            pparsed = {"comes_after": None}
+        order_info[cur]["comes_after"] = pparsed.get("comes_after")
+        cur = pparsed.get("comes_after")
+
+    file_entries, _ = paged(f"repos/{REPO}/pulls/{pr}/files")
+    changed = pull.get("changed_files")
+    # Ten pages cover at most 1000 entries; anything bigger (or a
+    # changed_files count that does not match what was read) is unknown,
+    # not clean, and refuses instead of checking a partial file list.
+    if not isinstance(changed, int) or len(file_entries) != changed:
+        raise Refusal(f"pull request {pr} lists {len(file_entries)} changed file entries "
+                      f"where its changed_files says {changed}; the file list is unknown, "
+                      "so the area rule refuses")
+    files = paths_of(file_entries)
+    reviews, truncated = paged(f"repos/{REPO}/pulls/{pr}/reviews")
+    if truncated:
+        raise Refusal(f"pull request {pr} has more than 1000 reviews, so a line-fix approval "
+                      "cannot be confirmed; refusing rather than checking a partial list")
+    statuses = paged(f"repos/{REPO}/commits/main/statuses")[0] if any(
+        (r.get("user") or {}).get("login") == REVIEWER_LOGIN and "line-fix:" in (r.get("body") or "")
+        for r in reviews) else []
+    check_queue(goal_n, issue, comments, files, statuses, reviews, head_sha, order_info)
+    return 0
+
+
+def self_test():
+    ok = True
+
+    def check(name, got, want):
+        nonlocal ok
+        if got != want:
+            ok = False
+            print(f"FAIL {name}: want {want!r}, got {got!r}")
+
+    def refused(name, fn, *a, **kw):
+        nonlocal ok
+        try:
+            fn(*a, **kw)
+        except Refusal as e:
+            return str(e)
+        ok = False
+        print(f"FAIL {name}: expected a refusal")
+        return ""
+
+    # The goal link: the two spellings, and the shapes that do not count.
+    check("url link", goal_of("x\nGoal: https://github.com/alcove-ai/alcove-goals/issues/4 (deliverable 1).\n"), 4)
+    check("short link", goal_of("Goal: alcove-ai/alcove-goals#7\n"), 7)
+    check("no link", goal_of("no goal here"), None)
+    check("other repo link", goal_of("Goal: https://github.com/alcove-ai/alcove/issues/9"), None)
+
+    # The area table and the common set. Each mapped file passes for its
+    # own area and is refused for another; an unmapped file is refused
+    # whatever the goal names, with the reason carrying the path.
+    for path, want in (
+        ("internal/bridge/api.go", "bridge"), ("cmd/bridge/main.go", "bridge"),
+        ("internal/bridge/migrations/045_x.sql", "migrations"),
+        ("scripts/check-migrations.sh", "migrations"), ("internal/gate/main.go", "gate"),
+        ("cmd/alcove/main.go", "cli"), ("web/js/app.js", "web"),
+        ("staging-tests/run.sh", "staging-tests"), (".github/workflows/ci.yml", "ci"),
+        ("cmd/release-tag/main.go", "ci"), ("build/Containerfile.skiff-base", "skiff"),
+        ("cmd/skiff-init/main.go", "skiff"), ("deploy/openshift/template.yaml", "deploy"),
+        ("internal/auth/auth.go", "bridge"), ("internal/runtime/podman.go", "bridge"),
+        # The reviewer's mapping (bench 2026-12-27): the 13 files of the
+        # 40 merged pull requests that the thin table would have refused.
+        ("internal/types.go", "bridge"), ("alcove.yaml.example", "bridge"),
+        ("cmd/debug-env/main.go", "bridge"), ("cmd/hashpw/main.go", "bridge"),
+        ("cmd/shim/main.go", "bridge"), ("cmd/test-agent/main.go", "bridge"),
+        ("build/Containerfile.mcp-test", "ci"), ("build/certs/ca.pem", "ci"),
+        ("Makefile", "ci"), (".containerignore", "ci"), (".gitignore", "ci"),
+        (".air.toml", "ci"), ("scripts/k3s-setup.sh", "ci"),
+        (".staging-drill/config", "staging-tests"),
+        ("starter-agents/agent.yaml", None), ("build/Containerfile.dev", None),
+    ):
+        if want is None:
+            reason = area_of(path, {a for _, a in AREA_TABLE} | {a for _, a in AREA_RULES})
+            check(f"unmapped {path} refused", reason is not None and f"no area covers {path}" in reason, True)
+        else:
+            check(f"own area {path}", area_of(path, {want}), None)
+            other = "cli" if want != "cli" else "bridge"
+            check(f"other area {path} refused", area_of(path, {other}) is not None, True)
+    # The common set passes for a goal with no area at all.
+    for path in ("docs/changelog.md", "docs/design/menus.txt", "README.md",
+                 "internal/bridge/api_test.go",
+                 "scripts/test-credentials.sh", "test_foo.py", "go.mod", "go.sum"):
+        check(f"common {path}", area_of(path, set()), None)
+    check("non-test .go not common", area_of("internal/bridge/api.go", set()) is not None, True)
+
+    # Renames: both names are checked, so a move out of an uncovered
+    # area cannot hide behind its new name (review item 1).
+    check("plain file", paths_of([{"filename": "web/app.js"}]), ["web/app.js"])
+    check("rename lists both", paths_of([{"filename": "internal/bridge/x.go",
+                                          "previous_filename": "web/x.go"}]),
+          ["internal/bridge/x.go", "web/x.go"])
+    check("same-dir rename", paths_of([{"filename": "internal/bridge/y.go",
+                                        "previous_filename": "internal/bridge/x.go"}]),
+          ["internal/bridge/y.go", "internal/bridge/x.go"])
+
+    # Records: valid, stale and legacy, through goal-yes's own logic.
+    goal_body = ("## Goal\nx\n\n## Acceptance criteria\n- works\n\n"
+                 "## Order\ncomes-after: none\nareas: bridge\n")
+    chash, ohash = gy.criteria_hash(goal_body), gy.order_hash(goal_body)
+
+    def rec_comment(author, ch, oh=None, areas="bridge", at="2026-12-27T00:00:00Z"):
+        line = (f"goal-yes: by=X author={author} criteria_sha256={ch}"
+                + (f" order_sha256={oh} areas={areas}" if oh else "")
+                + f" yes=buzz:x/{author} at={at}")
+        return {"user": {"login": "alcove-bot"}, "body": line}
+
+    good = [rec_comment("bmbouter", chash, ohash)]
+    stale = [rec_comment("bmbouter", "0" * 64, ohash)]
+    legacy = [rec_comment("bmbouter", chash)]
+    order_edited = [rec_comment("bmbouter", chash, ohash)]
+    edited_body = goal_body.replace("areas: bridge", "areas: gate\n")
+
+    # The line state out of statuses, newest first.
+    def st(state, desc, ctx=LINE_CONTEXT):
+        return {"context": ctx, "state": state, "description": desc}
+    check("open line", line_stop([st("success", "open")]), None)
+    check("stopped line", line_stop([st("failure", "stopped at v0.63.17 on 2021315 since 2026-12-26T21:38:17Z")]),
+          ("v0.63.17", "2026-12-26T21:38:17Z"))
+    check("stopped not parsing", line_stop([st("failure", "stopped, no shape")]), ("unknown", ""))
+    check("other context ignored", line_stop([st("success", "open", "alcove-production")]), None)
+
+    # The line-fix exception.
+    def rev(login="hosted-pulp-bot", state="APPROVED", body="", commit="h" * 40, at="2026-12-27T01:00:00Z"):
+        return {"user": {"login": login}, "state": state, "body": body,
+                "commit_id": commit, "submitted_at": at}
+    stop = ("v0.63.17", "2026-12-26T21:38:17Z")
+    head = "a" * 40
+    lf = f"line-fix: v0.63.17"
+    check("line-fix passes", line_fix_pass([rev(body=lf, commit=head)], head, stop), None)
+    check("no line-fix while open",
+          line_fix_pass([rev(body=lf, commit=head)], head, None) is not None, True)
+    check("wrong tag", line_fix_pass([rev(body="line-fix: v0.63.18", commit=head)], head, stop) is not None, True)
+    # The tag is compared whole, never as a substring: a stop at v0.63.1
+    # is not covered by 'line-fix: v0.63.17' (review item 3).
+    check("longer tag does not cover a shorter stop",
+          line_fix_pass([rev(body=lf, commit=head)], head, ("v0.63.1", "2026-12-26T21:38:17Z")) is not None, True)
+    check("exact shorter tag passes",
+          line_fix_pass([rev(body="line-fix: v0.63.1", commit=head)], head,
+                        ("v0.63.1", "2026-12-26T21:38:17Z")), None)
+    check("tag with trailing words does not cover another stop",
+          line_fix_pass([rev(body="line-fix: v0.63.17 for the bridge", commit=head)], head,
+                        ("v0.63.1", "2026-12-26T21:38:17Z")) is not None, True)
+    check("wrong login", line_fix_pass([rev(login="bmbouter", body=lf, commit=head)], head, stop) is not None, True)
+    check("ordinary approval", line_fix_pass([rev(body="approve", commit=head)], head, stop) is not None, True)
+    check("old head", line_fix_pass([rev(body=lf, commit="b" * 40)], head, stop) is not None, True)
+    check("before the stop", line_fix_pass([rev(body=lf, commit=head, at="2026-12-26T20:00:00Z")], head, stop) is not None, True)
+
+    # The order chain.
+    oi = {5: {"state": "open", "state_reason": None, "comes_after": None},
+          4: {"state": "closed", "state_reason": "completed", "comes_after": 5}}
+    check("open predecessor", chain_open(4, oi), [(5, "open")])
+    oi[5] = {"state": "closed", "state_reason": "completed", "comes_after": None}
+    check("completed chain", chain_open(4, oi), [])
+    oi[5] = {"state": "closed", "state_reason": "not_planned", "comes_after": None}
+    check("not-planned close", chain_open(4, oi), [(5, "closed (not_planned)")])
+    oi[5] = None
+    check("missing predecessor", chain_open(4, oi), [(5, "not an issue in the goals repo")])
+    check("no comes-after", chain_open(4, {4: {"comes_after": None}}), [])
+
+    # The whole rule, end to end, on fixtures. order_oi is the chain the
+    # broker path walks before this call: the goal with an open predecessor.
+    def queue_check(goal_n, body, comments, files, statuses=(), reviews=(), head="a" * 40,
+                    order_info=None):
+        return check_queue(goal_n, {"body": body, "state": "open", "state_reason": None},
+                           list(comments), list(files), list(statuses), list(reviews), head,
+                           order_info)
+
+    # A4: no valid yes is refused (no record at all, and a stale one).
+    r = refused("no record", queue_check, 4, goal_body, [], ["internal/bridge/api.go"])
+    check("no record reason", "no valid goal-yes record" in r, True)
+    r = refused("stale record", queue_check, 4, goal_body, stale, ["internal/bridge/api.go"])
+    check("stale reason", "no valid goal-yes record" in r, True)
+    # A valid yes with a predecessor still open is refused; the same yes
+    # with the predecessor closed as completed passes.
+    body_pred = goal_body.replace("comes-after: none", "comes-after: #5")
+    bch, boh = gy.criteria_hash(body_pred), gy.order_hash(body_pred)
+    oi_open = {4: {"state": "open", "state_reason": None, "comes_after": 5},
+               5: {"state": "open", "state_reason": None, "comes_after": None}}
+    oi_closed = {4: {"state": "open", "state_reason": None, "comes_after": 5},
+                 5: {"state": "closed", "state_reason": "completed", "comes_after": None}}
+    r = refused("predecessor open", queue_check, 4, body_pred,
+                [rec_comment("bmbouter", bch, boh)], ["internal/bridge/api.go"],
+                order_info=oi_open)
+    check("predecessor reason", "order rule" in r and "#5 is open" in r, True)
+    check("predecessor completed passes", queue_check(4, body_pred,
+          [rec_comment("bmbouter", bch, boh)], ["internal/bridge/api.go"], order_info=oi_closed), None)
+    # A file outside the goal's areas is refused; a file no area covers is
+    # refused with the reason; the common set passes for any goal.
+    r = refused("outside areas", queue_check, 4, goal_body, good,
+                ["internal/bridge/api.go", "web/js/app.js"])
+    check("outside reason", "area rule" in r and "web/js/app.js belongs to area web" in r, True)
+    r = refused("unmapped file", queue_check, 4, goal_body, good,
+                ["starter-agents/agent.yaml"])
+    check("unmapped reason", "no area covers starter-agents/agent.yaml" in r, True)
+    # A rename is checked under both names (review item 1): moving
+    # web/x.go into the goal's area still refuses for the name it left.
+    r = refused("rename hides the old area", queue_check, 4, goal_body, good,
+                ["internal/bridge/x.go", "web/x.go"])
+    check("rename reason", "area rule" in r and "web/x.go belongs to area web" in r, True)
+    check("rename inside the goal's area passes", queue_check(
+        4, goal_body, good, ["internal/bridge/y.go", "internal/bridge/x.go"]), None)
+    check("common set passes", queue_check(4, goal_body, good, ["docs/x.md", "x_test.go"]), None)
+    check("own area passes", queue_check(4, goal_body, good, ["internal/bridge/api.go"]), None)
+    # A line-fix on the current head passes the area rule and the order
+    # rule; the yes still applies.
+    stopped = [st("failure", "stopped at v0.63.17 on 2021315 since 2026-12-26T21:38:17Z")]
+    check("line-fix passes areas+order",
+          queue_check(4, body_pred, [rec_comment("bmbouter", bch, boh)],
+                      ["internal/bridge/api.go", "web/js/app.js"],
+                      statuses=stopped, reviews=[rev(body=lf, commit="a" * 40)],
+                      order_info=oi_open), None)
+    r = refused("line-fix needs the yes too", queue_check, 4, body_pred, [],
+                ["internal/bridge/api.go"], statuses=stopped,
+                reviews=[rev(body=lf, commit="a" * 40)], order_info=oi_open)
+    check("line-fix yes reason", "no valid goal-yes record" in r, True)
+    r = refused("line-fix while open", queue_check, 4, goal_body, good, ["web/js/app.js"],
+                statuses=[st("success", "open")], reviews=[rev(body=lf, commit="a" * 40)])
+    check("line-fix open reason", "area rule" in r, True)
+    # An order edit after the recorded yes un-approves at the queue too.
+    r = refused("order edited", queue_check, 4, edited_body, order_edited, ["internal/bridge/api.go"])
+    check("order edit reason", "no valid goal-yes record" in r, True)
+    # A legacy record (no order hash) passes on the criteria hash alone,
+    # even for files no area covers, exactly as today.
+    legacy_body = "## Goal\nx\n\n## Acceptance criteria\n- works\n"
+    check("legacy passes", queue_check(3, legacy_body, legacy, ["Makefile", "web/js/app.js"]), None)
+
+    print(f"gh-area-guard self test: {'ok' if ok else 'FAILURES'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except Refusal as e:
+        print(f"gh: queue: {e}", file=sys.stderr)
+        sys.exit(2)
+    except Exception as e:
+        print(f"gh: queue: gh-area-guard: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)

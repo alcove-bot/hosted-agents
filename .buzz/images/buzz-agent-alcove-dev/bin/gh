@@ -234,11 +234,15 @@ gh_issue_write_guard() {
 # true, false, @file), and these two must always travel as text
 # (Brian's Claude, bench 2026-12-26).
 # Nothing else passes: no flag, no -R, no extra argument, no query, so
-# nothing that could express a jump is forwarded either; jumping the
-# line is allowed only for the fix of a broken release and gets its own
-# change later. Everything GitHub refuses (a pull request that is not
-# there, a wrong head, a dequeue of what is not enqueued) fails at
-# GitHub and the caller sees that failure.
+# nothing that could express a jump is forwarded either. The hard area
+# rule (goal 4, section 4) runs on the broker side below, as
+# gh-area-guard, just before the enqueue mutation: a goal pull request
+# with no valid yes, an open predecessor or a file outside its goal's
+# areas is refused, and the only line-fix that passes it is the standing
+# reviewer's approval naming the stopped release on the current head.
+# Everything GitHub refuses (a pull request that is not there, a wrong
+# head, a dequeue of what is not enqueued) fails at GitHub and the
+# caller sees that failure.
 gh_queue_guard() {
   case "${1:-}" in
     queue)
@@ -306,6 +310,14 @@ case "${1:-}" in
     export GH_HOST="${GH_HOST:-github.com}"
     real_gh="${GH_QUEUE_GH:-/usr/bin/gh}"
     pr="$2"
+    # The hard area rule (goal 4, section 4), before anything mutates: it
+    # reads the pull request, its goal ticket, the line state and the
+    # reviews with the same token this branch exports, and a refusal is
+    # the wrapper's exit, never a failed enqueue at GitHub. unqueue only
+    # takes an entry out, so it passes no area rule.
+    if [ "$1" = "queue" ]; then
+      gh-area-guard "$pr" "$3" || exit $?
+    fi
     node_id="$("$real_gh" api "repos/alcove-ai/alcove/pulls/$pr" --jq .node_id)" || {
       echo "gh: $1: cannot read pull request $pr in alcove-ai/alcove" >&2
       exit 2
