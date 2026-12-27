@@ -3,6 +3,7 @@
 
   goal-yes <issue-number> --comment <comment-id>
   goal-yes <issue-number> --buzz <event-id>
+  goal-yes --order <issue-number>      (read only: print the Order lines and their hash)
 
 Work on a goal starts only on a yes from Brian, Dennis or Decko, in Buzz or as
 an issue comment on the goal. Brian's Claude may pass on Brian's yes but gives
@@ -13,6 +14,16 @@ no yes of its own. This tool does the recording a person can trust:
   a Buzz event must be signed (BIP340, id and signature both verified) by one
   of the three's pubkeys, or by Brian's Claude's when it passes on Brian's
   yes (recorded as such, evidence kept in the link);
+  it records cos-rh's confirmation of a change to the Order lines (Brian's
+  third decision on the goal 4 plan, 2026-12-27): a Buzz event signed by
+  cos-rh's key is accepted only when an approver's earlier record on the
+  issue carries the same criteria hash, so never for a first yes and never
+  for new acceptance criteria, and the record says by=cos-rh. The
+  confirmation must say what it confirms: one line of its own,
+  'order-yes: #<goal> <order hash>' with the full hash of the Order
+  section as it stands, and nothing else from that key counts. Run
+  'goal-yes --order <issue-number>' to print the goal number, the two
+  Order lines and that hash from the ticket itself;
   it checks the yes is about this goal: the comment must belong to this
   issue, and a Buzz event must name it (issue number or issues/<n> link);
   it works on an issue in alcove-ai/alcove-goals, where every open issue is
@@ -69,6 +80,15 @@ APPROVER_KEYS = {
     "643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710": "Dennis Kliban",
     "84fc6f8fd8b69388481a16467564845ed2d9d8f351a33e444453c81c6afa06bd": "Decko de Brito",
     "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db": "Brian (via Brian's Claude)",
+}
+# After an approver's yes, cos-rh may confirm a change to a goal's Order
+# lines alone (Brian's third decision on the goal 4 plan, 2026-12-27, bench
+# b0661a6d). Its key is accepted only in the Buzz path, only when an
+# approver's earlier record on the issue carries the same criteria hash, so
+# never for a first yes and never for new acceptance criteria; a criteria
+# change still needs Brian, Dennis or Decko.
+CONFIRMER_KEYS = {
+    "6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d": "cos-rh",
 }
 CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
 ORDER_HEAD = re.compile(r"^##\s*order\s*$", re.IGNORECASE)
@@ -281,6 +301,21 @@ def mentions_issue(content, issue_n):
     return re.search(rf"(?:#|issues/){issue_n}\b", content or "") is not None
 
 
+def order_yes_line(issue_n, ohash):
+    """cos-rh's confirmation, one line of its own (staff review of PR 224,
+    2026-12-27): cos-rh writes about goals all day, so a confirmation must
+    say what it confirms — the goal number and the full hash of the Order
+    section it confirms — and nothing else from that key counts."""
+    return f"order-yes: #{issue_n} {ohash}"
+
+
+def is_order_yes(content, issue_n, ohash):
+    """Exactly the order-yes line, nothing else: no greeting, no extra
+    words, no second line. Pure, so the gate and the selftests check the
+    same thing the recorder does."""
+    return (content or "").strip() == order_yes_line(issue_n, ohash)
+
+
 def record_line(who, author, chash, ohash, areas, ref):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     order_part = f" order_sha256={ohash} areas={','.join(areas)}" if ohash else ""
@@ -327,6 +362,27 @@ def record_of(body, comments):
             continue
         rec = m
     return rec
+
+
+def approver_records(comments, criteria=None):
+    """The approver-authored goal-yes records among a goal's comments,
+    oldest first, optionally only those with this criteria hash. Pure, so
+    the selftests can check it without I/O. cos-rh's confirmation counts
+    only on top of one of these (Brian's decision, 2026-12-27): the author
+    field of a record is one of the three logins or one of the approver
+    key prefixes, never a confirmer key."""
+    approver_authors = set(APPROVER_LOGINS) | {k[:8] for k in APPROVER_KEYS}
+    out = []
+    for c in comments:
+        if author_of(c) != "alcove-bot":
+            continue
+        m = RECORD_LINE.search(c.get("body") or "")
+        if not m or m.group("author") not in approver_authors:
+            continue
+        if criteria is not None and m.group("criteria") != criteria:
+            continue
+        out.append(m)
+    return out
 
 
 def open_goals():
@@ -447,6 +503,25 @@ def order_graph(issue_n, issue):
 
 def main(argv):
     args = argv[1:]
+    # Read only: print the goal number, the two Order lines and the order
+    # hash, so cos-rh can take the confirmation line from the ticket itself
+    # instead of trusting a hash handed over by the agent (staff review of
+    # PR 224, 2026-12-27). Touches nothing.
+    if len(args) == 2 and args[0] == "--order" and args[1].isdigit():
+        issue = json.loads(run(["gh", "api", f"repos/{REPO}/issues/{args[1]}"]))
+        body = issue.get("body") or ""
+        sec = order_section(body)
+        if sec is None:
+            return die(f"issue #{args[1]} has no '## Order' section")
+        parsed = parse_order(sec)
+        if "error" in parsed:
+            return die(f"issue #{args[1]}: {parsed['error']}")
+        comes_after = "none" if parsed["comes_after"] is None else f"#{parsed['comes_after']}"
+        print(f"goal: #{args[1]}")
+        print(f"comes-after: {comes_after}")
+        print(f"areas: {','.join(parsed['areas'])}")
+        print(f"order_sha256: {order_hash(body)}")
+        return 0
     if len(args) < 3 or args[0].isdigit() is False:
         return die("usage: goal-yes <issue-number> (--comment <id> | --buzz <event-id>)")
     issue_n = args[0]
@@ -482,11 +557,36 @@ def main(argv):
         if not verify_event(ev):
             return die(f"event {ref} failed the id or signature check")
         pk = str(ev.get("pubkey") or "").lower()
-        if pk not in APPROVER_KEYS:
+        if pk in CONFIRMER_KEYS:
+            # Brian's third decision on the goal 4 plan (2026-12-27): after
+            # an approver's yes, cos-rh may confirm a change to the Order
+            # lines. The approver's earlier record with the same criteria
+            # hash is what the confirmation stands on, so this can never be
+            # a first yes and never carry new acceptance criteria. The
+            # confirmation must say what it confirms (staff review of PR
+            # 224): exactly the order-yes line with the goal number and the
+            # hash of the Order section as it stands, and nothing else from
+            # cos-rh's key counts.
+            records = approver_records(gh_paged(f"repos/{REPO}/issues/{issue_n}/comments"))
+            if not records:
+                return die(f"event {ref} is from cos-rh, but issue #{issue_n} has no approver's earlier record; "
+                           "cos-rh confirms a change to the Order lines only, never a first yes")
+            if not any(m.group("criteria") == chash for m in records):
+                return die(f"event {ref} is from cos-rh, but the acceptance criteria of issue #{issue_n} "
+                           "do not match the approver's earlier record; a change to the acceptance criteria "
+                           "still needs Brian, Dennis or Decko")
+            if not is_order_yes(str(ev.get("content") or ""), issue_n, ohash):
+                return die(f"event {ref} is from cos-rh, but it is not the confirmation line; cos-rh's "
+                           f"confirmation must be exactly '{order_yes_line(issue_n, ohash)}' "
+                           f"(run 'goal-yes --order {issue_n}' to print it from the ticket)")
+            who, author = "cos-rh", pk[:8]
+        elif pk not in APPROVER_KEYS:
             return die("the event's author is not one of the three approvers (or Brian's Claude passing on Brian's yes)")
+        else:
+            who = APPROVER_KEYS[pk]
         if not mentions_issue(str(ev.get("content") or ""), issue_n):
             return die(f"event {ref} does not name goal issue #{issue_n}, so it is not a yes on it")
-        who, author = APPROVER_KEYS[pk], pk[:8]
+        author = pk[:8]
         ref_out = f"buzz:{BENCH}/{ref}"
 
     line = record_line(who, author, chash, ohash, areas, ref_out)
@@ -601,6 +701,51 @@ def self_test():
     check("mentions by link", mentions_issue("see issues/12 in alcove-ai/alcove", "12"), True)
     check("no mention", mentions_issue("yes, ship it", "12"), False)
     check("other number", mentions_issue("yes on #123", "12"), False)
+
+    # The confirmation line (staff review of PR 224, 2026-12-27): exactly
+    # 'order-yes: #<goal> <order hash>' and nothing else from cos-rh's key.
+    # An ordinary message from cos-rh that merely names the goal, or one
+    # carrying the hash of an older Order text, is not a confirmation.
+    oh12 = "a" * 64
+    check("order-yes line accepted",
+          is_order_yes(order_yes_line("12", oh12), "12", oh12), True)
+    check("padded order-yes accepted",
+          is_order_yes(f"  {order_yes_line('12', oh12)}  \n", "12", oh12), True)
+    check("ordinary message naming the goal refused",
+          is_order_yes("yes on goal #12, the Order lines change is confirmed", "12", oh12), False)
+    check("older order hash refused",
+          is_order_yes(order_yes_line("12", "b" * 64), "12", oh12), False)
+    check("other goal number refused",
+          is_order_yes(order_yes_line("13", oh12), "12", oh12), False)
+    check("extra words refused",
+          is_order_yes(order_yes_line("12", oh12) + " and more", "12", oh12), False)
+    check("second line refused",
+          is_order_yes(order_yes_line("12", oh12) + "\nsecond line", "12", oh12), False)
+
+    # cos-rh's confirmation (Brian's third decision on the goal 4 plan,
+    # 2026-12-27): approver_records is what a confirmation stands on, so it
+    # is checked pure here and end to end in the stub harness.
+    def rec_comment(author, chash, login="alcove-bot"):
+        return {"user": {"login": login},
+                "body": f"goal-yes: by=X author={author} criteria_sha256={chash} yes=z at=t"}
+
+    check("approver record by login",
+          [m.group("author") for m in approver_records([rec_comment("decko", h)])], ["decko"])
+    check("approver record by key8",
+          [m.group("author") for m in approver_records([rec_comment("b2c27984", h)])], ["b2c27984"])
+    check("confirmer record is not an approver's",
+          approver_records([rec_comment("6a14bf7b", h)]), [])
+    check("record from a stranger ignored",
+          approver_records([rec_comment("decko", h, login="stranger")]), [])
+    check("criteria filter",
+          approver_records([rec_comment("decko", h)], criteria="0" * 64), [])
+    check("records oldest first",
+          [m.group("author") for m in approver_records(
+              [rec_comment("decko", h), rec_comment("bmbouter", h)])], ["decko", "bmbouter"])
+    check("noise between records skipped",
+          [m.group("author") for m in approver_records(
+              [rec_comment("decko", h), {"user": {"login": "alcove-bot"}, "body": "noise"},
+               rec_comment("bmbouter", h)])], ["decko", "bmbouter"])
 
     print(f"goal-yes self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
