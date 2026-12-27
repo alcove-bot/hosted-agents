@@ -1686,7 +1686,8 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("comment_500.json", {"user": {"login": "decko"},
                                             "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1"})
         self.src.write("prs_search.json", {"items": [{"number": 2}]})
-        self.src.write("pr_2.json", {"head": {"sha": "a" * 40}, "title": "the trial"})
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "feature/the-trial"},
+                                     "title": "the trial"})
         self.src.write("checks_" + "a" * 40 + ".json",
                        {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})
         self.src.write("pr_2_reviews.json", [{"user": {"login": "decko"}, "state": "CHANGES_REQUESTED"}])
@@ -1718,7 +1719,11 @@ class AlcoveGateRunTest(unittest.TestCase):
              "content": "earlier note", "tags": []}])
 
     def run_gate(self, state=None, stall=None):
-        env = self.src.env(GATE_STATE=state or self.state, GATE_NOW=str(self.t))
+        env = self.src.env(GATE_STATE=state or self.state, GATE_NOW=str(self.t),
+                           # Task starts are opt in (GATE_GOAL_TASKS, staff
+                           # review of PR 233): unset here, so no subprocess
+                           # run ever starts a task.
+                           )
         if stall is not None:
             env["GATE_STALL_S"] = str(stall)
         p = subprocess.run(["python3", self.gate], capture_output=True, text=True, env=env)
@@ -1937,6 +1942,421 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("comment_500.json", {"user": {"login": "stranger"},
                                             "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1"})
         self.assertEqual(self.run_gate(state=os.path.join(self.src.dir, "s2.json"), stall=100), [])
+
+    def test_goal_change_starts_a_task(self):
+        """The task lease (goal 4, section 2): a change on an approved goal
+        starts the task that works it — a task file with the cut-resume
+        shape, a claim taken before the spawn so two ticks cannot start two
+        tasks, and the thread root kept across a takeover. In process, with
+        the worktree helper and the spawn stubbed: the tick integration is
+        the point, not git or buzz-acp."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_task", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # First look records only; nothing starts.
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(spawned, [])
+            # A change on the approved goal starts one task.
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 803, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "one task file spawned")
+            task = json.load(open(spawned[0]))
+            self.assertEqual(task["version"], 1)
+            self.assertTrue(task["taskId"].startswith("goal-1-"))
+            self.assertIn("goal #1", task["prompt"])
+            claim = json.load(open(os.path.join(os.path.dirname(self.state),
+                                                "CLAIMS", "goal-1.json")))
+            self.assertEqual(claim["holder"]["task_id"], task["taskId"])
+            self.assertEqual(claim["thread"], None, "a first task opens the thread")
+            self.assertEqual(claim["worktree"], "/tmp/wt-goal-1")
+            # The holder is live, so another change starts nothing: the
+            # running task keeps the goal, and the change stays pending.
+            self.t += 60
+            comments.append({"id": 804, "user": {"login": "decko"}, "body": "and again",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "a live holder keeps the goal")
+            # The running task records its thread and ends: the claim keeps
+            # the thread (give-back clears only the holder), and the pending
+            # change starts the next task in the same thread.
+            self.assertTrue(gate.set_claim_thread("1", task["taskId"], "root-1"))
+            self.assertIsNone(gate.give_lease("1", task["taskId"]))
+            claim = json.load(open(os.path.join(os.path.dirname(self.state),
+                                                "CLAIMS", "goal-1.json")))
+            self.assertIsNone(claim["holder"], "give-back clears the holder")
+            self.assertEqual(claim["thread"], "root-1", "give-back keeps the thread")
+            self.assertEqual(claim["worktree"], "/tmp/wt-goal-1",
+                             "give-back keeps the worktree")
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "the pending wake starts the next task")
+            task2 = json.load(open(spawned[1]))
+            self.assertIn("root-1", task2["prompt"],
+                          "the next task points at the same thread")
+
+    def test_pending_wakes_survive_the_cap_a_live_holder_and_a_failed_spawn(self):
+        """A wake is not lost (staff review of PR 233): a goal that waits for
+        the cap, for a live holder or for a failed spawn keeps its pending
+        mark, and each pass tries the pending goals until a task has
+        started. The cap is 1 here (its new default), held by a live claim
+        on another goal."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_GOAL_TASK_CAP="1")):
+            gate = load_module("alcove_gate_pending", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # Another goal's live task fills the cap.
+            gate.take_lease("9", "goal-9-0", thread="root-9", worktree="/tmp/wt-goal-9",
+                            pid=os.getpid(), now=self.T0)
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 806, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(spawned, [], "the cap is full: nothing starts")
+            # The cap frees: the very next pass starts the waiting goal.
+            gate.give_lease("9", "goal-9-0")
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "a freed cap starts the pending goal")
+            task = json.load(open(spawned[0]))
+            # A change while the holder lives stays pending; the spawn then
+            # fails once, and the wake is retried on the next pass.
+            self.t += 60
+            comments.append({"id": 807, "user": {"login": "decko"}, "body": "again",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            gate.give_lease("1", task["taskId"])
+            real_spawn = gate._spawn_goal_task
+            def failing(acp, tf, td, wd):
+                raise RuntimeError("boom")
+            gate._spawn_goal_task = failing
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the failed spawn starts nothing")
+            gate._spawn_goal_task = real_spawn
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "the failed spawn is retried next pass")
+
+    def test_pr_change_wakes_its_goal(self):
+        """A pull request whose branch names a goal (goal/<n>-...) is that
+        goal's own work: a CI result, a review or a queue merge on it sets
+        the goal's pending mark, even though the goal's issue did not move
+        (staff review of PR 233)."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_prlink", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self.t += 60
+            self.src.write("checks_" + "a" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "completed",
+                                            "conclusion": "failure"}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            # The PR source is read after the goals, so the mark set by a PR
+            # change is tried on the next pass.
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the goal's PR change starts its task")
+            task = json.load(open(spawned[0]))
+            self.assertTrue(task["taskId"].startswith("goal-1-"))
+
+    def test_a_merged_pull_request_wakes_its_goal(self):
+        """The first gap of the staff review of PR 233: a merged pull
+        request is no longer in open_prs, so its branch name has to come
+        from the last look. The merge is the event that matters most."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_merge", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # The pull request merges: gone from the open list.
+            self.t += 60
+            self.src.write("prs_search.json", {"items": []})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f)["goal_pending"].get("1"),
+                                "the merge sets the mark")
+            # The mark is tried on the next pass, as for any PR change.
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the merge starts the goal's task")
+            self.assertTrue(json.load(open(spawned[0]))["taskId"].startswith("goal-1-"))
+
+    def test_a_new_yes_wakes_its_goal(self):
+        """The second gap of the staff review of PR 233: the yes record is
+        a comment by the agent's own account, so the fingerprint cannot see
+        it arrive. The mark goes on the walk from no valid record to a
+        valid one, and on a goal first seen already approved after the
+        first look; the very first look records only, as before."""
+        # A goal with no record yet.
+        comments = [c for c in self.src.read("issue_1_comments.json") if c["id"] != 900]
+        self.src.write("issue_1_comments.json", comments)
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_yes", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # records, no mark
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"))
+            # The record lands: the agent's own comment, so the goal's
+            # fingerprint does not move, and the mark it sets starts the
+            # task on this very pass.
+            self.t += 60
+            comments.append({"id": 900, "user": {"login": "alcove-bot"}, "body": self.record,
+                             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "a first yes starts the goal's task")
+
+    def test_a_goal_first_seen_already_approved_wakes(self):
+        """The other half of the second gap: a goal that appears on the
+        open list after the first look already approved is marked at once,
+        while a goal approved on the very first look is only recorded."""
+        # The first look sees no goals at all.
+        self.src.write("goals_open.json", [])
+        fresh_state = os.path.join(self.src.dir, "first-seen.json")
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=fresh_state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_seen", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(spawned, [])
+            # The approved goal appears: first seen after the first look,
+            # so the yes counts even though nothing changes afterwards, and
+            # the mark starts the task on this very pass.
+            self.t += 60
+            self.src.write("goals_open.json", [{"number": 1}])
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1,
+                             "a goal first seen already approved starts its task")
+            # The very first look with the same goal only records: a fresh
+            # state that meets an approved goal sets no mark.
+            first_state = os.path.join(self.src.dir, "first-look.json")
+            with unittest.mock.patch.dict(os.environ, {"GATE_STATE": first_state,
+                                                       "GATE_NOW": str(self.T0)}):
+                gate2 = load_module("alcove_gate_firstlook", os.path.join(ALCOVE_BIN, "alcove-gate"))
+                gate2.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+                gate2._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+                self.assertEqual(gate2.tick(self.T0), 0)
+            with open(first_state) as f:
+                self.assertFalse(json.load(f).get("goal_pending"),
+                                  "the very first look records only")
+
+    def test_the_stall_line_wakes_its_goal(self):
+        """The third gap of the staff review of PR 233: a task that ends
+        with open steps and nothing external to wait for leaves the goal
+        lying, so the stall line sets the mark too."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100")):
+            gate = load_module("alcove_gate_stallwake", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # The goal has open steps and last moved 600 s ago, past the
+            # 100 s stall: the stall line prints (the brief is covered by
+            # test_stall_wakes_only_on_a_verified_yes), sets the mark, and
+            # the mark starts the task on this very pass.
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(len(spawned), 1, "the stalled goal's next step is taken")
+
+    def test_check_churn_wakes_only_when_the_checks_finish(self):
+        """The fourth gap of the staff review of PR 233: a push and the
+        check churn it starts are the agent's own doing. A push with the
+        checks still running sets no mark; the last check finishing sets
+        one. The brief still prints every change, as before."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_churn", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # A push: a new head with the checks only queued.
+            self.t += 60
+            self.src.write("pr_2.json", {"head": {"sha": "b" * 40, "ref": "goal/1-the-trial"},
+                                         "title": "the trial"})
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "queued",
+                                            "conclusion": None}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"),
+                                 "a push in CI sets no mark")
+            # The checks run, still no mark.
+            self.t += 60
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "in_progress",
+                                            "conclusion": None}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"),
+                                 "checks in progress set no mark")
+            # The last check finishes: now the mark goes.
+            self.t += 60
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "completed",
+                                            "conclusion": "success"}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f)["goal_pending"].get("1"),
+                                "the last check finishing sets the mark")
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the finished checks start the goal's task")
+
+    def test_a_goal_off_the_open_list_keeps_its_claim_until_the_issue_is_closed(self):
+        """A claim is dropped only for a closed goal (staff review of PR
+        233): a goal that leaves the open list for a moment while its task
+        works keeps its holder; only the closed state drops the claim."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_drop", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 808, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1)
+            claim_path = os.path.join(os.path.dirname(self.state), "CLAIMS", "goal-1.json")
+            self.assertTrue(os.path.exists(claim_path))
+            # The goal leaves the open list, but its issue is still open:
+            # the holder stays exactly as it was.
+            self.src.write("goals_open.json", [])
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertTrue(os.path.exists(claim_path),
+                            "a momentary loss keeps the claim")
+            # Back on the list, then closed: now the claim goes.
+            self.src.write("goals_open.json", [{"number": 1}])
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.src.write("goals_open.json", [])
+            issue = self.src.read("issue_1.json")
+            issue["state"] = "closed"
+            self.src.write("issue_1.json", issue)
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertFalse(os.path.exists(claim_path), "a closed goal drops its claim")
+
+    def test_stub_state_without_a_test_launcher_starts_nothing(self):
+        """The goal-1 stub incident (bench 9ffe027a, 2026-12-27): a stub run
+        of the gate started a real wake, which went looking for a claim that
+        only existed in the stub. A test must never be able to start a real
+        session: the state folder here is the stub source's, not the real
+        one, and no launcher is injected, so a ready goal starts nothing,
+        writes no claim, no task file, and posts nothing. GATE_GOAL_TASKS is
+        on here, so it is the stub-state refusal that stops the start."""
+        state = os.path.join(self.src.dir, "stub-state", "state.json")
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_stub", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 805, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(state),
+                                                         "CLAIMS")),
+                             "no claim was ever written")
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(state),
+                                                         "goal-tasks")),
+                             "no task file was ever written")
+
+    def test_without_the_opt_in_no_tick_starts_anything(self):
+        """Task starts are opt in (staff review of PR 233): with
+        GATE_GOAL_TASKS unset nothing starts, not even in process with a
+        launcher injected, so a stub or a test can never start a real
+        session by accident."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0))):
+            gate = load_module("alcove_gate_noopt", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 809, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(spawned, [], "no opt-in, no start")
+            self.assertEqual(gate.GOAL_TASK_CAP, 1, "the cap defaults to 1")
 
 
 class GoalOrderTest(unittest.TestCase):
@@ -2240,6 +2660,37 @@ class GoalOrderGateTest(unittest.TestCase):
         self.t += 60
         self.assertEqual(self.run_gate(), [])
 
+    def test_predecessor_close_starts_the_successors_task(self):
+        """A goal freed from its order hold gets its pending mark: its own
+        issue did not change when the predecessor closed as completed, so
+        the release itself is the wake (staff review of PR 233)."""
+        self.write_goal(2, self.body("none"))
+        self.write_goal(1, self.body("#2"))
+        # The stall window is out of reach (the predecessor goal is not
+        # held, so with the third gap of the staff review of PR 233 its
+        # stall line would start its task and drown out the hold test).
+        with unittest.mock.patch.dict(os.environ, self.src.env(
+                GATE_STATE=self.state, GATE_NOW=str(self.t), GATE_STALL_S="700",
+                GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_order_task", self.gate)
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.t), 0)  # first look records only
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(spawned, [], "the hold keeps the successor quiet")
+            # The predecessor closes as completed: the successor's task
+            # starts without any change to the successor's own issue.
+            self.close_goal(2, "completed")
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the freed goal starts its task")
+            task = json.load(open(spawned[0]))
+            self.assertTrue(task["taskId"].startswith("goal-1-"),
+                            "the successor's task, not the predecessor's")
+
     def test_not_planned_close_prints_the_decision_line_once(self):
         self.write_goal(2, self.body("none"))
         self.write_goal(1, self.body("#2"))
@@ -2284,6 +2735,74 @@ class GoalOrderGateTest(unittest.TestCase):
         lines = self.run_gate()
         self.assertTrue(any("Approved goal #1 still has open steps" in l for l in lines), lines)
 
+
+class GoalWorktreeTest(unittest.TestCase):
+    """ensure_goal_worktree against a real git repo in a temp folder (staff
+    review of PR 233): in a worktree .git is a file, so the old isdir check
+    was always false and every second start deleted the goal's worktree
+    with its uncommitted work. Git itself is asked now: an existing
+    worktree is reused as it stands, nothing is ever deleted, and a folder
+    that is not a worktree stops the start with its contents untouched."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="goal-wt-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # A real origin with one commit, and REPOS/alcove as its clone.
+        origin = os.path.join(self.tmp, "origin")
+        os.makedirs(origin)
+        self.git(origin, "init", "-b", "main", "-q")
+        self.git(origin, "commit", "--allow-empty", "-m", "seed", "-q")
+        workdir = os.path.join(self.tmp, "work")
+        self.repo = os.path.join(workdir, "REPOS", "alcove")
+        os.makedirs(self.repo)
+        self.git(self.repo, "clone", "-q", origin, self.repo)
+        self.workdir = workdir
+
+    def git(self, cwd, *args):
+        p = subprocess.run(["git", "-C", cwd, "-c", "user.email=t@example.com",
+                            "-c", "user.name=t", *args],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def worktree(self, n):
+        with unittest.mock.patch.dict(os.environ, {"AGENT_WORKDIR": self.workdir}):
+            gate = load_module(f"alcove_gate_wt{n}", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            return gate.ensure_goal_worktree(n, {"title": "Ship The Trial"})
+
+    def test_second_start_keeps_uncommitted_work(self):
+        wt = self.worktree(1)
+        self.assertTrue(os.path.isfile(os.path.join(wt, ".git")), "a worktree's .git is a file")
+        stray = os.path.join(wt, "UNCOMMITTED.txt")
+        with open(stray, "w") as f:
+            f.write("work in progress")
+        self.assertEqual(self.worktree(1), wt, "the second start reuses the worktree")
+        self.assertTrue(os.path.exists(stray), "uncommitted work survives the second start")
+        self.assertIn(f"worktree {wt}", self.git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_branch_without_a_worktree_is_reused(self):
+        wt = self.worktree(2)
+        self.git(self.repo, "worktree", "remove", wt)
+        self.assertFalse(os.path.exists(wt))
+        # Only the branch exists now: the worktree comes back on it, cut
+        # from fresh main only when the branch did not exist.
+        self.git(self.repo, "worktree", "prune")
+        wt2 = self.worktree(2)
+        self.assertEqual(wt2, wt)
+        branches = self.git(self.repo, "branch", "--list", "goal/2-ship-the-trial")
+        self.assertEqual(len(branches.strip().splitlines()), 1,
+                         "the branch is reused, not recreated")
+
+    def test_a_folder_that_is_not_a_worktree_stops_the_start(self):
+        wt = os.path.join(self.workdir, "REPOS", "wt-goal-3")
+        os.makedirs(wt)
+        with open(os.path.join(wt, "precious.txt"), "w") as f:
+            f.write("do not touch")
+        with self.assertRaises(RuntimeError) as cm:
+            self.worktree(3)
+        self.assertIn("not a git worktree", str(cm.exception))
+        self.assertTrue(os.path.exists(os.path.join(wt, "precious.txt")),
+                        "nothing was touched")
 
 class GoalYesTest(unittest.TestCase):
     """goal-yes run for real: the login set, the same-issue and same-goal
