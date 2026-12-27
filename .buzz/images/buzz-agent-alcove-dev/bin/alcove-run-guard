@@ -51,14 +51,21 @@ import sys
 VALUE_FLAGS = {"--team", "--profile", "--server", "--output", "-o",
                "--proxy-url", "--no-proxy", "--hostname"}
 READ_TOP = {"list", "logs", "status", "version", "whoami", "help"}
-GROUPS = {"workflows", "agents", "teams", "catalog", "credentials", "users"}
+GROUPS = {"workflows", "agents", "teams", "catalog", "credentials", "users",
+          "schedules"}
 READ_GROUP = {
     "workflows": {"list", "runs", "export"},
     "agents": {"list", "check-credentials", "repos"},
     "teams": {"list"},
     "catalog": {"list", "search", "items"},
     "credentials": {"list"},
-    # The users subcommands are named, not the whole group: the guard.
+    # The production schedule check in alcove-gate reads the team's
+    # schedules hourly (Brian's Claude, 2026-12-27: "a script in your image
+    # that reads schedules and runs through the alcove wrapper every
+    # hour"); 'schedules list' is the read it needs, and it is the only
+    # schedules subcommand the CLI has.
+    "schedules": {"list"},
+    # The users subcommands are named, not the whole group: the guard's
     # rule is that a new command is refused until someone decides
     # (Brian's 2026-12-27 decision, relayed by Brian's Claude, beside
     # 3b66fbde).
@@ -263,6 +270,8 @@ def self_test():
           "--password-out=/state/rh/pw"], 2),
         (["users", "create", "bob", "--password-out", "/home/agent/a",
           "--token-out", "/home/agent/b"], 0),
+        (["schedules", "list"], 0),
+        (["schedules", "create"], 2),
         (["catalog", "list"], 0),
         (["catalog", "search", "x"], 0),
         (["catalog", "items", "src"], 0),
