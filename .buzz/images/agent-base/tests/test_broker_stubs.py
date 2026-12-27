@@ -547,6 +547,41 @@ class ForwardingTest(unittest.TestCase):
                          "{ clientMutationId } }")
         node_id = "PR_kwDOR0K-ic8AAAABaOLTyg"
         with tempfile.TemporaryDirectory() as d:
+            # The hard area rule (goal 4, section 4) runs in this branch
+            # before the mutation, so the passing case needs a fixture gh
+            # for gh-area-guard too: a legacy goal (a record with no
+            # order hash) whose pull request changes a docs file. The
+            # refusals below never reach the guard.
+            guard_fixture = os.path.join(d, "area-fixture.json")
+            goal_body = "## Goal\nx\n\n## Acceptance criteria\n- works\n"
+            chash = hashlib.sha256(b"- works").hexdigest()
+            with open(guard_fixture, "w") as f:
+                json.dump({
+                    "repos/alcove-ai/alcove/pulls/827": {
+                        "head": {"sha": "a" * 40},
+                        "body": "Goal: https://github.com/alcove-ai/alcove-goals/issues/3\n"},
+                    "repos/alcove-ai/alcove-goals/issues/3": {"body": goal_body},
+                    "repos/alcove-ai/alcove-goals/issues/3/comments": [
+                        {"user": {"login": "alcove-bot"},
+                         "body": f"goal-yes: by=X author=bmbouter "
+                                 f"criteria_sha256={chash} yes=buzz:x "
+                                 f"at=2026-12-27T00:00:00Z"}],
+                    "repos/alcove-ai/alcove/pulls/827/files": [{"filename": "docs/x.md"}],
+                    "repos/alcove-ai/alcove/pulls/827/reviews": [],
+                }, f)
+            guard_fake = os.path.join(d, "area-gh")
+            with open(guard_fake, "w") as f:
+                f.write("#!/usr/bin/env python3\n"
+                        "import json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "if len(args) < 2 or args[0] != 'api':\n"
+                        "    print('unexpected call', file=sys.stderr); sys.exit(1)\n"
+                        "base = args[1].split('?')[0]\n"
+                        "fix = json.load(open(os.environ['GH_AREA_GUARD_FIXTURE']))\n"
+                        "if base in fix:\n"
+                        "    print(json.dumps(fix[base])); sys.exit(0)\n"
+                        "print(f'unexpected api path {base}', file=sys.stderr); sys.exit(1)\n")
+            os.chmod(guard_fake, 0o755)
             log = os.path.join(d, "calls.log")
             fake = os.path.join(d, "gh")
             with open(fake, "w") as f:
@@ -584,7 +619,9 @@ class ForwardingTest(unittest.TestCase):
                     "exit 1\n")
             os.chmod(fake, 0o755)
             env = dict(os.environ, BROKER_MODE="1", GH_TOKEN="x",
-                       GH_QUEUE_GH=fake)
+                       GH_QUEUE_GH=fake, GH_AREA_GUARD_GH=guard_fake,
+                       GH_AREA_GUARD_FIXTURE=guard_fixture,
+                       PATH=ALCOVE_BIN + ":" + os.environ["PATH"])
             broker = lambda *argv: subprocess.run(
                 [stub, *argv], capture_output=True, text=True, env=env,
                 input="")
@@ -638,12 +675,14 @@ class ForwardingTest(unittest.TestCase):
                 self.assertEqual(forwarded, ["session", *argv],
                                  f"{argv}: forwarded unchanged")
 
-            # GitHub's own refusal comes through: a full 40-hex sha that
-            # is not the pull request's head fails at GitHub, not at the
-            # guard, so the stub exits with gh's status and says so.
+            # A full 40-hex sha that is not the pull request's head is
+            # refused by gh-area-guard before the mutation: the guard
+            # reads the head itself (the line-fix rule needs it), so the
+            # wrapper's own refusal names the moved head, and GitHub's
+            # expectedHeadOid stays the backstop behind it.
             p = broker("queue", "827", other_head)
-            self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("GitHub refused to enqueue", p.stderr)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("head moved", p.stderr)
 
             # Refused by the guard, in both paths: a short sha, a full
             # sha in upper case, a missing sha, a non-number pull
@@ -720,6 +759,212 @@ class ForwardingTest(unittest.TestCase):
                     self.assertNotIn("command not found", p.stderr,
                                       f"{argv} broker={broker_mode}: the "
                                       "shim must not be the refusal")
+
+    def test_gh_queue_area_guard(self):
+        # The hard area rule at the queue (goal 4, section 4), through the
+        # broker-side branch with fixture data: every wrong shape refuses
+        # with its reason and never reaches the mutation, the pass cases
+        # queue, and the only bypass is the standing reviewer's line-fix
+        # approval naming the stopped release on the head being queued.
+        stub = os.path.join(ALCOVE_BIN, "gh")
+        head = "a" * 40
+        node_id = "PR_kwDOR0K-ic8AAAABaOLTyg"
+        spec = importlib.util.spec_from_file_location(
+            "goal_yes", os.path.join(ALCOVE_BIN, "goal-yes"),
+            loader=importlib.machinery.SourceFileLoader(
+                "goal_yes", os.path.join(ALCOVE_BIN, "goal-yes")))
+        gy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gy)
+
+        # The wiring: the guard runs in the broker queue branch, before
+        # the mutation, and only for queue.
+        src, _ = wrapper("buzz-agent-alcove-dev", "gh")
+        guard_call = src.index('gh-area-guard "$pr" "$3"')
+        self.assertLess(guard_call, src.index("enqueuePullRequest"),
+                        "the area guard must run before the mutation")
+        self.assertIn('if [ "$1" = "queue" ]; then', src,
+                      "only queue runs the area guard")
+
+        def goal_body(comes_after="none", areas="bridge"):
+            return ("## Goal\nx\n\n## Acceptance criteria\n- works\n\n"
+                    f"## Order\ncomes-after: {comes_after}\nareas: {areas}\n")
+
+        def record_for(body, order=True):
+            ch, oh = gy.criteria_hash(body), gy.order_hash(body)
+            line = (f"goal-yes: by=X author=bmbouter criteria_sha256={ch}"
+                    + (f" order_sha256={oh} areas=bridge" if order else "")
+                    + " yes=buzz:x at=2026-12-27T00:00:00Z")
+            return {"user": {"login": "alcove-bot"}, "body": line}
+
+        def build_fixture(files, pr_body=None, goal_n=3, body=None, rec=None,
+                          issues=None, comments=None, statuses=(), reviews=()):
+            body = goal_body() if body is None else body
+            issues = {str(goal_n): {"body": body, "state": "open",
+                                    "state_reason": None}} if issues is None else issues
+            comments = {str(goal_n): [record_for(body)]} if comments is None else comments
+            pr_body = ("Goal: https://github.com/alcove-ai/alcove-goals/"
+                       f"issues/{goal_n}\n") if pr_body is None else pr_body
+            fix = {f"repos/alcove-ai/alcove/pulls/827": {"head": {"sha": head},
+                                                         "body": pr_body},
+                   "repos/alcove-ai/alcove/pulls/827/files": [
+                       {"filename": f} for f in files],
+                   "repos/alcove-ai/alcove/pulls/827/reviews": list(reviews),
+                   "repos/alcove-ai/alcove/commits/main/statuses": list(statuses)}
+            for n, info in issues.items():
+                fix[f"repos/alcove-ai/alcove-goals/issues/{n}"] = info
+            for n, cs in comments.items():
+                fix[f"repos/alcove-ai/alcove-goals/issues/{n}/comments"] = cs
+            return fix
+
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "calls.log")
+            fake = os.path.join(d, "gh")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"printf '%s\n' \"$*\" >> {log}\n"
+                        "if [ \"$1\" = api ] && [ \"$2\" = repos/alcove-ai/alcove/pulls/827 ]; then\n"
+                        f"  echo {node_id}\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$1\" = api ] && [ \"$2\" = graphql ]; then\n"
+                        "  printf '{\"data\":{}}\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "echo 'GitHub: unexpected call' >&2\n"
+                        "exit 1\n")
+            os.chmod(fake, 0o755)
+            guard_fake = os.path.join(d, "area-gh")
+            with open(guard_fake, "w") as f:
+                f.write("#!/usr/bin/env python3\n"
+                        "import json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "if len(args) < 2 or args[0] != 'api':\n"
+                        "    print('unexpected call', file=sys.stderr); sys.exit(1)\n"
+                        "base = args[1].split('?')[0]\n"
+                        "fix = json.load(open(os.environ['GH_AREA_GUARD_FIXTURE']))\n"
+                        "if base in fix:\n"
+                        "    print(json.dumps(fix[base])); sys.exit(0)\n"
+                        "print(f'unexpected api path {base}', file=sys.stderr); sys.exit(1)\n")
+            os.chmod(guard_fake, 0o755)
+
+            def queue_with(fix, *argv):
+                gf = os.path.join(d, "fix.json")
+                with open(gf, "w") as f:
+                    json.dump(fix, f)
+                envb = dict(os.environ, BROKER_MODE="1", GH_TOKEN="x",
+                            GH_QUEUE_GH=fake, GH_AREA_GUARD_GH=guard_fake,
+                            GH_AREA_GUARD_FIXTURE=gf,
+                            PATH=ALCOVE_BIN + ":" + os.environ["PATH"])
+                open(log, "w").close()
+                p = subprocess.run([stub, *argv], capture_output=True,
+                                   text=True, env=envb, input="")
+                reached = [l for l in open(log).read().splitlines()
+                           if "graphql" in l]
+                return p, reached
+
+            stopped = [{"context": "alcove-line", "state": "failure",
+                        "description": "stopped at v0.63.17 on 2021315 "
+                                       "since 2026-12-26T21:38:17Z"}]
+            lf = [{"user": {"login": "hosted-pulp-bot"}, "state": "APPROVED",
+                   "body": "line-fix: v0.63.17", "commit_id": head,
+                   "submitted_at": "2026-12-27T01:00:00Z"}]
+            lf_old = [dict(lf[0], submitted_at="2026-12-26T20:00:00Z")]
+
+            # Refused, each with its reason, and the mutation never runs.
+            cases = [
+                ("names no goal ticket",
+                 build_fixture(["docs/x.md"], pr_body="no goal link here"),
+                 ["queue", "827", head], "names no goal ticket"),
+                ("no valid yes",
+                 build_fixture(["docs/x.md"], comments={"3": []}),
+                 ["queue", "827", head], "no valid goal-yes record"),
+                ("file outside the goal's areas",
+                 build_fixture(["internal/bridge/api.go", "web/js/app.js"]),
+                 ["queue", "827", head], "web/js/app.js belongs to area web"),
+                ("file no area covers",
+                 build_fixture(["Makefile"]),
+                 ["queue", "827", head], "no area covers Makefile"),
+                ("predecessor still open",
+                 build_fixture(["internal/bridge/api.go"],
+                                body=goal_body(comes_after="#5"),
+                                issues={"3": {"body": goal_body(comes_after="#5"),
+                                              "state": "open", "state_reason": None},
+                                        "5": {"body": "", "state": "open",
+                                              "state_reason": None}},
+                                comments={"3": [record_for(goal_body(comes_after="#5"))],
+                                          "5": []}),
+                 ["queue", "827", head], "order rule"),
+                ("predecessor closed not planned",
+                 build_fixture(["internal/bridge/api.go"],
+                                body=goal_body(comes_after="#5"),
+                                issues={"3": {"body": goal_body(comes_after="#5"),
+                                              "state": "open", "state_reason": None},
+                                        "5": {"body": "", "state": "closed",
+                                              "state_reason": "not_planned"}},
+                                comments={"3": [record_for(goal_body(comes_after="#5"))],
+                                          "5": []}),
+                 ["queue", "827", head], "#5 is closed (not_planned)"),
+                ("line-fix naming the wrong tag",
+                 build_fixture(["web/js/app.js"], statuses=stopped,
+                               reviews=[dict(lf[0], body="line-fix: v0.63.18")]),
+                 ["queue", "827", head], "area rule"),
+                ("line-fix older than the stop",
+                 build_fixture(["web/js/app.js"], statuses=stopped, reviews=lf_old),
+                 ["queue", "827", head], "area rule"),
+                ("line-fix while the line is open",
+                 build_fixture(["web/js/app.js"],
+                               statuses=[{"context": "alcove-line",
+                                          "state": "success",
+                                          "description": "open"}], reviews=lf),
+                 ["queue", "827", head], "area rule"),
+                ("line-fix by another login",
+                 build_fixture(["web/js/app.js"], statuses=stopped,
+                               reviews=[dict(lf[0],
+                                             **{"user": {"login": "bmbouter"}})]),
+                 ["queue", "827", head], "area rule"),
+            ]
+            for name, fix, argv, reason in cases:
+                p, reached = queue_with(fix, *argv)
+                self.assertEqual(p.returncode, 2, f"{name}: {p.stderr}")
+                self.assertIn(reason, p.stderr, name)
+                self.assertEqual(reached, [], f"{name}: no mutation may run")
+
+            # Passes, and the mutation runs: the goal's own area, the
+            # common set, a completed predecessor, and the reviewer's
+            # line-fix on the current head.
+            for name, fix in (
+                ("own area", build_fixture(["internal/bridge/api.go"])),
+                ("common set", build_fixture(["docs/x.md", "x_test.go", "go.mod"])),
+                ("predecessor completed",
+                 build_fixture(["internal/bridge/api.go"],
+                                body=goal_body(comes_after="#5"),
+                                issues={"3": {"body": goal_body(comes_after="#5"),
+                                              "state": "open", "state_reason": None},
+                                        "5": {"body": "", "state": "closed",
+                                              "state_reason": "completed"}},
+                                comments={"3": [record_for(goal_body(comes_after="#5"))],
+                                          "5": []})),
+                ("line-fix passes areas and order",
+                 build_fixture(["internal/bridge/api.go", "web/js/app.js"],
+                                body=goal_body(comes_after="#5"),
+                                issues={"3": {"body": goal_body(comes_after="#5"),
+                                              "state": "open", "state_reason": None},
+                                        "5": {"body": "", "state": "open",
+                                              "state_reason": None}},
+                                comments={"3": [record_for(goal_body(comes_after="#5"))],
+                                          "5": []},
+                                statuses=stopped, reviews=lf)),
+            ):
+                p, reached = queue_with(fix, "queue", "827", head)
+                self.assertEqual(p.returncode, 0, f"{name}: {p.stderr}")
+                self.assertEqual(len(reached), 1, f"{name}: one mutation")
+
+            # unqueue never meets the area rule: a fixture whose queue
+            # call refuses still dequeues.
+            p, reached = queue_with(build_fixture(["Makefile"]),
+                                    "unqueue", "827")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(len(reached), 1, "unqueue sends its one mutation")
 
     def test_gh_label_guard(self):
         path = os.path.join(ALCOVE_BIN, "gh-label-guard")
@@ -1381,7 +1626,8 @@ class ForwardingTest(unittest.TestCase):
         # tools: no BROKER_MODE, no secret path, everything reached through
         # the broker stubs (gh, glab, oc-ro) and the buzz CLI. Their self
         # tests pass.
-        for name, selftest_env in (("alcove-gate", "GATE_SELFTEST"), ("goal-yes", "GOAL_YES_SELFTEST")):
+        for name, selftest_env in (("alcove-gate", "GATE_SELFTEST"), ("goal-yes", "GOAL_YES_SELFTEST"),
+                                 ("gh-area-guard", "GH_AREA_GUARD_SELFTEST")):
             src, path = wrapper("buzz-agent-alcove-dev", name)
             self.assertNotIn("/run/secrets", src, path)
             self.assertNotIn("GH_TOKEN", src, path)
