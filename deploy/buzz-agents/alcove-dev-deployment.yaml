@@ -56,9 +56,17 @@ spec:
       terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
-        # buzz-agent-alcove-dev-v0.1.9, pinned by registry digest like the
-        # other agents (built from main 497b32f, Actions run 51950170400).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
+        # buzz-agent-alcove-dev-v0.1.10, pinned by registry digest like the
+        # other agents (built from main 6f60a84e, PR 222 merge). Carries the
+        # goal-order goal-yes: Order section parsing, fixed areas,
+        # self/circle/shared-area and comes-after refusals,
+        # whitespace-normalized criteria+order hashes; alcove-gate reads
+        # named-group records, approves on both hashes, and holds a goal
+        # while its predecessor is open. DIGEST PENDING: the build tag could
+        # not be pushed by alcove-dev, so the digest is filled in when the
+        # image exists. This draft must not leave draft state before then.
+        # Rollback digest: efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2 (v0.1.9).
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:PENDING-V0.1.10-BUILD  # v0.1.10, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -69,7 +77,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.9
+          value: v0.1.10
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -166,7 +174,7 @@ spec:
       # through git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:PENDING-V0.1.10-BUILD  # v0.1.10, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
