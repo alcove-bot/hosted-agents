@@ -462,8 +462,10 @@ def holder_live(c):
     try:
         os.kill(pid, 0)
         return True
-    except (ProcessLookupError, PermissionError):
-        return True
+    except ProcessLookupError:
+        return False  # the process is gone (staff review of PR 233)
+    except PermissionError:
+        return True  # it exists, it is only another user's
     except OSError:
         return False
 
@@ -790,6 +792,39 @@ def open_prs():
     return out
 
 
+def pr_wake(p):
+    """The part of a pull request's fingerprint that may wake its goal
+    (staff review of PR 233, the fourth gap): not every change counts. The
+    agent's own push and the check churn it starts are its own doing, so
+    the checks enter only once every check of the head is finished, keyed
+    by head; while one is queued or running the entry is a blank, and a
+    blank neither arrives nor leaves as a wake. Reviews and comments by
+    other people count as before."""
+    finished = all(c[1] == "completed" for c in p["checks"])
+    return {
+        "ref": p["ref"],
+        "checks": [p["head"], p["checks"]] if finished else None,
+        "reviews": p["reviews"],
+        "comments": p["comments"],
+    }
+
+
+def pr_wakes_goal(was, now_):
+    """Whether this pull request change may wake its goal (staff review of
+    PR 233): the checks of the head all finished (a blank becoming a
+    snapshot, or a snapshot of another head), a review or a comment by
+    someone else, or the pull request leaving the open list, which is the
+    merge or the close. A push with the checks still running only turns
+    the snapshot into a blank: no wake."""
+    if was is None:  # first sighting: only already-finished checks wake
+        return bool(now_ and now_["checks"])
+    if now_ is None:  # merged or closed: the event that matters most
+        return True
+    if was["reviews"] != now_["reviews"] or was["comments"] != now_["comments"]:
+        return True
+    return now_["checks"] is not None and was["checks"] != now_["checks"]
+
+
 def newest_release_run():
     runs = gh(f"repos/{REPO}/actions/workflows/release.yml/runs?per_page=1").get("workflow_runs") or []
     return runs[0] if runs else None
@@ -1042,8 +1077,18 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
     and the mark is cleared only when a task has started, so a goal that
     waits for the cap, for a live holder or for a failed worktree keeps
     its wake instead of losing it."""
+    # A fresh state records only, as before; a state that has looked
+    # before, even one that saw no goals, is past its first look, so a
+    # goal that first appears on it already approved is marked at once.
+    first_look = not old
     oldg = old.setdefault("goals", {})
     pending = old.setdefault("goal_pending", {})
+    # The record comment is the agent's own, so the fingerprint cannot see a
+    # yes arrive (staff review of PR 233): approval is tracked beside it, and
+    # the mark is set on the no-record-to-record walk. A state written before
+    # this key existed starts with no entry for any goal, so the first tick
+    # after the upgrade marks every approved goal once.
+    prev_ok = old.setdefault("goal_approved", {})
     seen = set()
     # First pass: each open goal's approved record, so a predecessor later
     # in the list is known when its successor is held against it.
@@ -1075,6 +1120,18 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
                 pending[n] = True
             oldg[n] = fp
         rec = open_approved[g["number"]]
+        # A new yes starts the goal (staff review of PR 233): the record is
+        # a comment by the agent's own account, so the fingerprint above
+        # leaves it out. The mark goes on the walk from no valid record to
+        # a valid one, and on a goal first seen already approved after the
+        # first look; the very first look records only, as before.
+        if rec and not prev_ok.get(n):
+            if was is None:
+                if not first_look:
+                    pending[n] = True
+            else:
+                pending[n] = True
+        prev_ok[n] = bool(rec)
         hold = order_hold(old, now, brief, n, rec, g, open_approved) if rec else None
         if hold is None and rec:
             ready[n] = (rec, g)
@@ -1103,6 +1160,10 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
                 if now - stalled.get(n, 0) >= STALL_S:
                     stalled[n] = now
                     brief.append(f"Approved goal #{n} still has open steps and nothing has moved for {STALL_S // 3600} h. Take its next open step.")
+                    # A task that ended with open steps and nothing external
+                    # to wait for leaves the goal lying (staff review of PR
+                    # 233): the stall line sets the mark too.
+                    pending[n] = True
         else:
             old.setdefault("stalled", {}).pop(n, None)
     # The pending goals are tried every pass; the mark goes only when a
@@ -1115,6 +1176,7 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
     for n in [k for k in oldg if k not in seen]:
         del oldg[n]
         pending.pop(n, None)
+        prev_ok.pop(n, None)
         old.setdefault("order_held", {}).pop(n, None)
         # A goal that left the open list may be closed, or may only have
         # lost its number for a moment; the issue is read before anything
@@ -1158,19 +1220,26 @@ def tick(now=None):
     try:
         prs = open_prs()
         oldp = state.get("prs")
+        oldw = state.get("pr_wake")
         fp = {str(p["number"]): {k: p[k] for k in ("head", "ref", "checks", "reviews", "comments")} for p in prs}
+        wake = {str(p["number"]): pr_wake(p) for p in prs}
         if oldp is not None and oldp != fp:  # the first look only records
             changed = sorted(set(fp) ^ set(oldp)) or sorted(k for k in fp if fp[k] != oldp.get(k))
             for n in changed:
                 brief.append(f"Pull request #{n} changed (head, checks, reviews or comments differ from the last look).")
                 # A pull request whose branch names a goal (goal/<n>-...)
-                # is that goal's own work: a CI result, a review or a queue
-                # merge on it wakes the goal, because the goal's issue
-                # itself does not move (staff review of PR 233).
-                m = re.match(r"^goal/(\d+)-", str(fp.get(n, {}).get("ref") or ""))
-                if m:
+                # is that goal's own work, but only some of its changes
+                # wake the goal (staff review of PR 233): all checks of the
+                # head finished, a review or a comment by someone else, and
+                # the merge or the close. A merged or closed pull request
+                # is gone from the open list, so its branch name comes
+                # from the last look.
+                src = fp.get(n) or oldp.get(n) or {}
+                m = re.match(r"^goal/(\d+)-", str(src.get("ref") or ""))
+                if m and pr_wakes_goal(oldw.get(n) if oldw is not None else None, wake.get(n)):
                     state.setdefault("goal_pending", {})[m.group(1)] = True
         state["prs"] = fp
+        state["pr_wake"] = wake
     except Exception as e:
         failed(state, "open pull requests", e, now, brief)
 
@@ -1469,6 +1538,29 @@ def self_test():
           release_tag_changed_brief(ok_run, {"id": 1, "status": "in_progress",
                                              "conclusion": None, "head_sha": "x"}), [])
 
+    # What wakes a goal through its pull request (staff review of PR 233,
+    # the fourth gap): a push with the checks still running sets no mark,
+    # the last check finishing sets one, a review or a comment by someone
+    # else sets one, and the pull request leaving the open list, which is
+    # the merge or the close, sets one.
+    pr_done = {"head": "a" * 40, "ref": "goal/1-x",
+               "checks": [["ci", "completed", "success"]], "reviews": [], "comments": []}
+    pr_run = dict(pr_done, head="b" * 40, checks=[["ci", "in_progress", ""]])
+    pr_fin = dict(pr_done, head="b" * 40, checks=[["ci", "completed", "success"]])
+    w0, w1, w2 = pr_wake(pr_done), pr_wake(pr_run), pr_wake(pr_fin)
+    check("finished checks enter the wake", bool(w0["checks"]), True)
+    check("running checks stay blank", w1["checks"], None)
+    check("a push in CI wakes no goal", pr_wakes_goal(w0, w1), False)
+    check("the last check finishing wakes the goal", pr_wakes_goal(w1, w2), True)
+    check("a settled pull request wakes nothing", pr_wakes_goal(w2, pr_wake(pr_fin)), False)
+    check("a review by someone else wakes",
+          pr_wakes_goal(w2, dict(pr_fin, reviews=[["decko", "COMMENTED"]])), True)
+    check("a comment by someone else wakes",
+          pr_wakes_goal(w0, dict(pr_done, comments=["124:x"])), True)
+    check("a first sighting with finished checks wakes", pr_wakes_goal(None, w0), True)
+    check("a first sighting still in CI wakes nothing", pr_wakes_goal(None, w1), False)
+    check("the merge or the close wakes", pr_wakes_goal(w0, None), True)
+
     with tempfile.TemporaryDirectory() as d:
         global STATE
         STATE = os.path.join(d, "state.json")
@@ -1532,6 +1624,19 @@ def self_test():
         check("recycled pid is not the holder", holder_live(read_claim("5")), False)
         check("recycled pid's claim is taken over",
               take_lease("5", "t6", pid=os.getpid(), now=now), None)
+        # a holder written before start times were recorded: a gone pid is
+        # gone, a live one is live (staff review of PR 233)
+        _write_claim("7", {"goal": "7", "thread": None, "worktree": None,
+                           "holder": {"task_id": "t7", "pid": 99999998,
+                                      "pod": None, "started": now}})
+        check("a gone pid without a start time is not live",
+              holder_live(read_claim("7")), False)
+        _write_claim("7", {"goal": "7", "thread": None, "worktree": None,
+                           "holder": {"task_id": "t7b", "pid": os.getpid(),
+                                      "pod": None, "started": now}})
+        check("a live pid without a start time is live",
+              holder_live(read_claim("7")), True)
+        drop_claim("7")
         # a zombie child nobody reaps is gone, even with the right start time
         zpid = os.fork()
         if zpid == 0:

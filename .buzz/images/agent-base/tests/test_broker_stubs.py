@@ -2091,6 +2091,174 @@ class AlcoveGateRunTest(unittest.TestCase):
             task = json.load(open(spawned[0]))
             self.assertTrue(task["taskId"].startswith("goal-1-"))
 
+    def test_a_merged_pull_request_wakes_its_goal(self):
+        """The first gap of the staff review of PR 233: a merged pull
+        request is no longer in open_prs, so its branch name has to come
+        from the last look. The merge is the event that matters most."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_merge", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # The pull request merges: gone from the open list.
+            self.t += 60
+            self.src.write("prs_search.json", {"items": []})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f)["goal_pending"].get("1"),
+                                "the merge sets the mark")
+            # The mark is tried on the next pass, as for any PR change.
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the merge starts the goal's task")
+            self.assertTrue(json.load(open(spawned[0]))["taskId"].startswith("goal-1-"))
+
+    def test_a_new_yes_wakes_its_goal(self):
+        """The second gap of the staff review of PR 233: the yes record is
+        a comment by the agent's own account, so the fingerprint cannot see
+        it arrive. The mark goes on the walk from no valid record to a
+        valid one, and on a goal first seen already approved after the
+        first look; the very first look records only, as before."""
+        # A goal with no record yet.
+        comments = [c for c in self.src.read("issue_1_comments.json") if c["id"] != 900]
+        self.src.write("issue_1_comments.json", comments)
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_yes", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # records, no mark
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"))
+            # The record lands: the agent's own comment, so the goal's
+            # fingerprint does not move, and the mark it sets starts the
+            # task on this very pass.
+            self.t += 60
+            comments.append({"id": 900, "user": {"login": "alcove-bot"}, "body": self.record,
+                             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "a first yes starts the goal's task")
+
+    def test_a_goal_first_seen_already_approved_wakes(self):
+        """The other half of the second gap: a goal that appears on the
+        open list after the first look already approved is marked at once,
+        while a goal approved on the very first look is only recorded."""
+        # The first look sees no goals at all.
+        self.src.write("goals_open.json", [])
+        fresh_state = os.path.join(self.src.dir, "first-seen.json")
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=fresh_state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_seen", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(spawned, [])
+            # The approved goal appears: first seen after the first look,
+            # so the yes counts even though nothing changes afterwards, and
+            # the mark starts the task on this very pass.
+            self.t += 60
+            self.src.write("goals_open.json", [{"number": 1}])
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1,
+                             "a goal first seen already approved starts its task")
+            # The very first look with the same goal only records: a fresh
+            # state that meets an approved goal sets no mark.
+            first_state = os.path.join(self.src.dir, "first-look.json")
+            with unittest.mock.patch.dict(os.environ, {"GATE_STATE": first_state,
+                                                       "GATE_NOW": str(self.T0)}):
+                gate2 = load_module("alcove_gate_firstlook", os.path.join(ALCOVE_BIN, "alcove-gate"))
+                gate2.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+                gate2._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+                self.assertEqual(gate2.tick(self.T0), 0)
+            with open(first_state) as f:
+                self.assertFalse(json.load(f).get("goal_pending"),
+                                  "the very first look records only")
+
+    def test_the_stall_line_wakes_its_goal(self):
+        """The third gap of the staff review of PR 233: a task that ends
+        with open steps and nothing external to wait for leaves the goal
+        lying, so the stall line sets the mark too."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100")):
+            gate = load_module("alcove_gate_stallwake", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # The goal has open steps and last moved 600 s ago, past the
+            # 100 s stall: the stall line prints (the brief is covered by
+            # test_stall_wakes_only_on_a_verified_yes), sets the mark, and
+            # the mark starts the task on this very pass.
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(len(spawned), 1, "the stalled goal's next step is taken")
+
+    def test_check_churn_wakes_only_when_the_checks_finish(self):
+        """The fourth gap of the staff review of PR 233: a push and the
+        check churn it starts are the agent's own doing. A push with the
+        checks still running sets no mark; the last check finishing sets
+        one. The brief still prints every change, as before."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_churn", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # A push: a new head with the checks only queued.
+            self.t += 60
+            self.src.write("pr_2.json", {"head": {"sha": "b" * 40, "ref": "goal/1-the-trial"},
+                                         "title": "the trial"})
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "queued",
+                                            "conclusion": None}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"),
+                                 "a push in CI sets no mark")
+            # The checks run, still no mark.
+            self.t += 60
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "in_progress",
+                                            "conclusion": None}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertFalse(json.load(f)["goal_pending"].get("1"),
+                                 "checks in progress set no mark")
+            # The last check finishes: now the mark goes.
+            self.t += 60
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "completed",
+                                            "conclusion": "success"}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f)["goal_pending"].get("1"),
+                                "the last check finishing sets the mark")
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the finished checks start the goal's task")
+
     def test_a_goal_off_the_open_list_keeps_its_claim_until_the_issue_is_closed(self):
         """A claim is dropped only for a closed goal (staff review of PR
         233): a goal that leaves the open list for a moment while its task
@@ -2498,8 +2666,11 @@ class GoalOrderGateTest(unittest.TestCase):
         the release itself is the wake (staff review of PR 233)."""
         self.write_goal(2, self.body("none"))
         self.write_goal(1, self.body("#2"))
+        # The stall window is out of reach (the predecessor goal is not
+        # held, so with the third gap of the staff review of PR 233 its
+        # stall line would start its task and drown out the hold test).
         with unittest.mock.patch.dict(os.environ, self.src.env(
-                GATE_STATE=self.state, GATE_NOW=str(self.t), GATE_STALL_S="100",
+                GATE_STATE=self.state, GATE_NOW=str(self.t), GATE_STALL_S="700",
                 GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_order_task", self.gate)
             spawned = []
