@@ -284,13 +284,36 @@ def verify_event(ev):
         return False
 
 
+PAGE_LIMIT = 200
+
+
 def fetch_buzz_event(event_id):
+    """The event by id from #alcove-bench. One newest-first page does not
+    reach a yes from earlier in the lookback window: Brian's 2026-12-25 yes
+    on goal 4 fell past the newest 200 events on 2026-12-27 and the record
+    was refused, so this pages back with --before until the event turns up,
+    a page brings nothing new, or the 14-day window is exhausted."""
     since = int(time.time()) - LOOKBACK_S
-    evs = json.loads(run(["buzz", "messages", "get", "--channel", BENCH,
-                          "--since", str(since), "--limit", "1000"]))
-    for e in evs if isinstance(evs, list) else []:
-        if e.get("id") == event_id:
-            return e
+    before, seen = None, set()
+    for _ in range(200):
+        args = ["buzz", "messages", "get", "--channel", BENCH,
+                "--since", str(since), "--limit", str(PAGE_LIMIT)]
+        if before is not None:
+            args += ["--before", str(before)]
+        evs = json.loads(run(args))
+        if not isinstance(evs, list):
+            return None
+        page = [e for e in evs if e.get("id") not in seen]
+        if not page:
+            return None
+        for e in page:
+            if e.get("id") == event_id:
+                return e
+        seen.update(e.get("id") for e in page)
+        oldest = min(int(e.get("created_at") or 0) for e in page)
+        if oldest <= since:
+            return None
+        before = oldest
     return None
 
 

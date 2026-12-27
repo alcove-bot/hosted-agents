@@ -1754,8 +1754,19 @@ for route in manifest["routes"]:
         sys.exit(0)
     if isinstance(doc, list):
         if name == "buzz":
-            since = int(re.search(r"--since (\\d+)", joined).group(1))
-            doc = [e for e in doc if int(e.get("created_at", 0)) >= since]
+            # The real CLI caps one fetch at the newest 200 events no
+            # matter what --limit asks for, which is why a yes from
+            # earlier in the window needs --before paging (2026-12-27).
+            sm = re.search(r"--since (\\d+)", joined)
+            since = int(sm.group(1)) if sm else 0
+            bm = re.search(r"--before (\\d+)", joined)
+            before = int(bm.group(1)) if bm else None
+            lm = re.search(r"--limit (\\d+)", joined)
+            limit = min(int(lm.group(1)) if lm else 200, 200)
+            doc = [e for e in doc if int(e.get("created_at", 0)) >= since
+                   and (before is None or int(e.get("created_at", 0)) < before)]
+            doc = sorted(doc, key=lambda e: int(e.get("created_at", 0)),
+                         reverse=True)[:limit]
         else:
             pm = re.search(r"[?&]page=(\\d+)", joined)
             page = int(pm.group(1)) if pm else 1
@@ -3331,6 +3342,33 @@ class GoalYesTest(unittest.TestCase):
             ev3 = signed_event(gy, "yes on goal #1", 0x99999, int(time.time()))
             self.src.write("buzz_events.json", [ev3])
             rc = gy.main(["goal-yes", "1", "--buzz", ev3["id"]])
+            self.assertEqual(rc, 2)
+
+    def test_buzz_yes_pages_back_past_the_newest_200(self):
+        # Brian's 2026-12-25 yes on goal 4 fell past the relay's newest-200
+        # page on 2026-12-27, so the record was refused. goal-yes now pages
+        # back with --before until it finds the event or the 14-day window
+        # ends; the stub caps one fetch at 200 events the way the real CLI
+        # does, so reaching the yes at all takes more than one page.
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gy = load_module("goal_yes_paged", self.tool)
+            x = 0x1234567890ABCDEF
+            now = int(time.time())
+            noise = [{"id": f"noise{i}", "created_at": now - i * 10,
+                      "pubkey": "ab" * 32, "kind": 9, "tags": [], "content": f"note {i}"}
+                     for i in range(450)]
+            ev = signed_event(gy, "yes on goal #1, go ahead", x, now - 5000)
+            self.src.write("buzz_events.json", noise + [ev])
+            self.src.write("comment_500.json", {"user": {"login": "x"}, "issue_url": ""})
+            gy.APPROVER_KEYS = {ev["pubkey"]: "Test Approver"}
+            self.assertEqual(gy.main(["goal-yes", "1", "--buzz", ev["id"]]), 0)
+            self.assertIn("author=" + ev["pubkey"][:8], self.comment_log())
+            # A still-older yes outside the 14-day window is never reached
+            # and never records, whatever the paging.
+            ev_old = signed_event(gy, "yes on goal #1, go ahead", x,
+                                  now - gy.LOOKBACK_S - 3600)
+            self.src.write("buzz_events.json", noise + [ev_old])
+            rc = gy.main(["goal-yes", "1", "--buzz", ev_old["id"]])
             self.assertEqual(rc, 2)
 
     def test_gate_verifies_a_buzz_yes_itself(self):
