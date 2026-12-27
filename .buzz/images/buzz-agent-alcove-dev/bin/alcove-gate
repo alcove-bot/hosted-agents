@@ -120,6 +120,10 @@ WAKE_CONTEXT = "alcove-promoter/wake"
 WAKE_CREATOR = "hosted-pulp-bot"
 WAKE_RELEASES = 5  # the newest few releases, not the whole list
 WAKE_FIRST_LOOK_S = 86400  # a first-look failure wake counts only inside a day
+# A head younger than this may simply not have its check runs yet, so an
+# empty check list is treated as still running until the pull request has
+# been quiet this long (staff review of PR 233, the next pull request).
+CHECK_QUIET_S = 15 * 60
 # The yes on a goal comes from one of the three; Brian's Claude may pass on
 # Brian's yes (staff 3b66fbde), so its key is watched here too.
 APPROVERS = {
@@ -788,19 +792,38 @@ def open_prs():
                                for c in issue_comments + review_comments
                                if author_of(c) != GH_AUTHOR),
             "title": pr["title"],
+            # Only pr_wake reads this (the head-age rule above); it never
+            # enters the fingerprint, so a bot note moving it briefs nothing.
+            "updated_at": pr.get("updated_at"),
         })
     return out
 
 
-def pr_wake(p):
+def pr_wake(p, now=None, was=None):
     """The part of a pull request's fingerprint that may wake its goal
     (staff review of PR 233, the fourth gap): not every change counts. The
     agent's own push and the check churn it starts are its own doing, so
     the checks enter only once every check of the head is finished, keyed
     by head; while one is queued or running the entry is a blank, and a
-    blank neither arrives nor leaves as a wake. Reviews and comments by
-    other people count as before."""
-    finished = all(c[1] == "completed" for c in p["checks"])
+    blank neither arrives nor leaves as a wake. A head with no check runs
+    at all is not finished either: all() over that empty list is True, and
+    right after a push GitHub has no check runs yet, so the entry stays
+    blank until the pull request has been quiet past CHECK_QUIET_S, which
+    is the only way a head that truly has no checks ever settles. And
+    once such a head has settled, it stays settled whatever updated_at
+    says (Brian's Claude review of PR 239): the agent's own comment moves
+    updated_at, and the snapshot falling back to a blank that settles
+    again 15 minutes later would wake the agent once per round on its own
+    comment. Only a new head or the first check run starts it over.
+    Reviews and comments by other people count as before."""
+    now = int(now if now is not None else os.environ.get("GATE_NOW") or time.time())
+    checks = p["checks"]
+    was_checks = (was or {}).get("checks") if was is not None else None
+    settled = (was_checks is not None
+               and was_checks[0] == p["head"] and not was_checks[1])
+    finished = (all(c[1] == "completed" for c in checks)
+                and (bool(checks) or settled
+                     or now - _iso(p.get("updated_at")) > CHECK_QUIET_S))
     return {
         "ref": p["ref"],
         "checks": [p["head"], p["checks"]] if finished else None,
@@ -1222,9 +1245,23 @@ def tick(now=None):
         oldp = state.get("prs")
         oldw = state.get("pr_wake")
         fp = {str(p["number"]): {k: p[k] for k in ("head", "ref", "checks", "reviews", "comments")} for p in prs}
-        wake = {str(p["number"]): pr_wake(p) for p in prs}
-        if oldp is not None and oldp != fp:  # the first look only records
-            changed = sorted(set(fp) ^ set(oldp)) or sorted(k for k in fp if fp[k] != oldp.get(k))
+        wake = {str(p["number"]): pr_wake(p, now,
+                                          (oldw or {}).get(str(p["number"]))
+                                          if oldw is not None else None)
+                for p in prs}
+        # The first look only records. Beyond that, every kind of change is
+        # taken together in one pass (staff review of PR 233, the next pull
+        # request): pull requests that came or went, those whose fingerprint
+        # moved, and those whose wake entry moved on its own (the only such
+        # cases are the head-age rule above flipping a blank into a snapshot
+        # once the pull request has been quiet long enough, and that same
+        # rule keeping a settled no-check head settled). The earlier
+        # either-or lost a wake when one pull request merged in the same
+        # pass in which another got its review.
+        if oldp is not None and (oldp != fp or (oldw is not None and oldw != wake)):
+            changed = sorted((set(fp) ^ set(oldp))
+                             | {k for k in fp if fp[k] != oldp.get(k)}
+                             | {k for k in wake if oldw is not None and oldw.get(k) != wake[k]})
             for n in changed:
                 brief.append(f"Pull request #{n} changed (head, checks, reviews or comments differ from the last look).")
                 # A pull request whose branch names a goal (goal/<n>-...)
@@ -1560,6 +1597,47 @@ def self_test():
     check("a first sighting with finished checks wakes", pr_wakes_goal(None, w0), True)
     check("a first sighting still in CI wakes nothing", pr_wakes_goal(None, w1), False)
     check("the merge or the close wakes", pr_wakes_goal(w0, None), True)
+
+    # The empty-check-list rules (staff review of PR 233, the next pull
+    # request): a just-pushed head has no check runs yet, and all() over
+    # that empty list is True, so it stays blank instead of waking; a head
+    # that has been quiet past CHECK_QUIET_S with no checks at all is
+    # finished, so the snapshot settles and the wake fires.
+    now2 = 1790000000
+    fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now2 - 60))
+    quiet = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now2 - CHECK_QUIET_S - 60))
+    pr_push = dict(pr_done, head="c" * 40, checks=[], updated_at=fresh)
+    pr_nocheck = dict(pr_done, head="c" * 40, checks=[], updated_at=quiet)
+    w3, w4 = pr_wake(pr_push, now2), pr_wake(pr_nocheck, now2)
+    check("a just-pushed head with no check runs stays blank", w3["checks"], None)
+    check("a first sighting of a just-pushed head wakes nothing",
+          pr_wakes_goal(None, w3), False)
+    check("a quiet head with no check runs is finished", bool(w4["checks"]), True)
+    check("the quiet head settling wakes",
+          pr_wakes_goal(w3, pr_wake(dict(pr_push, updated_at=quiet), now2)), True)
+
+    # The settled head stays settled (Brian's Claude review of PR 239):
+    # the agent's own comment moves updated_at, but a snapshot of the same
+    # head with an empty check list must not fall back to a blank that
+    # settles again 15 minutes later. A new head or the first check run
+    # starts it over.
+    pr_settled = pr_wake(pr_nocheck, now2)  # the settled snapshot
+    check("the settled snapshot is finished", bool(pr_settled["checks"]), True)
+    check("an own comment does not unsettle the head",
+          pr_wake(dict(pr_push, updated_at=fresh), now2, pr_settled)["checks"],
+          pr_settled["checks"])
+    check("an own comment wakes nothing",
+          pr_wakes_goal(pr_settled,
+                        pr_wake(dict(pr_push, updated_at=fresh), now2, pr_settled)),
+          False)
+    check("a new head starts over",
+          pr_wake(dict(pr_done, head="d" * 40, checks=[], updated_at=fresh),
+                  now2, pr_settled)["checks"],
+          None)
+    check("the first check run starts over",
+          pr_wake(dict(pr_push, checks=[["ci", "in_progress", ""]]),
+                  now2, pr_settled)["checks"],
+          None)
 
     with tempfile.TemporaryDirectory() as d:
         global STATE
