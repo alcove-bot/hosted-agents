@@ -84,6 +84,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -127,6 +128,12 @@ YES_LINE = re.compile(
     r" yes=(?P<yes>\S+) at=(?P<at>\S+)", re.MULTILINE)
 OPEN_STEP = re.compile(r"^- \[ \]", re.MULTILINE)
 MR_LINK = re.compile(r"merge_requests/(\d+)")
+# The task lease (goal 4, section 2): the gate's state directory holds
+# CLAIMS/goal-<n>.json, one claim per goal, beside the state file so it
+# survives a restart with the workspace. A claim belongs to the goal and
+# its thread, never to a session id.
+GOAL_TASK_CAP = int(os.environ.get("GATE_GOAL_TASK_CAP", "2"))
+GOAL_TASK_MAX_MS = int(os.environ.get("GATE_GOAL_TASK_MAX_MS", "3600000"))
 
 # goal-yes is the yes-recording contract this gate verifies against, so load
 # it as a module: same criteria hash, same BIP340 verify, same approver logins.
@@ -343,6 +350,268 @@ def goal_issues():
 
 def goal_comments(n):
     return gh_paged(f"repos/{GOALS_REPO}/issues/{n}/comments")
+
+
+# The task lease (goal 4, section 2). A task is one shot with a time
+# limit; a goal takes hours. Every gate wake about an approved goal starts
+# a new task for the same goal, and the task takes the lease: an exclusive
+# create, the same pattern agent-cut-resume's lock uses, so two tasks
+# racing cannot both take a goal. The claim holds the thread root, the
+# running task's id, the worktree and the time, and it is read first after
+# a restart, so the goal stays on its thread.
+
+def claims_dir():
+    """CLAIMS/ beside the state file (the persistent workspace), read at call
+    time so a rebound STATE (selftest) carries its claims with it."""
+    return os.path.join(os.path.dirname(STATE), "CLAIMS")
+
+
+def tasks_dir():
+    return os.path.join(os.path.dirname(STATE), "goal-tasks")
+
+
+def claim_path(n):
+    return os.path.join(claims_dir(), f"goal-{n}.json")
+
+
+def read_claim(n):
+    try:
+        with open(claim_path(n)) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def holder_live(c):
+    """A claim's holder is live while its task process exists on this pod:
+    a crashed task or a restarted pod leaves the claim free to take over.
+    The claim file itself survives (it lives in the persistent workspace),
+    and the thread root inside it is what brings the goal back to its
+    thread after a restart."""
+    if not isinstance(c, dict):
+        return False
+    pod = os.environ.get("POD_NAME")
+    if pod and c.get("pod") not in (None, pod):
+        return False  # another pod's holder is always gone
+    try:
+        os.kill(int(c.get("pid") or 0), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except ValueError:
+        return False
+    except PermissionError:
+        return True  # exists, another user's process
+
+
+def _write_claim(n, c):
+    os.makedirs(claims_dir(), exist_ok=True)
+    tmp = claim_path(n) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f)
+    os.replace(tmp, claim_path(n))
+
+
+def take_lease(n, task_id, thread=None, worktree=None, pid=None, now=None):
+    """Take the goal's lease, or name the holder that holds it. Creating the
+    claim is one atomic step (an exclusive create), so the first taker wins
+    and the second is refused with the holder named. A claim whose holder
+    is gone is taken over, keeping its thread root so the goal never opens
+    a second thread. Returns None when the lease was taken, else the live
+    holder's claim."""
+    now = int(now if now is not None else time.time())
+    os.makedirs(claims_dir(), exist_ok=True)
+    old = None
+    try:
+        fd = os.open(claim_path(n), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"goal": n, "thread": thread, "task_id": task_id,
+                       "pid": int(pid if pid is not None else os.getpid()),
+                       "pod": os.environ.get("POD_NAME"),
+                       "worktree": worktree, "started": now}, f)
+        return None
+    except FileExistsError:
+        old = read_claim(n)
+        if old is None or not holder_live(old):
+            old = old if isinstance(old, dict) else {}
+            _write_claim(n, {"goal": n, "thread": thread or old.get("thread"),
+                             "task_id": task_id,
+                             "pid": int(pid if pid is not None else os.getpid()),
+                             "pod": os.environ.get("POD_NAME"),
+                             "worktree": worktree or old.get("worktree"),
+                             "started": now})
+            return None
+        return old
+
+
+def give_lease(n, task_id):
+    """Give the lease back when a task ends. Only the holder named in the
+    claim can give it back: a stale task never removes a newer holder's
+    claim. Returns None when the claim is gone, else the standing claim."""
+    c = read_claim(n)
+    if c is None:
+        return None
+    if c.get("task_id") != task_id:
+        return c
+    try:
+        os.remove(claim_path(n))
+    except OSError:
+        pass
+    return None
+
+
+def set_claim_thread(n, task_id, thread):
+    """The task that opened a goal's bench thread records the thread root in
+    the claim, so every later task points at the same thread and a goal
+    never opens a second one."""
+    c = read_claim(n)
+    if c is None or c.get("task_id") != task_id:
+        return False
+    c["thread"] = thread
+    _write_claim(n, c)
+    return True
+
+
+def live_claims():
+    """Every claim whose holder is still live, keyed by goal number: this is
+    the count the gate caps at GOAL_TASK_CAP."""
+    out = {}
+    try:
+        names = os.listdir(claims_dir())
+    except OSError:
+        return out
+    for name in names:
+        m = re.fullmatch(r"goal-(\d+)\.json", name)
+        if not m:
+            continue
+        c = read_claim(m.group(1))
+        if c and holder_live(c):
+            out[m.group(1)] = c
+    return out
+
+
+def drop_stale_claims(closed_numbers):
+    """A claim for a closed goal is stale and ignored: the goal is gone, so
+    its claim goes with it."""
+    for n in closed_numbers:
+        try:
+            os.remove(claim_path(n))
+        except OSError:
+            pass
+
+
+# How a goal starts (goal 4, section 2): buzz-acp never wakes on the
+# agent's own events, so the gate itself starts the task, exactly the way
+# agent-cut-resume does — a task file with the same shape, run through
+# buzz-acp run --task. The ready line below stays a visible record only;
+# the task is what starts the work.
+
+def ensure_goal_worktree(n, g):
+    """Each goal's work lives in its own worktree REPOS/wt-goal-<n>, branch
+    goal/<n>-<slug> cut from fresh main when the goal starts, created only
+    when missing. Both sessions share the pod's workspace, so both
+    worktrees are visible to both; the rule is each touches only its own."""
+    workdir = os.environ.get("AGENT_WORKDIR") or "/state/work"
+    wt = os.path.join(workdir, "REPOS", f"wt-goal-{n}")
+    if os.path.isdir(os.path.join(wt, ".git")):
+        return wt
+    slug = re.sub(r"[^a-z0-9]+", "-", (g.get("title") or "goal").lower()).strip("-")[:30] or "goal"
+    branch = f"goal/{n}-{slug}"
+    repo = os.path.join(workdir, "REPOS", "alcove")
+    run(["git", "-C", repo, "fetch", "origin", "--quiet"])
+    if os.path.isdir(wt):
+        shutil.rmtree(wt)
+    run(["git", "-C", repo, "worktree", "add", "-b", branch, wt, "origin/main"])
+    return wt
+
+
+def goal_task_prompt(n, g, thread, worktree, task_id):
+    title = (g.get("title") or f"goal #{n}").strip()
+    if thread:
+        where = (f"Continue in the bench thread rooted at {thread}: reply into that thread, "
+                 f"and never open a new one for this goal.")
+    else:
+        where = ("Open one top-level thread in the bench channel naming goal "
+                 f"#{n}, then record its root in the claim: "
+                 f"alcove-gate lease thread {n} {task_id} <thread-root>.")
+    return (f"You are the goal task for goal #{n}: {title}. "
+            f"The claim {claim_path(n)} holds this task ({task_id}) and the goal's thread; "
+            f"read it first. {where} "
+            f"Work the goal's next open step in its worktree {worktree} (branch cut from fresh main), "
+            f"and post evidence in the thread. This task is one shot: when it ends, give the lease "
+            f"back with `alcove-gate lease give {n} {task_id}` so the next wake can take it. "
+            f"If the claim names a live task that is not yours, leave the goal to it.")
+
+
+def start_goal_task(state, now, brief, n, g, spawn=None):
+    """Start the task that works an approved, unheld goal. The gate counts
+    running goal tasks itself and stops at GOAL_TASK_CAP: while the cap is
+    full the ready task is not started and the goal waits for a running
+    task to end. A live holder means the running task works the goal; the
+    wake stays with it."""
+    live = live_claims()
+    if n in live:
+        return False  # the running task works it
+    if len(live) >= GOAL_TASK_CAP:
+        cap = state.setdefault("goal_cap_wait", {})
+        if n not in cap:
+            cap[n] = now
+            brief.append(f"Goal #{n} is ready but {len(live)} goal tasks are already running; "
+                         f"it starts when one of them ends.")
+        return False
+    old = read_claim(n)
+    task_id = f"goal-{n}-{now}"
+    try:
+        worktree = ensure_goal_worktree(n, g)
+    except Exception as e:
+        failed(state, f"worktree of goal #{n}", e, now, brief)
+        return False
+    # The lease is taken before the spawn so two gate ticks cannot start
+    # two tasks for one goal; a failed spawn gives it straight back.
+    holder = take_lease(n, task_id, thread=(old or {}).get("thread"),
+                        worktree=worktree, pid=None, now=now)
+    if holder is not None:
+        return False  # lost the race; the winner works the goal
+    prompt = goal_task_prompt(n, g, (old or {}).get("thread"), worktree, task_id)
+    td = os.path.join(tasks_dir(), task_id)
+    os.makedirs(td, exist_ok=True)
+    task_file = os.path.join(td, "task.json")
+    with open(task_file, "w") as f:
+        json.dump({"version": 1, "taskId": task_id,
+                   "agentPubkey": os.environ.get("AGENT_PUBKEY") or "",
+                   "prompt": prompt, "maxDurationMs": GOAL_TASK_MAX_MS}, f)
+    acp = os.environ.get("BUZZ_ACP_BIN") or "buzz-acp"
+    workdir = os.environ.get("AGENT_WORKDIR") or "/state/work"
+    spawn = spawn or _spawn_goal_task
+    try:
+        pid = spawn(acp, task_file, td, workdir)
+    except Exception as e:
+        failed(state, f"task start of goal #{n}", e, now, brief)
+        give_lease(n, task_id)
+        return False
+    # The real holder pid lands in the claim only now that it exists.
+    _write_claim(n, {"goal": n, "thread": (old or {}).get("thread"),
+                     "task_id": task_id, "pid": pid,
+                     "pod": os.environ.get("POD_NAME"),
+                     "worktree": worktree, "started": now})
+    brief.append(f"Goal #{n} ready: task {task_id} started ({worktree}).")
+    return True
+
+
+def _spawn_goal_task(acp, task_file, td, workdir):
+    """Run buzz-acp on the task file, detached: the gate's tick ends, the
+    task runs on. Its output goes to a log beside the task file."""
+    log = open(os.path.join(td, "run.log"), "ab", 0)
+    try:
+        p = subprocess.Popen([acp, "run", "--task", task_file], cwd=workdir,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True)
+    finally:
+        log.close()
+    return p.pid
+
+
 
 
 def open_prs():
@@ -645,12 +914,20 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             # only used for the stall check below (staff review of PR 99).
         }
         was = oldg.get(n)
+        changed = was is not None and was != fp
         if was != fp:
             if was is not None:
                 brief.append(f"Goal issue #{n} changed (state, body, labels or comments differ from the last look).")
             oldg[n] = fp
         rec = open_approved[g["number"]]
         hold = order_hold(old, now, brief, n, rec, g, open_approved) if rec else None
+        # Every gate wake about an approved, unheld goal starts a new task
+        # for the same goal (goal 4, section 2): the wake above is a change
+        # of the goal itself — CI green, a review landed, the queue merged.
+        # A live holder keeps the wake: the running task works the goal.
+        if changed and rec and hold is None and not os.environ.get("GATE_NO_TASKS"):
+            if start_goal_task(old, now, brief, n, g):
+                old.setdefault("goal_cap_wait", {}).pop(n, None)
         if hold == "decide":
             decide = old.setdefault("order_decide", {})
             pred_n = goal_yes.parse_order(goal_yes.order_section(g.get("body") or ""))["comes_after"]
@@ -672,6 +949,7 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             old.setdefault("stalled", {}).pop(n, None)
     for n in [k for k in oldg if k not in seen]:
         del oldg[n]
+        drop_stale_claims([n])
         brief.append(f"Goal issue #{n} is gone (closed, unlabeled or reopened under a new number).")
 
 
@@ -1012,13 +1290,164 @@ def self_test():
         save_state({"x": 1})
         check("round trip", load_state(), {"x": 1})
 
+    # The task lease (goal 4, section 2): an atomic exclusive create, so a
+    # second taker while the holder is live is refused with the holder
+    # named; the lease is given back when the task ends; a holder that is
+    # gone is taken over and the thread root survives, so a goal never
+    # opens a second thread.
+    with tempfile.TemporaryDirectory() as d:
+        os.environ.pop("POD_NAME", None)
+        prev_state = STATE
+        STATE = os.path.join(d, "state.json")
+        now = 1700000000
+        # No real git in the self test: the worktree helper is replaced for
+        # the whole block, so a mutation under test cannot touch the real
+        # workspace. A crashing run takes the monkeypatch with its process.
+        globals()["ensure_goal_worktree"] = lambda n, g: f"/tmp/wt-goal-{n}"
+        # take: the first create wins, the second is refused naming the holder
+        check("lease taken", take_lease("5", "t1", thread="root-5", pid=os.getpid(), now=now), None)
+        holder = take_lease("5", "t2", pid=os.getpid(), now=now)
+        check("second take refused with holder named",
+              (holder or {}).get("task_id"), "t1")
+        # give: only the holder gives the lease back
+        check("stale task cannot give back", (give_lease("5", "t2") or {}).get("task_id"), "t1")
+        check("holder gives back", give_lease("5", "t1"), None)
+        check("claim gone after give", read_claim("5"), None)
+        # takeover: a dead holder's claim is taken over, thread root intact
+        dead = {"goal": "5", "thread": "root-5", "task_id": "t0",
+                "pid": 99999999, "pod": None, "worktree": "/tmp/wt", "started": 0}
+        _write_claim("5", dead)
+        check("takeover of a dead holder",
+              take_lease("5", "t3", pid=os.getpid(), now=now), None)
+        c = read_claim("5")
+        check("takeover keeps the thread root", (c or {}).get("thread"), "root-5")
+        check("takeover names the new task", (c or {}).get("task_id"), "t3")
+        # the thread a task records is the thread every later task points at
+        check("thread recorded only by the holder", set_claim_thread("5", "t9", "root-9"), False)
+        check("thread recorded by the holder", set_claim_thread("5", "t3", "root-5b"), True)
+        check("thread recorded in the claim", (read_claim("5") or {}).get("thread"), "root-5b")
+        # a claim for a closed goal is stale and ignored
+        drop_stale_claims(["5"])
+        check("closed goal drops its claim", read_claim("5"), None)
+        # the cap: two live goal tasks, a third does not start
+        for k in ("1", "2"):
+            _write_claim(k, {"goal": k, "thread": None, "task_id": f"t{k}",
+                             "pid": os.getpid(), "pod": None, "worktree": None,
+                             "started": now})
+        brief2 = []
+        st = {"goals": {}}
+        spawned = []
+        g3 = {"title": "A third goal"}
+        check("cap: third goal task not started",
+              start_goal_task(st, now, brief2, "3", g3, spawn=lambda acp, tf, td, wd: spawned.append(tf) or 0), False)
+        check("cap: nothing spawned", spawned, [])
+        check("cap: the wait is said once", brief2,
+              [f"Goal #3 is ready but 2 goal tasks are already running; it starts when one of them ends."])
+        # a live holder keeps its goal: below the cap, still no second task
+        give_lease("1", "t1")
+        give_lease("2", "t2")
+        _write_claim("3", {"goal": "3", "thread": None, "task_id": "t3",
+                           "pid": os.getpid(), "pod": None, "worktree": None,
+                           "started": now})
+        check("live holder keeps the goal below the cap",
+              start_goal_task(st, now, [], "3", g3, spawn=lambda acp, tf, td, wd: spawned.append(tf) or 0), False)
+        check("live holder: still nothing spawned", spawned, [])
+        # the success path: lease taken before spawn, claim names the task
+        give_lease("3", "t3")
+        ok_start = start_goal_task(st, now, [], "3", g3,
+                                   spawn=lambda acp, tf, td, wd: spawned.append(tf) or 4242)
+        check("start under the cap", ok_start, True)
+        check("spawned exactly one task", len(spawned), 1)
+        c3 = read_claim("3")
+        check("claim names the task", (c3 or {}).get("task_id"), f"goal-3-{now}")
+        check("claim names the spawned pid", (c3 or {}).get("pid"), 4242)
+        task = json.load(open(spawned[0]))
+        check("task file shape",
+              (task["version"], task["taskId"], task["maxDurationMs"]),
+              (1, f"goal-3-{now}", GOAL_TASK_MAX_MS))
+        check("task prompt points at the goal worktree",
+              f"/tmp/wt-goal-3" in task["prompt"] and "goal #3" in task["prompt"], True)
+        check("task prompt says give the lease back",
+              f"alcove-gate lease give 3 goal-3-{now}" in task["prompt"], True)
+        # a goal with a thread keeps it in the prompt; a new goal is told to
+        # open exactly one top-level thread and record it
+        check("prompt keeps an existing thread",
+              goal_task_prompt("5", g3, "root-5b", "/tmp/wt", "t")
+              .startswith("You are the goal task for goal #5"), True)
+        check("prompt with a thread never opens a second one",
+              "never open a new one" in goal_task_prompt("5", g3, "root-5b", "/tmp/wt", "t"), True)
+        check("prompt without a thread opens exactly one",
+              "Open one top-level thread" in goal_task_prompt("5", g3, None, "/tmp/wt", "t"), True)
+        del globals()["ensure_goal_worktree"]
+        STATE = prev_state
+
     print(f"alcove-gate self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
+
+
+def _top_ancestor():
+    """The session process that runs this CLI call: the outermost live
+    ancestor of this short-lived process, so a person-woken session's lease
+    stays held for exactly as long as that session lives."""
+    pid = os.getpid()
+    top = pid
+    while True:
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                pp = next(int(l.split()[1]) for l in f if l.startswith("PPid:"))
+        except (OSError, StopIteration):
+            break
+        if pp <= 1:
+            break
+        pid = top = pp
+    return top
+
+
+def lease_cli(argv):
+    """The session side of the task lease (goal 4, section 2): a session
+    woken by a person answers the person and works the goal only by taking
+    the lease, and only when no live task holds it; a task gives the lease
+    back when it ends; the task that opens a goal's thread records it."""
+    cmd, n = argv[0], argv[1]
+    if cmd == "take":
+        # take <n> <task_id-or-session-marker> [worktree]
+        holder = take_lease(n, argv[2], worktree=(argv[3] if len(argv) > 3 else None),
+                            pid=_top_ancestor())
+        if holder is not None:
+            print(f"goal #{n} is held by task {holder.get('task_id')} "
+                  f"(since {holder.get('started')}); leave it to that task.")
+            return 1
+        print(f"goal #{n} lease taken by {argv[2]}.")
+        return 0
+    if cmd == "give":
+        # give <n> <task_id>
+        left = give_lease(n, argv[2])
+        if left is not None:
+            print(f"goal #{n} is still held by task {left.get('task_id')}; not yours to give back.")
+            return 1
+        print(f"goal #{n} lease given back.")
+        return 0
+    if cmd == "thread":
+        # thread <n> <task_id> <root>
+        if not set_claim_thread(n, argv[2], argv[3]):
+            print(f"goal #{n} claim does not name task {argv[2]}; thread not recorded.")
+            return 1
+        print(f"goal #{n} thread root {argv[3]} recorded in the claim.")
+        return 0
+    if cmd == "show":
+        # show <n>
+        c = read_claim(n)
+        print(json.dumps(c) if c else f"goal #{n} has no claim; the lease is free.")
+        return 0
+    print(f"alcove-gate lease: unknown subcommand {cmd}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
     if os.environ.get("GATE_SELFTEST"):
         sys.exit(self_test())
+    if len(sys.argv) > 2 and sys.argv[1] == "lease":
+        sys.exit(lease_cli(sys.argv[2:]))
     try:
         sys.exit(tick())
     except Exception as e:  # never fail the gate this runs in: a failing gate wakes the model with its stderr

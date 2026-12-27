@@ -1718,7 +1718,10 @@ class AlcoveGateRunTest(unittest.TestCase):
              "content": "earlier note", "tags": []}])
 
     def run_gate(self, state=None, stall=None):
-        env = self.src.env(GATE_STATE=state or self.state, GATE_NOW=str(self.t))
+        env = self.src.env(GATE_STATE=state or self.state, GATE_NOW=str(self.t),
+                           # Task starts are the in-process test below; the
+                           # subprocess runs here never spawn anything.
+                           GATE_NO_TASKS="1")
         if stall is not None:
             env["GATE_STALL_S"] = str(stall)
         p = subprocess.run(["python3", self.gate], capture_output=True, text=True, env=env)
@@ -1937,6 +1940,51 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("comment_500.json", {"user": {"login": "stranger"},
                                             "issue_url": "https://api.github.com/repos/alcove-ai/alcove/issues/1"})
         self.assertEqual(self.run_gate(state=os.path.join(self.src.dir, "s2.json"), stall=100), [])
+
+    def test_goal_change_starts_a_task(self):
+        """The task lease (goal 4, section 2): a change on an approved goal
+        starts the task that works it — a task file with the cut-resume
+        shape, a claim taken before the spawn so two ticks cannot start two
+        tasks, and the thread root kept across a takeover. In process, with
+        the worktree helper and the spawn stubbed: the tick integration is
+        the point, not git or buzz-acp."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0))):
+            gate = load_module("alcove_gate_task", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # First look records only; nothing starts.
+            self.assertEqual(gate.tick(self.T0), 0)
+            self.assertEqual(spawned, [])
+            # A change on the approved goal starts one task.
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 803, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "one task file spawned")
+            task = json.load(open(spawned[0]))
+            self.assertEqual(task["version"], 1)
+            self.assertTrue(task["taskId"].startswith("goal-1-"))
+            self.assertIn("goal #1", task["prompt"])
+            claim = json.load(open(os.path.join(os.path.dirname(self.state),
+                                                "CLAIMS", "goal-1.json")))
+            self.assertEqual(claim["task_id"], task["taskId"])
+            self.assertEqual(claim["thread"], None, "a first task opens the thread")
+            self.assertEqual(claim["worktree"], "/tmp/wt-goal-1")
+            # The holder is live, so another change starts nothing: the
+            # running task keeps the goal.
+            self.t += 60
+            comments.append({"id": 804, "user": {"login": "decko"}, "body": "and again",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "a live holder keeps the goal")
 
 
 class GoalOrderTest(unittest.TestCase):
