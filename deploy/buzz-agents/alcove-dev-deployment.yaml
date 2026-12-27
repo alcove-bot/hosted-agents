@@ -243,6 +243,15 @@ spec:
         # stop, so a restart does not wait on a session idle for hours.
         - name: BUZZ_ACP_IDLE_SESSION_TTL
           value: '14400'
+        # Goal tasks on: with GATE_GOAL_TASKS set the gate starts approved
+        # goals through the task runner (buzz-acp run --task) with the claim
+        # as the lease, per goal 4's plan (issue 4 step 6). The cap of two
+        # is the plan's two-goal shape; parallelism for ordinary wakes
+        # stays 1. With the switch unset no tick ever starts a task.
+        - name: GATE_GOAL_TASKS
+          value: '1'
+        - name: GATE_GOAL_TASK_CAP
+          value: '2'
         lifecycle:
           preStop:
             exec:
