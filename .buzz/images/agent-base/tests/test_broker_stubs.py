@@ -2204,6 +2204,66 @@ class AlcoveGateRunTest(unittest.TestCase):
                 self.assertEqual(gate.tick(self.t), 0)
             self.assertEqual(len(spawned), 1, "the settled snapshot starts the task")
 
+    def test_a_settled_no_check_head_stays_settled_after_an_own_comment(self):
+        """Brian's Claude review of PR 239: a pull request without any
+        checks must not loop. The blank settles into a snapshot and wakes
+        once; the agent's own comment moves updated_at, and the snapshot
+        must not fall back to a blank that settles again 15 minutes later,
+        one wake per round on the agent's own comment. Replayed: settle,
+        wake, own comment, 20 minutes later no second wake and no new
+        changed line. A new head or the first check run starts it over."""
+        quiet = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 30))
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial", "updated_at": quiet})
+        self.src.write("checks_" + "a" * 40 + ".json", {"check_runs": []})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_settled", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # Twenty minutes pass: the blank settles into a snapshot and
+            # the mark goes.
+            self.t += 20 * 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f)["goal_pending"].get("1"),
+                                "the settling wake sets the mark")
+            # The mark starts the task: the one real wake of this replay.
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the settled snapshot starts the task")
+            # The agent comments on the pull request. Its own comment is
+            # left out of the comment list, but updated_at moves to now.
+            self.t += 60
+            fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 30))
+            self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                         "title": "the trial", "updated_at": fresh})
+            self.src.write("issue_2_comments.json",
+                           [{"id": 130, "user": {"login": "alcove-bot"}, "body": "posted"}])
+            out = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(out.getvalue(), "",
+                             "the own comment prints no changed line and wakes nothing")
+            # Twenty minutes later the snapshot never fell back to a blank,
+            # so there is nothing to settle again: no second wake.
+            self.t += 20 * 60
+            out = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(out.getvalue(), "", "no second wake 20 minutes later")
+            with open(self.state) as f:
+                self.assertFalse(json.load(f).get("goal_pending", {}).get("1"),
+                                 "the settled head sets no mark again")
+            self.assertEqual(len(spawned), 1, "one task, no second start")
+
     def test_a_merge_and_a_review_in_one_pass_wake_both_goals(self):
         """The next pull request after PR 233, point 2: the came-or-went
         list and the changed list are taken together, so a merge in the
