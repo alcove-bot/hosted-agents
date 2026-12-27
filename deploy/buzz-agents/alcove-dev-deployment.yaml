@@ -59,7 +59,6 @@ spec:
       # container starts, so the broker stubs are never unreachable at
       # session start, and it keeps running for the life of the pod.
       initContainers:
-      initContainers:
       # The session container holds no standing credential (gh and glab are
       # broker stubs; git push asks this sidecar through
       # git-credential-broker). Same image as the session container,
