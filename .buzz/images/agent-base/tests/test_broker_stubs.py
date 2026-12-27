@@ -2626,6 +2626,35 @@ class GoalConfirmTest(unittest.TestCase):
                 record.replace(ev["id"], stranger["id"]).replace(
                     ev["pubkey"][:8], stranger["pubkey"][:8]))))
 
+    def test_a_cached_confirmation_does_not_cover_a_different_order_hash(self):
+        # The cache in verify_yes is keyed on issue, author, link and order
+        # hash (staff review of PR 224, 2026-12-27): cos-rh confirms Order
+        # text A and the gate verifies and caches the link; the Order lines
+        # then change to B and a new record points at the same event with
+        # B's hash. The cached yes for A must not stand in for B, so the
+        # same link is checked again and refused against B.
+        with unittest.mock.patch.dict(os.environ, self.src.env()):
+            gate = load_module("alcove_gate_cache", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            x_c = 0xC05E
+            body_a, body_b = self.body("bridge"), self.body("bridge, ci")
+            ev_c = signed_event(gate.goal_yes, self.order_yes_for(body_a),
+                                x_c, int(time.time()))
+            self.src.write("buzz_events.json", [ev_c])
+            gate.goal_yes.CONFIRMER_KEYS = {ev_c["pubkey"]: "cos-rh"}
+            gate.CONFIRMER_AUTHORS = {ev_c["pubkey"][:8]}
+            ch = GOAL_YES.criteria_hash(body_a)  # criteria unchanged between A and B
+            record_a = (f"goal-yes: by=cos-rh author={ev_c['pubkey'][:8]} "
+                        f"criteria_sha256={ch} "
+                        f"order_sha256={GOAL_YES.order_hash(body_a)} areas=bridge "
+                        f"yes=buzz:chan/{ev_c['id']} at=t")
+            state = {}
+            self.assertTrue(gate.verify_yes("1", gate.YES_LINE.search(record_a), state))
+            # Same issue, author, link and state; only the order hash is B's.
+            record_b = record_a.replace(GOAL_YES.order_hash(body_a),
+                                        GOAL_YES.order_hash(body_b))
+            self.assertFalse(gate.verify_yes("1", gate.YES_LINE.search(record_b), state),
+                             "a cached verification of Order text A approved B")
+
     def test_an_approver_record_that_does_not_verify_carries_no_confirmation(self):
         # The approver record below a confirmation is believed for its
         # author field, and alcove-bot writes those comments, so that field

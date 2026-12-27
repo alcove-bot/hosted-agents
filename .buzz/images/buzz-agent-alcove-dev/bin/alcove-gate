@@ -235,8 +235,11 @@ def verify_yes(issue_n, m, state):
     """Re-check the linked yes itself (staff review of PR 97): a record
     comment is only words until the thing it points at is verified again.
     Verified links are cached in the state, so a steady tick does not
-    re-fetch them."""
-    key = f"{issue_n}:{m.group('author')}:{m.group('yes')}"
+    re-fetch them. The order hash is part of the key (staff review of PR
+    224, 2026-12-27): a confirmation's check depends on the order hash in
+    the record, so a cached verification of one Order text must never
+    stand in for the same link cited under a different one."""
+    key = f"{issue_n}:{m.group('author')}:{m.group('yes')}:{m.group('order')}"
     cache = state.setdefault("yes_ok", {})
     if len(cache) > 200:
         cache.clear()
