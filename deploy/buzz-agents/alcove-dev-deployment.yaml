@@ -54,120 +54,19 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 3600
-      containers:
-      - name: agent
-        # buzz-agent-alcove-dev-v0.1.9, pinned by registry digest like the
-        # other agents (built from main 497b32f, Actions run 51950170400).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        env:
-        - name: AGENT_SLUG
-          value: alcove-dev
-        - name: AGENT_REVISION
-          value: v0.1.9
-        - name: AGENT_DEFINITION_REPO
-          value: https://github.com/pulp/hosted-agents.git
-        - name: AGENT_DEFINITION_REF
-          value: main
-        - name: AGENT_STATE_DIR
-          value: /state
-        - name: HOME
-          value: /home/agent
-        - name: KUBERNETES_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: ANTHROPIC_BASE_URL
-          value: https://api.enmaas.devshift.net
-        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
-          value: '1'
-        - name: ANTHROPIC_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: maas
-              key: token
-        - name: ANTHROPIC_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_SMALL_FAST_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: HTTP_PROXY
-          value: ''
-        - name: HTTPS_PROXY
-          value: ''
-        - name: NO_PROXY
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: http_proxy
-          value: ''
-        - name: https_proxy
-          value: ''
-        - name: no_proxy
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: DISABLE_TELEMETRY
-          value: '1'
-        # Minted with the identity by Brian's Claude 2026-12-19 (staff thread
-        # fdb6c70b); signed by cos-rh's NIP-OA tag in
-        # .buzz/agents/alcove-dev/auth-tag, kind:30177 record
-        # 43a37a966082b42ea68a3e152ab3d33c4a4cd685185422c0dcb58e53d25aaa76.
-        - name: AGENT_PUBKEY
-          value: 5c2f0d40b25dc451944faba1fabce71c710098ddda1de18d107aebfc979b98bc
-        # The identity nsec arrives as the phase 2 pair secretKeyRef (with
-        # ANTHROPIC_API_KEY above), the same setup as PulpBot: the session
-        # container mounts no Secret at all (leak-proofing review, staff
-        # 2d991177 follow-up 1). agent-entrypoint reads BUZZ_PRIVATE_KEY from
-        # the env since base v0.3.1; every other key of agent-alcove-dev
-        # (auth tag, transcripts and usage tokens, GH_TOKEN, GITLAB_TOKEN,
-        # ALCOVE_*) is read only by the broker and transcripts sidecars,
-        # which keep their mounts.
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-alcove-dev
-              key: nsec
-        - name: PRESTOP
-          value: '1'
-        lifecycle:
-          preStop:
-            exec:
-              command:
-              - /bin/sh
-              - -c
-              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
-        resources:
-          requests:
-            cpu: 250m
-            memory: 2Gi
-          limits:
-            cpu: '1'
-            memory: 4Gi
-        volumeMounts:
-        - name: state
-          mountPath: /state
-        - name: home
-          mountPath: /home/agent
-        - name: session
-          mountPath: /run/agent-session
-      # The secret-broker sidecar: the session container holds no standing
-      # credential (gh and glab are broker stubs; git push asks this sidecar
-      # through git-credential-broker). Same image as the session container,
+      # The secret-broker sidecar, as a native sidecar (initContainer with
+      # restartPolicy Always): it starts and goes ready before the agent
+      # container starts, so the broker stubs are never unreachable at
+      # session start, and it keeps running for the life of the pod.
+      initContainers:
+      # The session container holds no standing credential (gh and glab are
+      # broker stubs; git push asks this sidecar through
+      # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0db0c5d6ac17e2ac60b2bf82db8819ea161f935e30aac81d852d3a71278a9f6e  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
+        restartPolicy: Always
         command:
         - /usr/local/bin/broker-start
         securityContext:
@@ -245,6 +144,133 @@ spec:
         - name: hcmais-readonly
           mountPath: /run/secrets/readonly/pulp-stage-rosa
           readOnly: true
+      containers:
+      - name: agent
+        # buzz-agent-alcove-dev-v0.1.11, pinned by registry digest like the
+        # other agents (built from main after #224 merges, so one image
+        # carries the goal-order tool and its confirmation round together;
+        # the v0.1.10 pin of PR 223 was dropped for this one, restart once).
+        # Carries the goal-order goal-yes (Order section parsing, fixed
+        # areas, self/circle/shared-area and comes-after refusals,
+        # whitespace-normalized criteria+order hashes), the cos-rh
+        # confirmation of an Order-lines change as the one order-yes line,
+        # and the gate's own re-check of the record a confirmation stands
+        # on. Built on cos-rh's new agent-base, which carries the memory
+        # fix and the fast stop, so this restart waited for cos-rh's build;
+        # the registry digest above is cos-rh's build of v0.1.11.
+        # Rollback digest:
+        # efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2 (v0.1.9).
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0db0c5d6ac17e2ac60b2bf82db8819ea161f935e30aac81d852d3a71278a9f6e  # v0.1.11, registry digest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: AGENT_SLUG
+          value: alcove-dev
+        - name: AGENT_REVISION
+          value: v0.1.11
+        - name: AGENT_DEFINITION_REPO
+          value: https://github.com/pulp/hosted-agents.git
+        - name: AGENT_DEFINITION_REF
+          value: main
+        - name: AGENT_STATE_DIR
+          value: /state
+        - name: HOME
+          value: /home/agent
+        - name: KUBERNETES_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ANTHROPIC_BASE_URL
+          value: https://api.enmaas.devshift.net
+        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+          value: '1'
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: maas
+              key: token
+        - name: ANTHROPIC_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_SMALL_FAST_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: HTTP_PROXY
+          value: ''
+        - name: HTTPS_PROXY
+          value: ''
+        - name: NO_PROXY
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: http_proxy
+          value: ''
+        - name: https_proxy
+          value: ''
+        - name: no_proxy
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: DISABLE_TELEMETRY
+          value: '1'
+        # Minted with the identity by Brian's Claude 2026-12-19 (staff thread
+        # fdb6c70b); signed by cos-rh's NIP-OA tag in
+        # .buzz/agents/alcove-dev/auth-tag, kind:30177 record
+        # 43a37a966082b42ea68a3e152ab3d33c4a4cd685185422c0dcb58e53d25aaa76.
+        - name: AGENT_PUBKEY
+          value: 5c2f0d40b25dc451944faba1fabce71c710098ddda1de18d107aebfc979b98bc
+        # The identity nsec arrives as the phase 2 pair secretKeyRef (with
+        # ANTHROPIC_API_KEY above), the same setup as PulpBot: the session
+        # container mounts no Secret at all (leak-proofing review, staff
+        # 2d991177 follow-up 1). agent-entrypoint reads BUZZ_PRIVATE_KEY from
+        # the env since base v0.3.1; every other key of agent-alcove-dev
+        # (auth tag, transcripts and usage tokens, GH_TOKEN, GITLAB_TOKEN,
+        # ALCOVE_*) is read only by the broker and transcripts sidecars,
+        # which keep their mounts.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-alcove-dev
+              key: nsec
+        # PRESTOP stays unset with the new agent-base below: its fast stop
+        # replaces the preStop drain, and the lifecycle hook below stays a
+        # no-op because its guard tests PRESTOP.
+        # Idle sessions end after 4 hours (14400 s) under the same fast
+        # stop, so a restart does not wait on a session idle for hours.
+        - name: BUZZ_ACP_IDLE_SESSION_TTL
+          value: '14400'
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
+        # Requests 2Gi, limits 6Gi, the same as cos-rh's agent container:
+        # the 02:51Z OOM kill of 2026-12-27 showed 4Gi is not enough for a
+        # long session, and the wake of the same night asked for this bump.
+        resources:
+          requests:
+            cpu: 250m
+            memory: 2Gi
+          limits:
+            cpu: '1'
+            memory: 6Gi
+        volumeMounts:
+        - name: state
+          mountPath: /state
+        - name: home
+          mountPath: /home/agent
+        - name: session
+          mountPath: /run/agent-session
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
