@@ -2120,6 +2120,134 @@ class AlcoveGateRunTest(unittest.TestCase):
             self.assertEqual(len(spawned), 1, "the merge starts the goal's task")
             self.assertTrue(json.load(open(spawned[0]))["taskId"].startswith("goal-1-"))
 
+    def test_a_just_pushed_head_with_no_check_runs_wakes_nothing(self):
+        """The next pull request after PR 233, point 1: right after a push
+        GitHub has no check runs yet, and all() over that empty list is
+        True, so the old code called the fresh head finished and woke the
+        goal on the agent's own push. The entry must stay blank until the
+        runs appear; only the finished runs wake."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial",
+                                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                 time.gmtime(self.T0 - 30))})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_pushblank", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)  # settled, no mark
+            with open(self.state) as f:
+                self.assertFalse(json.load(f).get("goal_pending"),
+                                 "a settled pull request marks no goal")
+            # The agent pushes a new head; GitHub has no check runs for it
+            # yet, and the pull request is 30 seconds old.
+            self.t += 60
+            self.src.write("pr_2.json", {"head": {"sha": "b" * 40, "ref": "goal/1-the-trial"},
+                                         "title": "the trial",
+                                         "updated_at": time.strftime(
+                                             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 30))})
+            self.src.write("checks_" + "b" * 40 + ".json", {"check_runs": []})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertFalse(json.load(f).get("goal_pending"),
+                                 "a fresh head with no check runs yet wakes no goal")
+            # The runs appear and finish: that wakes.
+            self.t += 60
+            self.src.write("checks_" + "b" * 40 + ".json",
+                           {"check_runs": [{"name": "ci", "status": "completed",
+                                            "conclusion": "success"}]})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the finished checks start the task")
+
+    def test_a_quiet_head_with_no_checks_at_all_settles_and_wakes(self):
+        """The other side of the same rule: a head that has been quiet
+        past CHECK_QUIET_S with no check runs at all is finished, so its
+        blank settles into a snapshot and that settling wakes the goal,
+        even though the fingerprint never moved."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial",
+                                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                 time.gmtime(self.T0 - 30))})
+        self.src.write("checks_" + "a" * 40 + ".json", {"check_runs": []})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_quiet", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            # Twenty minutes pass with no activity: the blank settles.
+            self.t += 20 * 60
+            self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                         "title": "the trial",
+                                         "updated_at": time.strftime(
+                                             "%Y-%m-%dT%H:%M:%SZ",
+                                             time.gmtime(self.t - 16 * 60))})
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                self.assertTrue(json.load(f).get("goal_pending", {}).get("1"),
+                                "the quiet head settling sets the mark")
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the settled snapshot starts the task")
+
+    def test_a_merge_and_a_review_in_one_pass_wake_both_goals(self):
+        """The next pull request after PR 233, point 2: the came-or-went
+        list and the changed list are taken together, so a merge in the
+        same pass as another pull request's review loses no wake. The old
+        either-or saved the state after the merge and never looked at the
+        review."""
+        self.src.write("pr_2.json", {"head": {"sha": "a" * 40, "ref": "goal/1-the-trial"},
+                                     "title": "the trial"})
+        self.src.write("pr_3.json", {"head": {"sha": "c" * 40, "ref": "goal/2-the-other"},
+                                     "title": "the other"})
+        self.src.write("checks_" + "c" * 40 + ".json",
+                       {"check_runs": [{"name": "ci", "status": "completed",
+                                        "conclusion": "success"}]})
+        self.src.write("pr_3_reviews.json", [])
+        self.src.write("issue_3_comments.json", [])
+        self.src.write("pr_3_review_comments.json", [])
+        self.src.write("prs_search.json", {"items": [{"number": 2}, {"number": 3}]})
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1")):
+            gate = load_module("alcove_gate_union", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)  # settled, no marks
+            with open(self.state) as f:
+                self.assertFalse(json.load(f).get("goal_pending"),
+                                 "two settled pull requests mark no goal")
+            # In one pass, #2 merges (gone from the open list) and #3 gets
+            # a review by someone else.
+            self.t += 60
+            self.src.write("prs_search.json", {"items": [{"number": 3}]})
+            self.src.write("pr_3_reviews.json", [{"user": {"login": "decko"},
+                                                  "state": "COMMENTED"}])
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            with open(self.state) as f:
+                pending = json.load(f).get("goal_pending", {})
+            self.assertTrue(pending.get("1"), "the merge sets its goal's mark")
+            self.assertTrue(pending.get("2"), "the review in the same pass sets its own")
+
     def test_a_new_yes_wakes_its_goal(self):
         """The second gap of the staff review of PR 233: the yes record is
         a comment by the agent's own account, so the fingerprint cannot see
