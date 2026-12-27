@@ -77,7 +77,10 @@ sec_present() {
 
 # --- Alcove staging Bridge (alcove CLI, personal API token) -------------------
 # alcove holds ALCOVE_URL/ALCOVE_USER/ALCOVE_TOKEN itself, pins the Bridge and
-# sends the token only there; agents list is a read, allowed by alcove-run-guard.
+# sends the token only there; list is a read, allowed by alcove-run-guard. The
+# row's proof reads the session list, not agent definitions: agents list timed
+# out once on /api/v1/agent-definitions (Brian's Claude, 2026-12-27; cos-rh
+# yes, thread 0bbbacd6), and the session list answers steadily.
 al_cred="no"
 { [ "$(sec_present ALCOVE_URL)" = yes ] && [ "$(sec_present ALCOVE_USER)" = yes ] \
   && [ "$(sec_present ALCOVE_TOKEN)" = yes ]; } && al_cred=yes
@@ -92,17 +95,19 @@ if [ "$al_cred" = yes ]; then
     al_reach="reachable (HTTP $code from the Bridge)"
   fi
   if command -v alcove >/dev/null; then
-    if out="$(timeout 30 alcove agents list 2>&1)"; then
-      # Only a readable JSON list is a pass (staff ef6d3a00, fault 3): any
-      # other answer, a login page included, is unknown.
-      n="$(printf '%s' "$out" | jq -r 'if type == "array" then (length | tostring) else empty end' 2>/dev/null)"
+    if out="$(timeout 30 alcove list --output json 2>&1)"; then
+      # Only a readable JSON answer is a pass (staff ef6d3a00, fault 3): any
+      # other answer, a login page included, is unknown. The CLI prints a
+      # sessions object, so an empty session list still passes: the read
+      # itself is the proof, not the count.
+      n="$(printf '%s' "$out" | jq -r 'if (.sessions | type) == "array" then (.sessions | length | tostring) else empty end' 2>/dev/null)"
       if [ -n "$n" ]; then
-        al_proof="alcove agents list: $n agent(s)"
+        al_proof="alcove list: $n session(s)"
       else
-        al_proof="unknown: alcove agents list answered but not with a readable list: $(printf '%s' "$out" | tail -1)"
+        al_proof="unknown: alcove list answered but not with a readable session list: $(printf '%s' "$out" | tail -1)"
       fi
     else
-      al_proof="alcove agents list failed: $(printf '%s' "$out" | tail -1)"
+      al_proof="alcove list failed: $(printf '%s' "$out" | tail -1)"
     fi
   else
     al_proof="skipped: no alcove CLI"
