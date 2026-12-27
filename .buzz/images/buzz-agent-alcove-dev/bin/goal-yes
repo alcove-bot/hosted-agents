@@ -18,14 +18,32 @@ no yes of its own. This tool does the recording a person can trust:
   it works on an issue in alcove-ai/alcove-goals, where every open issue is
   a goal (staff afd3fdf5), and refuses one that still carries a trigger
   label (remove it first; removal starts nothing);
+  it enforces the order rule (goal 4, section 1): the body must carry an
+  Order section
+    ## Order
+    comes-after: #5        (or 'none'; an issue in this goals repo)
+    areas: bridge          (words from the fixed list AREAS)
+  and the tool refuses a yes when the section or either line is missing,
+  either line appears twice, an area word is not on the list, comes-after
+  names the goal itself, an issue that is not in this repo, or a pull
+  request in it, the comes-after links across open goals
+  form a circle, or another approved open goal shares an area with this
+  goal and neither names the other in comes-after, directly or through a
+  chain. Goals approved before the rule carry no Order section and no
+  order_sha256 in their record; those records stay valid exactly as they
+  are and never constrain a new goal for order;
   it hashes the acceptance criteria section of the issue body (## Acceptance
-  criteria to the next heading) and writes the record as an issue comment:
+  criteria to the next heading) and the Order section, both with each line's
+  surrounding whitespace trimmed and blank lines dropped from the ends, so
+  a formatting edit cannot un-approve a goal while a content edit still
+  does, and writes the record as an issue comment:
 
-    goal-yes: by=<who> author=<login or key8> criteria_sha256=<hex> yes=<ref> at=<iso>
+    goal-yes: by=<who> author=<login or key8> criteria_sha256=<hex> order_sha256=<hex> areas=<list> yes=<ref> at=<iso>
 
-alcove-gate counts a goal approved only while that hash matches the body, so a
-criteria change silently unapproves the goal and it needs a new yes. The tool
-never starts agent work: it posts one comment and touches nothing else.
+alcove-gate counts a goal approved only while both hashes match the body, so
+a criteria or order change silently unapproves the goal and it needs a new
+yes. The tool never starts agent work: it posts one comment and touches
+nothing else.
 
   GOAL_YES_SELFTEST=1 goal-yes   # run the pure-function tests and exit
 """
@@ -53,7 +71,30 @@ APPROVER_KEYS = {
     "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db": "Brian (via Brian's Claude)",
 }
 CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
+ORDER_HEAD = re.compile(r"^##\s*order\s*$", re.IGNORECASE)
+HEADING = re.compile(r"^##\s", re.MULTILINE)
+FENCE = re.compile(r"^\s*```")
+# The fixed area list (goal 4, section 1): adding or renaming an area is a
+# reviewed code change, so the words live here and nowhere else.
+#   agent-tooling  goal-yes, the heartbeat gate and the image
+#   promoter       the promoter in the agents repo
+#   deploy         the app-interface deploy file
+AREAS = ("bridge", "web", "gate", "skiff", "cli", "migrations", "staging-tests",
+         "ci", "docs", "deploy", "promoter", "agent-tooling")
 LOOKBACK_S = 14 * 86400
+# A record comment. The order fields are optional so records written before
+# the order rule (no Order section, no order hash) keep matching; the named
+# groups keep the gate and this tool off positional group numbers.
+RECORD_LINE = re.compile(
+    r"^goal-yes: by=(?P<by>.+?) author=(?P<author>\S+) "
+    r"criteria_sha256=(?P<criteria>[0-9a-f]{64})"
+    r"(?: order_sha256=(?P<order>[0-9a-f]{64}) areas=(?P<areas>[a-z0-9\-]+(?:,[a-z0-9\-]+)*))?"
+    r" yes=(?P<yes>\S+) at=(?P<at>\S+)", re.MULTILINE)
+
+
+class Refusal(Exception):
+    """A refused yes: the message is the reason, printed as the tool's own
+    refusal, never as a crash."""
 
 
 def die(msg):
@@ -68,13 +109,85 @@ def run(cmd, timeout=60):
     return p.stdout
 
 
+def normalize_section(text):
+    """Each line's surrounding whitespace trimmed, blank lines dropped from
+    the ends (goal 4, section 1): a formatting edit cannot un-approve a
+    goal, a content edit still changes the hash. Interior blank lines stay,
+    so paragraph structure remains part of the hash."""
+    lines = [l.strip() for l in (text or "").splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
 def criteria_hash(body):
     m = CRITERIA_HEAD.search(body or "")
     if not m:
         return None
     rest = body[m.end():]
-    nxt = re.search(r"^##\s", rest, re.MULTILINE)
-    return hashlib.sha256((rest[:nxt.start()] if nxt else rest).encode()).hexdigest()
+    nxt = HEADING.search(rest)
+    text = rest[:nxt.start()] if nxt else rest
+    return hashlib.sha256(normalize_section(text).encode()).hexdigest()
+
+
+def order_section(body):
+    """The text of the '## Order' section, or None when the body has none.
+    Fenced code blocks are skipped, so an Order example inside one never
+    counts: the goal 4 plan itself carries one."""
+    fence, started, out = False, False, []
+    for l in (body or "").splitlines():
+        if FENCE.match(l):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        if not started:
+            if ORDER_HEAD.match(l):
+                started = True
+            continue
+        if HEADING.match(l):
+            break
+        out.append(l)
+    return "\n".join(out) if started else None
+
+
+def order_hash(body):
+    sec = order_section(body)
+    if sec is None:
+        return None
+    return hashlib.sha256(normalize_section(sec).encode()).hexdigest()
+
+
+def parse_order(sec):
+    """comes-after and areas out of an Order section's text. Pure: no I/O,
+    so the gate and the selftests can parse any goal's section. Returns
+    {"comes_after": int|None, "areas": [words]} or {"error": reason}."""
+    ca = re.findall(r"^comes-after:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
+    ar = re.findall(r"^areas:\s*(.*?)\s*$", sec or "", re.IGNORECASE | re.MULTILINE)
+    if not ca:
+        return {"error": "the Order section has no comes-after line; a goal with no predecessor writes 'comes-after: none'"}
+    if len(ca) > 1:
+        return {"error": f"the Order section has {len(ca)} comes-after lines; exactly one is allowed, the second is not silently ignored"}
+    if not ar:
+        return {"error": "the Order section has no areas line"}
+    if len(ar) > 1:
+        return {"error": f"the Order section has {len(ar)} areas lines; exactly one is allowed, the second is not silently ignored"}
+    val = ca[0].lstrip("#").strip()
+    if val.lower() == "none":
+        comes_after = None
+    elif val.isdigit():
+        comes_after = int(val)
+    else:
+        return {"error": f"comes-after must be 'none' or '#<issue number in this goals repo>, not '{ca[0]}'"}
+    words = [w for w in re.split(r"[,\s]+", ar[0].lower()) if w]
+    if not words:
+        return {"error": "the areas line names no area"}
+    bad = sorted({w for w in words if w not in AREAS})
+    if bad:
+        return {"error": f"unknown area {', '.join(bad)}; the fixed list is: {', '.join(AREAS)}"}
+    return {"comes_after": comes_after, "areas": sorted(set(words))}
 
 
 # ---------- Signatures (BIP340, verify only; the same arithmetic as cos-tick and merge-bot-rh) ----------
@@ -168,9 +281,168 @@ def mentions_issue(content, issue_n):
     return re.search(rf"(?:#|issues/){issue_n}\b", content or "") is not None
 
 
-def record_line(who, author, chash, ref):
+def record_line(who, author, chash, ohash, areas, ref):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    return f"goal-yes: by={who} author={author} criteria_sha256={chash} yes={ref} at={at}"
+    order_part = f" order_sha256={ohash} areas={','.join(areas)}" if ohash else ""
+    return (f"goal-yes: by={who} author={author} criteria_sha256={chash}{order_part} yes={ref} at={at}")
+
+
+def author_of(c):
+    return ((c or {}).get("user") or {}).get("login") or ""
+
+
+def gh(path):
+    return json.loads(run(["gh", "api", path]))
+
+
+def gh_paged(path_fmt, max_pages=10):
+    """Every page, not just the first 100: a record on a long issue must not
+    be missed (the same shape as the gate)."""
+    out = []
+    sep = "&" if "?" in path_fmt else "?"
+    for page in range(1, max_pages + 1):
+        batch = gh(f"{path_fmt}{sep}per_page=100&page={page}")
+        out.extend(batch)
+        if len(batch) < 100:
+            break
+    return out
+
+
+def record_of(body, comments):
+    """The newest goal-yes record comment written by alcove-bot that still
+    matches the body, or None: the criteria hash must match, and when the
+    record carries an order hash (a goal approved after the order rule)
+    that must match too, so an order-lines edit after the yes un-approves
+    the goal exactly like a criteria edit. A record with no order hash is a
+    before-the-rule goal and stays valid as it is."""
+    want, want_order = criteria_hash(body), order_hash(body)
+    rec = None
+    for c in comments:
+        if author_of(c) != "alcove-bot":
+            continue
+        m = RECORD_LINE.search(c.get("body") or "")
+        if not m or m.group("criteria") != want:
+            continue
+        if m.group("order") is not None and m.group("order") != want_order:
+            continue
+        rec = m
+    return rec
+
+
+def open_goals():
+    """Every open issue in this goals repo with its body and comments:
+    Alcove's workflows do not listen here, so every open issue is a goal
+    (staff afd3fdf5). The issues endpoint is read paged, not search/issues:
+    the search index runs behind and can miss a new ticket. The endpoint
+    returns pull requests too, so those are left out."""
+    out = []
+    for i in gh_paged(f"repos/{REPO}/issues?state=open"):
+        if "pull_request" in i:
+            continue
+        n = i["number"]
+        out.append({"number": n,
+                    "issue": gh(f"repos/{REPO}/issues/{n}"),
+                    "comments": gh_paged(f"repos/{REPO}/issues/{n}/comments")})
+    return out
+
+
+def reaches(src, dst, others):
+    """Does src's comes-after chain reach dst across open goals? A link to a
+    closed or missing goal ends the walk: naming a closed goal means no
+    wait, and its own order lines are not fetched."""
+    seen, cur = set(), src
+    while cur is not None and cur not in seen:
+        if cur == dst:
+            return True
+        seen.add(cur)
+        info = others.get(cur)
+        if info is None or info.get("parsed") is None:
+            return False
+        cur = info["parsed"]["comes_after"]
+    return False
+
+
+def order_graph(issue_n, issue):
+    """The order rule (goal 4, section 1), checked before a yes is recorded.
+    Returns (order_hash, areas) or raises Refusal with the reason:
+      no Order section; a missing comes-after or areas line; an area word
+      not on the fixed list; comes-after naming the goal itself or an issue
+      that is not in this repo; a circle among open goals' comes-after
+      links; or an approved open goal sharing an area with this one that
+      neither names, directly or through a chain.
+    Goals approved before the rule carry no Order section; this function is
+    only reached for a new yes, and every goal approved after the rule
+    lands needs the section."""
+    body = issue.get("body") or ""
+    sec = order_section(body)
+    if sec is None:
+        raise Refusal(f"issue #{issue_n} has no '## Order' section; a goal approved after the order rule needs comes-after and areas lines")
+    parsed = parse_order(sec)
+    if "error" in parsed:
+        raise Refusal(f"issue #{issue_n}: {parsed['error']}")
+    comes_after, areas = parsed["comes_after"], parsed["areas"]
+    if comes_after is not None:
+        if comes_after == int(issue_n):
+            raise Refusal(f"issue #{issue_n} names itself in comes-after: a goal cannot come after itself")
+        try:
+            pred = gh(f"repos/{REPO}/issues/{comes_after}")
+        except RuntimeError as e:
+            # Only a 404 says the number is not an issue here; any other
+            # failure (timeout, 5xx) leaves the predecessor's state unknown,
+            # which is never the same as 'does not exist'.
+            if "HTTP 404" in str(e):
+                raise Refusal(f"comes-after #{comes_after} is not an issue in {REPO}")
+            raise Refusal(f"the lookup of comes-after #{comes_after} failed, so whether it is an issue here is unknown: {e}")
+        if "pull_request" in pred:
+            # The issues endpoint returns pull requests too, so a PR number
+            # would otherwise pass for an issue.
+            raise Refusal(f"comes-after #{comes_after} is a pull request, not an issue in {REPO}")
+
+    # The open goals' order lines and records, this goal included, for the
+    # circle and shared-area checks.
+    others = {}
+    for g in open_goals():
+        gbody = g["issue"].get("body") or ""
+        gsec = order_section(gbody)
+        gp = parse_order(gsec) if gsec is not None else None
+        others[g["number"]] = {
+            "parsed": gp if (gp and "error" not in gp) else None,
+            "record": record_of(gbody, g["comments"]),
+        }
+    me = int(issue_n)
+    others[me] = {"parsed": {"comes_after": comes_after, "areas": areas}, "record": None}
+
+    # A circle: follow this goal's comes-after links across open goals; a
+    # link to a closed or missing goal ends the walk (it means no wait).
+    seen, cur = set(), me
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        info = others.get(cur)
+        if info is None or info["parsed"] is None:
+            break
+        cur = info["parsed"]["comes_after"]
+        if cur == me:
+            raise Refusal(f"issue #{issue_n}'s comes-after links form a circle back to it")
+        if cur is not None and cur in seen:
+            raise Refusal(f"issue #{issue_n}'s comes-after links form a circle through issue #{cur}")
+
+    # The shared area rule: an approved open goal that shares an area with
+    # this one must be ordered against it, in either direction. A record
+    # with no order hash is a before-the-rule goal: it names no areas and
+    # never constrains a new goal for order.
+    for n, info in sorted(others.items()):
+        if n == me or info["record"] is None or info["record"].group("order") is None:
+            continue
+        rec_areas = info["record"].group("areas").split(",")
+        shared = sorted(set(areas) & set(rec_areas))
+        if not shared:
+            continue
+        if not (reaches(me, n, others) or reaches(n, me, others)):
+            raise Refusal(
+                f"open goal #{n} is approved and shares area {', '.join(shared)} with issue #{issue_n}, "
+                f"but neither names the other in comes-after, directly or through a chain; "
+                f"name #{n} in comes-after (or a chain reaching it), or give issue #{issue_n} areas that do not overlap")
+    return order_hash(body), areas
 
 
 def main(argv):
@@ -190,6 +462,7 @@ def main(argv):
     chash = criteria_hash(issue.get("body") or "")
     if chash is None:
         return die(f"issue #{issue_n} has no '## Acceptance criteria' section to hash")
+    ohash, areas = order_graph(issue_n, issue)
 
     if mode == "--comment":
         c = json.loads(run(["gh", "api", f"repos/{REPO}/issues/comments/{ref}"]))
@@ -216,7 +489,7 @@ def main(argv):
         who, author = APPROVER_KEYS[pk], pk[:8]
         ref_out = f"buzz:{BENCH}/{ref}"
 
-    line = record_line(who, author, chash, ref_out)
+    line = record_line(who, author, chash, ohash, areas, ref_out)
     run(["gh", "issue", "comment", issue_n, "--repo", REPO, "--body", line])
     print(line)
     return 0
@@ -237,13 +510,87 @@ def self_test():
     check("no section", criteria_hash("## Goal\nx"), None)
     check("criteria change", criteria_hash(body.replace("works", "WORKS")) != h, True)
 
+    # Normalized hashing (goal 4, section 1): whitespace edits inside a
+    # section do not change the hash, content edits do. The trailing blank
+    # line case is the one that un-approved this goal's own record on
+    # 2026-12-25 under the raw scheme.
+    check("trailing blank line same hash",
+          criteria_hash("## Acceptance criteria\n- works\n\n\n"), criteria_hash("## Acceptance criteria\n- works\n"))
+    check("padded lines same hash",
+          criteria_hash("## Acceptance criteria\n  - works  \n\t- also works\t\n"),
+          criteria_hash("## Acceptance criteria\n- works\n- also works\n"))
+    check("interior blank line still hashed",
+          criteria_hash("## Acceptance criteria\n- works\n\n- more\n")
+          != criteria_hash("## Acceptance criteria\n- works\n- more\n"), True)
+
+    # The Order parser: fenced code blocks are skipped, so the example in
+    # the goal 4 plan never counts as this goal's Order section.
+    plan_body = ("## Before\n\n```\n## Order\n\ncomes-after: #9\nareas: bridge\n```\n\nprose\n")
+    check("order in a fence does not count", order_section(plan_body), None)
+    real_body = "## Order\n\ncomes-after: #9\nareas: bridge\n\n## Approach\nlater\n"
+    check("order section text", order_section(real_body), "\ncomes-after: #9\nareas: bridge\n")
+    check("order ends at next heading",
+          order_section("## Order\ncomes-after: none\nareas: ci\n## Steps\n- [ ] one\n"),
+          "comes-after: none\nareas: ci")
+    check("no order section", order_section("## Goal\nnone here"), None)
+    check("order hash normalized",
+          order_hash("## Order\n  comes-after: none  \n areas: ci \n\n"),
+          order_hash("## Order\ncomes-after: none\nareas: ci\n"))
+    check("order hash content change",
+          order_hash("## Order\ncomes-after: none\nareas: ci\n")
+          != order_hash("## Order\ncomes-after: none\nareas: bridge\n"), True)
+    check("order interior blank line still hashed",
+          order_hash("## Order\ncomes-after: none\n\nareas: ci\n")
+          != order_hash("## Order\ncomes-after: none\nareas: ci\n"), True)
+
+    # parse_order: both lines required, the area list is fixed, an unknown
+    # word is refused with the whole list printed.
+    check("order parse ok", parse_order("comes-after: #5\nareas: Bridge, CI\n"),
+          {"comes_after": 5, "areas": ["bridge", "ci"]})
+    check("order parse none", parse_order("comes-after: none\nareas: agent-tooling\n"),
+          {"comes_after": None, "areas": ["agent-tooling"]})
+    check("missing comes-after", "no comes-after" in parse_order("areas: bridge\n").get("error", ""), True)
+    check("missing areas", "no areas" in parse_order("comes-after: none\n").get("error", ""), True)
+    check("bad comes-after value", "not 'soon'" in parse_order("comes-after: soon\nareas: bridge\n").get("error", ""), True)
+    # A second line of either kind is refused, not silently ignored.
+    err = parse_order("comes-after: none\ncomes-after: #5\nareas: bridge\n").get("error", "")
+    check("duplicate comes-after refused", "2 comes-after lines" in err, True)
+    err = parse_order("comes-after: none\nareas: bridge\nareas: ci\n").get("error", "")
+    check("duplicate areas refused", "2 areas lines" in err, True)
+    err = parse_order("comes-after: none\nareas: bridge, nope\n").get("error", "")
+    check("unknown area named", "unknown area nope" in err, True)
+    check("unknown area prints the list", "the fixed list is: " + ", ".join(AREAS) in err, True)
+    check("empty areas", "names no area" in parse_order("comes-after: none\nareas:\n").get("error", ""), True)
+
+    # reaches: a chain across open goals, ending at a closed or missing one.
+    others = {1: {"parsed": {"comes_after": 2, "areas": ["bridge"]}},
+              2: {"parsed": {"comes_after": 3, "areas": ["bridge"]}},
+              3: {"parsed": {"comes_after": 9, "areas": ["gate"]}},
+              9: {"parsed": {"comes_after": None, "areas": ["ci"]}}}
+    check("chain direct", reaches(1, 2, others), True)
+    check("chain through", reaches(1, 3, others), True)
+    check("chain to closed terminal", reaches(1, 9, others), True)
+    check("chain misses", reaches(3, 2, others), False)
+    check("chain missing goal", reaches(1, 42, others), False)
+
     # A tampered or malformed event never verifies.
     check("bad event", verify_event({"pubkey": "ab" * 32, "created_at": 1, "kind": 9,
                                      "tags": [], "content": "x", "id": "cd" * 32, "sig": "ef" * 64}), False)
     check("missing keys", verify_event({}), False)
 
-    check("line", record_line("Dennis Kliban", "dkliban", h, "https://x/1").startswith(
-        f"goal-yes: by=Dennis Kliban author=dkliban criteria_sha256={h} yes=https://x/1 at=202"), True)
+    check("line", record_line("Dennis Kliban", "dkliban", h, "a" * 64, ["bridge", "ci"],
+                              "https://x/1").startswith(
+        f"goal-yes: by=Dennis Kliban author=dkliban criteria_sha256={h} "
+        f"order_sha256={'a' * 64} areas=bridge,ci yes=https://x/1 at=202"), True)
+    # A before-the-rule record has no order fields and still parses.
+    m = RECORD_LINE.search(
+        f"goal-yes: by=Dennis Kliban author=dkliban criteria_sha256={h} yes=https://x/1 at=2026-12-23T00:00:00Z")
+    check("pre-rule record parses", bool(m), True)
+    check("pre-rule record has no order", m.group("order"), None)
+    m2 = RECORD_LINE.search(record_line("Dennis Kliban", "dkliban", h, "b" * 64, ["bridge"],
+                                        "https://x/1"))
+    check("post-rule record order", m2.group("order"), "b" * 64)
+    check("post-rule record areas", m2.group("areas"), "bridge")
 
     # Decko's GitHub login is decko; ddebrito is a different account and never
     # an approver login (staff review of PR 97).
@@ -264,6 +611,9 @@ if __name__ == "__main__":
         sys.exit(self_test())
     try:
         sys.exit(main(sys.argv))
+    except Refusal as e:
+        print(f"goal-yes: {e}", file=sys.stderr)
+        sys.exit(2)
     except Exception as e:
         print(f"goal-yes: {type(e).__name__}: {e}", file=sys.stderr)
         sys.exit(2)
