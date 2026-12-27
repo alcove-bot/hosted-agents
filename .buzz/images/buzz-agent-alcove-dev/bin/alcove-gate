@@ -106,9 +106,14 @@ APPROVERS = {
 }
 CRITERIA_HEAD = re.compile(r"^##\s*acceptance criteria\s*$", re.IGNORECASE | re.MULTILINE)
 # by= is a full name and may contain spaces, so it ends at the author= marker
-# (staff review of PR 97: the old \S+ never matched a real record).
-YES_LINE = re.compile(r"^goal-yes: by=(.+?) author=(\S+) criteria_sha256=([0-9a-f]{64}) yes=(\S+) at=(\S+)",
-                      re.MULTILINE)
+# (staff review of PR 97: the old \S+ never matched a real record). The order
+# fields are optional (goal 4, section 1): a record written before the order
+# rule carries no order hash, and it stays a valid record exactly as it is.
+YES_LINE = re.compile(
+    r"^goal-yes: by=(?P<by>.+?) author=(?P<author>\S+) "
+    r"criteria_sha256=(?P<criteria>[0-9a-f]{64})"
+    r"(?: order_sha256=(?P<order>[0-9a-f]{64}) areas=(?P<areas>[a-z0-9\-]+(?:,[a-z0-9\-]+)*))?"
+    r" yes=(?P<yes>\S+) at=(?P<at>\S+)", re.MULTILINE)
 OPEN_STEP = re.compile(r"^- \[ \]", re.MULTILINE)
 MR_LINK = re.compile(r"merge_requests/(\d+)")
 
@@ -137,14 +142,12 @@ def sha(text):
 
 
 def criteria_hash(body):
-    """sha256 of the acceptance criteria section: from its heading to the next
-    heading or the end. The issue form is the goal-yes tool's contract."""
-    m = CRITERIA_HEAD.search(body or "")
-    if not m:
-        return None
-    rest = body[m.end():]
-    nxt = re.search(r"^##\s", rest, re.MULTILINE)
-    return sha(rest[:nxt.start()] if nxt else rest)
+    """The goal-yes tool's contract, and now its code too: the same
+    whitespace-normalized hash of the acceptance criteria section, so the
+    gate and the recorder can never drift apart. An edit that only changes
+    whitespace inside the section does not un-approve a goal (goal 4,
+    section 1); a content edit still does."""
+    return goal_yes.criteria_hash(body)
 
 
 def author_of(c):
@@ -155,15 +158,23 @@ def matched_record(issue, comments):
     """The newest goal-yes record comment written by alcove-bot (the only
     identity allowed to post a record) whose criteria hash matches the body,
     or None. A criteria change or a record from any other commenter means the
-    goal has no approved record."""
+    goal has no approved record. A record with an order hash (a goal approved
+    after the order rule) must also match the body's Order section, so an
+    order-lines edit after the yes un-approves the goal exactly like a
+    criteria edit; a record with no order hash is a before-the-rule goal and
+    is never held for order."""
     want = criteria_hash(issue.get("body") or "")
+    want_order = goal_yes.order_hash(issue.get("body") or "")
     rec = None
     for c in comments:
         if author_of(c) != GH_AUTHOR:
             continue
         m = YES_LINE.search(c.get("body") or "")
-        if m and m.group(3) == want:
-            rec = m
+        if not m or m.group("criteria") != want:
+            continue
+        if m.group("order") is not None and m.group("order") != want_order:
+            continue
+        rec = m
     return rec
 
 
@@ -181,7 +192,7 @@ def verify_yes(issue_n, m, state):
     comment is only words until the thing it points at is verified again.
     Verified links are cached in the state, so a steady tick does not
     re-fetch them."""
-    key = f"{issue_n}:{m.group(2)}:{m.group(4)}"
+    key = f"{issue_n}:{m.group('author')}:{m.group('yes')}"
     cache = state.setdefault("yes_ok", {})
     if len(cache) > 200:
         cache.clear()
@@ -197,7 +208,7 @@ def verify_yes(issue_n, m, state):
 
 
 def _verify_yes(issue_n, m):
-    who, author, ref = m.group(1), m.group(2), m.group(4)
+    who, author, ref = m.group("by"), m.group("author"), m.group("yes")
     if ref.startswith("buzz:"):
         _, _, eid = ref[len("buzz:"):].partition("/")
         evs = json.loads(run(["buzz", "messages", "get", "--channel", BENCH,
@@ -670,7 +681,42 @@ def self_test():
     check("record from a stranger ignored", matched_record({"body": body}, forged), None)
     # A real record's by= carries spaces (the old \S+ gate never matched it).
     m = YES_LINE.search(rec(h1)["body"])
-    check("by with spaces", m.group(1), "Brian Bouterse")
+    check("by with spaces", m.group("by"), "Brian Bouterse")
+
+    # The order rule (goal 4, section 1): a record with an order hash counts
+    # only while the body's Order section hashes the same, so an
+    # order-lines edit after the yes un-approves the goal; a whitespace edit
+    # does not; a before-the-rule record (no order hash) stays valid exactly
+    # as it is and is never held for order.
+    obody = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
+             "## Order\n\ncomes-after: none\nareas: bridge\n\n## Approach\nlater\n")
+    oh = goal_yes.order_hash(obody)
+    check("order hash present", bool(oh and len(oh) == 64), True)
+    ch = criteria_hash(obody)
+
+    def orec(order_hash, criteria_hash=None, login="alcove-bot"):
+        order_part = f" order_sha256={order_hash} areas=bridge" if order_hash else ""
+        return {"user": {"login": login}, "body":
+                f"goal-yes: by=Brian Bouterse author=bmbouter "
+                f"criteria_sha256={criteria_hash or ch}{order_part} "
+                f"yes=https://github.com/alcove-ai/alcove/issues/1#issuecomment-500 "
+                f"at=2026-12-23T00:00:00Z"}
+
+    check("post-rule record matches",
+          bool(matched_record({"body": obody}, [orec(oh)])), True)
+    check("order-lines edit un-approves",
+          bool(matched_record({"body": obody.replace("areas: bridge", "areas: ci")}, [orec(oh)])), False)
+    check("whitespace edit in Order keeps approval",
+          bool(matched_record({"body": obody.replace("areas: bridge\n\n## Approach",
+                                                     "areas: bridge  \n\n\n## Approach")},
+                              [orec(oh)])), True)
+    check("pre-rule record never held for order",
+          bool(matched_record({"body": obody}, [orec(None)])), True)
+    check("pre-rule record valid with no Order section",
+          bool(matched_record({"body": body}, [orec(None, h1)])), True)
+    check("criteria edit still un-approves with order fields",
+          bool(matched_record({"body": obody.replace("- it works", "- it works!")},
+                              [orec(oh)])), False)
     check("open steps", bool(OPEN_STEP.search("- [ ] first\n- [x] done")), True)
     check("no open steps", bool(OPEN_STEP.search("- [x] done")), False)
     check("mr numbers", mr_numbers(

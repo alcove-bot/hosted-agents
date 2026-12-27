@@ -1610,6 +1610,9 @@ class StubSource:
         with open(os.path.join(self.data, name)) as f:
             return json.load(f)
 
+    def exists(self, name):
+        return os.path.exists(os.path.join(self.data, name))
+
     def write_pods(self, *pods):
         """The two oc-ro calls the gate makes: the plain pod table plus one
         describe per pod. pods is (name, ready) pairs; every container runs
@@ -1922,6 +1925,172 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.assertEqual(self.run_gate(state=os.path.join(self.src.dir, "s2.json"), stall=100), [])
 
 
+class GoalOrderTest(unittest.TestCase):
+    """The goal-yes order rule (goal 4, section 1), run for real against
+    stubbed gh. Every refusal case asserts the tool's own reason on stderr:
+    take one refusal out of the tool and its test fails here, either on the
+    exit code or on the missing reason. The cases are the A1 list from the
+    goal 4 ticket: a missing comes-after line; a missing areas line; an
+    area word not on the list; a comes-after naming an issue that does not
+    exist; a circle of two; two open goals sharing an area with no order;
+    plus a goal naming itself, the legal orders that must record, and
+    before-the-rule records never constraining a new goal."""
+
+    def setUp(self):
+        self.src = StubSource()
+        self.addCleanup(self.src.cleanup)
+        self.tool = os.path.join(ALCOVE_BIN, "goal-yes")
+
+    def body(self, comes_after="none", areas="bridge"):
+        order = f"comes-after: {comes_after}\nareas: {areas}\n"
+        return ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
+                "## Order\n\n" + order + "\n## Approach\nlater\n")
+
+    def write_goal(self, n, body, state="open", record=None, labels=None):
+        """A goal fixture: the issue, its comments (an optional goal-yes
+        record among them) and its place in the open-issues search."""
+        iso = "2026-12-23T00:00:00Z"
+        self.src.write(f"issue_{n}.json", {"number": n, "state": state, "body": body,
+                                           "labels": labels or [{"name": "alcove-dev-goal"}],
+                                           "updated_at": iso})
+        comments = []
+        if record:
+            comments.append({"id": 900 + n, "user": {"login": "alcove-bot"},
+                             "body": record, "updated_at": iso})
+        self.src.write(f"issue_{n}_comments.json", comments)
+        goals = self.src.read("goals_search.json") if self.src.exists("goals_search.json") \
+            else {"items": []}
+        if state == "open" and n not in [i["number"] for i in goals["items"]]:
+            goals["items"].append({"number": n})
+        self.src.write("goals_search.json", goals)
+        self.src.write(f"comment_{500 + n}.json", {
+            "user": {"login": "decko"},
+            "issue_url": f"https://api.github.com/repos/alcove-ai/alcove/issues/{n}",
+            "html_url": f"https://github.com/alcove-ai/alcove/issues/{n}#issuecomment-{500 + n}"})
+
+    def record(self, body, who="Decko de Brito", author="decko",
+               ref="https://github.com/alcove-ai/alcove/issues/2#issuecomment-902",
+               with_order=True):
+        chash = GOAL_YES.criteria_hash(body)
+        if with_order:
+            oh = GOAL_YES.order_hash(body)
+            areas = ",".join(GOAL_YES.parse_order(GOAL_YES.order_section(body))["areas"])
+            order_part = f" order_sha256={oh} areas={areas}"
+        else:
+            order_part = ""
+        return (f"goal-yes: by={who} author={author} criteria_sha256={chash}"
+                f"{order_part} yes={ref} at=2026-12-23T00:00:00Z")
+
+    def run_tool(self, *args):
+        return subprocess.run(["python3", self.tool, *args], capture_output=True, text=True,
+                              env=self.src.env())
+
+    def refuse(self, *args, reason):
+        p = self.run_tool(*args)
+        self.assertEqual(p.returncode, 2, f"must refuse, got {p.returncode}: {p.stdout} {p.stderr}")
+        self.assertIn(reason, p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.src.data, "comment_log")),
+                          "a refused yes posts no record")
+
+    def records(self, *args, contains=()):
+        p = self.run_tool(*args)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(self.src.data, "comment_log")) as f:
+            log = f.read()
+        for c in contains:
+            self.assertIn(c, log)
+        return log
+
+    def test_missing_comes_after_line(self):
+        self.write_goal(1, self.body().replace("comes-after: none\n", ""))
+        self.refuse("1", "--comment", "501", reason="no comes-after line")
+
+    def test_missing_areas_line(self):
+        self.write_goal(1, self.body().replace("areas: bridge\n", ""))
+        self.refuse("1", "--comment", "501", reason="no areas line")
+
+    def test_no_order_section(self):
+        self.write_goal(1, self.body().replace(
+            "## Order\n\ncomes-after: none\nareas: bridge\n\n", ""))
+        self.refuse("1", "--comment", "501", reason="has no '## Order' section")
+
+    def test_order_example_in_a_fence_does_not_count(self):
+        body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
+                "```\n## Order\ncomes-after: none\nareas: bridge\n```\n\n"
+                "## Approach\nlater\n")
+        self.write_goal(1, body)
+        self.refuse("1", "--comment", "501", reason="has no '## Order' section")
+
+    def test_unknown_area_word(self):
+        self.write_goal(1, self.body(areas="bridge, nope"))
+        self.refuse("1", "--comment", "501", reason="unknown area nope")
+        # The refusal prints the whole fixed list, so the fix is one edit.
+        self.refuse("1", "--comment", "501",
+                    reason="the fixed list is: " + ", ".join(GOAL_YES.AREAS))
+
+    def test_comes_after_naming_itself(self):
+        self.write_goal(1, self.body(comes_after="#1"))
+        self.refuse("1", "--comment", "501", reason="names itself in comes-after")
+
+    def test_comes_after_not_an_issue_here(self):
+        # #77 exists on the public code repo, but not in the goals repo; the
+        # fixture for it is deliberately missing so the read fails.
+        self.write_goal(1, self.body(comes_after="#77"))
+        self.refuse("1", "--comment", "501", reason="comes-after #77 is not an issue")
+
+    def test_circle_of_two(self):
+        self.write_goal(1, self.body(comes_after="#2"))
+        self.write_goal(2, self.body(comes_after="#1"))
+        self.refuse("1", "--comment", "501", reason="form a circle")
+
+    def test_shared_area_with_no_order_is_refused(self):
+        goal2 = self.body(comes_after="none", areas="bridge")
+        self.write_goal(2, goal2, record=self.record(goal2))
+        self.write_goal(1, self.body(comes_after="none", areas="bridge, ci"))
+        self.refuse("1", "--comment", "501", reason="shares area bridge with issue #1")
+        self.assertIn("neither names the other", self.run_tool("1", "--comment", "501").stderr)
+
+    def test_shared_area_with_a_chain_records(self):
+        goal2 = self.body(comes_after="none", areas="bridge")
+        self.write_goal(2, goal2, record=self.record(goal2))
+        self.write_goal(1, self.body(comes_after="#2", areas="bridge"))
+        log = self.records("1", "--comment", "501",
+                           contains=["order_sha256=", "areas=bridge", "author=decko"])
+        self.assertIn("criteria_sha256=", log)
+
+    def test_disjoint_areas_record(self):
+        goal2 = self.body(comes_after="none", areas="gate")
+        self.write_goal(2, goal2, record=self.record(goal2))
+        self.write_goal(1, self.body(comes_after="none", areas="bridge"))
+        self.records("1", "--comment", "501", contains=["areas=bridge"])
+
+    def test_pre_rule_goal_never_constrains(self):
+        # A record with no order hash is a before-the-rule goal: it names no
+        # areas and never holds a new goal for order, exactly as today.
+        goal2 = self.body(comes_after="none", areas="bridge")
+        self.write_goal(2, goal2, record=self.record(goal2, with_order=False))
+        self.write_goal(1, self.body(comes_after="none", areas="bridge"))
+        self.records("1", "--comment", "501", contains=["areas=bridge"])
+
+    def test_comes_after_a_closed_goal_means_no_wait(self):
+        self.write_goal(9, self.body(), state="closed")
+        self.write_goal(1, self.body(comes_after="#9", areas="bridge"))
+        self.records("1", "--comment", "501", contains=["order_sha256="])
+
+    def test_order_lines_edit_after_the_yes_un_approves(self):
+        # goal 2's record was posted against its body; the Order lines then
+        # changed, so the record no longer matches and goal 2 does not count
+        # as approved: goal 1 sharing its area records without an order.
+        goal2 = self.body(comes_after="none", areas="bridge")
+        self.write_goal(2, goal2, record=self.record(goal2))
+        edited = self.body(comes_after="none", areas="gate")
+        self.src.write("issue_2.json", {"number": 2, "state": "open", "body": edited,
+                                         "labels": [{"name": "alcove-dev-goal"}],
+                                         "updated_at": "2026-12-23T00:00:00Z"})
+        self.write_goal(1, self.body(comes_after="none", areas="bridge"))
+        self.records("1", "--comment", "501", contains=["areas=bridge"])
+
+
 class GoalYesTest(unittest.TestCase):
     """goal-yes run for real: the login set, the same-issue and same-goal
     checks, and the record it posts."""
@@ -1930,7 +2099,8 @@ class GoalYesTest(unittest.TestCase):
         self.src = StubSource()
         self.addCleanup(self.src.cleanup)
         self.tool = os.path.join(ALCOVE_BIN, "goal-yes")
-        body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n## Approach\nlater\n")
+        body = ("## Goal\nShip it.\n\n## Acceptance criteria\n- it works\n\n"
+                "## Order\n\ncomes-after: none\nareas: bridge\n\n## Approach\nlater\n")
         self.src.write("goals_search.json", {"items": []})
         self.src.write("issue_1.json", {"number": 1, "state": "open", "body": body,
                                         "labels": [{"name": "alcove-dev-goal"},
