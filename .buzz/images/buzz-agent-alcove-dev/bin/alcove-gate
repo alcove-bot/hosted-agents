@@ -420,6 +420,38 @@ def goal_comments(n):
     return gh_paged(f"repos/{GOALS_REPO}/issues/{n}/comments")
 
 
+# A hold is how a person parks a goal from outside the goal model (Brian's
+# Claude, bench thread b2c49109, 2026-12-28): the word 'parked' in an issue
+# comment by an approver, or by alcove-bot quoting one, holds the goal;
+# 'unparked', 'park lifted' or 'no longer parked' releases it. Only the
+# newest of each counts, so a later release beats an earlier hold and a
+# later hold beats an earlier release.
+HOLD_RE = re.compile(r"\bpark(?:ed)?\b", re.I)
+RELEASE_RE = re.compile(r"\bunparked\b|\bpark[ -]lifted\b|\bno[ -]longer[ -]parked\b", re.I)
+HOLD_AUTHORS = set(goal_yes.APPROVER_LOGINS) | {GH_AUTHOR}
+
+
+def goal_parked(comments):
+    """True when the newest hold comment has no later release. The gate
+    checks this before it starts a goal task, so a parked goal never
+    starts one and the prompt's own read is only the backstop. Empty
+    comments park nothing: with nothing readable the truth is unknown, and
+    unknown is not parked."""
+    hold = release = None
+    for c in comments or []:
+        if author_of(c) not in HOLD_AUTHORS:
+            continue
+        body = c.get("body") or ""
+        created = c.get("created_at") or ""
+        if RELEASE_RE.search(body):
+            if release is None or created > release:
+                release = created
+        elif HOLD_RE.search(body):
+            if hold is None or created > hold:
+                hold = created
+    return hold is not None and (release is None or release < hold)
+
+
 # The task lease (goal 4, section 2). A task is one shot with a time
 # limit; a goal takes hours. Every gate wake about an approved goal starts
 # a new task for the same goal, and the task takes the lease: an exclusive
@@ -697,6 +729,12 @@ def goal_task_prompt(n, g, thread, worktree, task_id):
             f"The claim {claim_path(n)} holds this task ({task_id}) and the goal's thread; "
             f"read it first. If the claim is missing or names a task that is not yours, "
             f"end this task at once and post nothing anywhere; one line in your own log is enough. "
+            f"Then read the goal issue in full, body and every comment, before any work. "
+            f"If the newest hold or release comment from an approver, or from alcove-bot "
+            f"quoting one, says the goal is parked, give the lease back with "
+            f"`alcove-gate lease give {n} {task_id}`, write one line in your own log and end; "
+            f"post nothing in the thread. The acceptance criteria in the issue decide what "
+            f"the next step is. "
             f"{where} "
             f"Work the goal's next open step in its worktree {worktree} (branch cut from fresh main), "
             f"and post evidence in the thread. This task is one shot: when it ends, give the lease "
@@ -1241,7 +1279,21 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
     # task has started. GATE_GOAL_TASKS is the deployment's switch.
     if GATE_GOAL_TASKS:
         for n in sorted(pending):
-            if n in ready and start_goal_task(old, now, brief, n, ready[n][1]):
+            if n not in ready:
+                continue
+            # A parked goal starts nothing (bench b2c49109): without this
+            # check every tick would start a task that reads the hold,
+            # hands the lease straight back and ends, one throwaway session
+            # per tick. The note is written once per hold, not per tick,
+            # and the mark goes when a release comment unparks the goal.
+            if goal_parked(comments_by_issue.setdefault(n, goal_comments(n))):
+                if n not in old.setdefault("goal_parked_noted", {}):
+                    old["goal_parked_noted"][n] = now
+                    brief.append(f"Goal #{n} is parked by a hold comment with no "
+                                 f"later release; no task started.")
+                continue
+            old.setdefault("goal_parked_noted", {}).pop(n, None)
+            if start_goal_task(old, now, brief, n, ready[n][1]):
                 pending.pop(n, None)
                 old.setdefault("goal_cap_wait", {}).pop(n, None)
     for n in [k for k in oldg if k not in seen]:
@@ -1249,6 +1301,7 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
         pending.pop(n, None)
         prev_ok.pop(n, None)
         old.setdefault("order_held", {}).pop(n, None)
+        old.setdefault("goal_parked_noted", {}).pop(n, None)
         # A goal that left the open list may be closed, or may only have
         # lost its number for a moment; the issue is read before anything
         # is dropped, and only a closed one's claim goes (staff review of
@@ -1925,6 +1978,34 @@ def self_test():
     m = YES_LINE.search(rec(h1)["body"])
     check("by with spaces", m.group("by"), "Brian Bouterse")
 
+    # Holds and releases (bench thread b2c49109, 2026-12-28): the word
+    # 'parked' from an approver, or from alcove-bot quoting one, parks the
+    # goal; 'unparked' (or the other release forms) releases it; a later
+    # comment of either kind beats an earlier one; nobody else parks.
+    def hold(body, login="bmbouter", created="2026-12-28T23:00:00Z", cid=0):
+        return {"user": {"login": login}, "body": body,
+                "created_at": created, "id": cid}
+    check("no comments is not parked", goal_parked([]), False)
+    check("hold parks the goal",
+          goal_parked([hold("Parked (Brian's Claude): goal 6 stays parked until "
+                            "goal 11 closes; #836 is not worked.", login="alcove-bot")]), True)
+    check("a stranger's word is no hold",
+          goal_parked([hold("this goal is parked", login="stranger")]), False)
+    check("later release beats the hold",
+          goal_parked([hold("parked", created="2026-12-28T10:00:00Z", cid=1),
+                       hold("unparked: goal 6 may run again", created="2026-12-28T12:00:00Z", cid=2)]), False)
+    check("later hold beats an earlier release",
+          goal_parked([hold("unparked", created="2026-12-28T10:00:00Z", cid=1),
+                       hold("parked again until further notice", created="2026-12-28T12:00:00Z", cid=2)]), True)
+    check("release forms all release",
+          goal_parked([hold("parked", created="2026-12-28T10:00:00Z", cid=1),
+                       hold("no longer parked", created="2026-12-28T11:00:00Z", cid=2),
+                       hold("park lifted", created="2026-12-28T12:00:00Z", cid=3)]), False)
+    check("'unparked' is not itself a hold",
+          goal_parked([hold("unparked today")]), False)
+    check("talk of releases without a hold parks nothing",
+          goal_parked([hold("The release pipeline is green.")]), False)
+
     # The order rule (goal 4, section 1): a record with an order hash counts
     # only while the body's Order section hashes the same, so an
     # order-lines edit after the yes un-approves the goal; a whitespace edit
@@ -2345,6 +2426,22 @@ def self_test():
         check("prompt checks the claim first and posts nothing on a miss",
               "end this task at once and post nothing anywhere" in
               goal_task_prompt("5", g3, None, "/tmp/wt", "t"), True)
+        # The task reads the whole issue before any work, ends a parked
+        # goal without posting, and lets the acceptance criteria pick the
+        # step (bench thread b2c49109): checked both with a thread and
+        # without one, so the words cannot quietly drop from either shape.
+        for thread in ("root-5b", None):
+            p = goal_task_prompt("5", g3, thread, "/tmp/wt", "t")
+            shape = "with a thread" if thread else "without a thread"
+            check(f"prompt reads the issue in full, {shape}",
+                  all(s in p for s in ("read the goal issue in full",
+                                       "body and every comment")), True)
+            check(f"prompt ends a parked goal quietly, {shape}",
+                  all(s in p for s in ("says the goal is parked",
+                                       "give the lease back",
+                                       "post nothing in the thread")), True)
+            check(f"prompt lets the criteria decide the step, {shape}",
+                  "acceptance criteria in the issue decide what the next step is" in p, True)
         del globals()["ensure_goal_worktree"]
         STATE = prev_state
 
