@@ -63,6 +63,12 @@ func newShakedownStack(t *testing.T, slots int) (*Promoter, *shakedownFake, *[]t
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A release record on disk, so the untouched assertion has something
+	// to compare in every test.
+	st.Set("v0.63.23", ReleaseState{Phase: PhaseDone, Note: "seed"})
+	if err := st.Save(cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
 	fake := &shakedownFake{}
 	slept := &[]time.Duration{}
 	log := &strings.Builder{}
@@ -91,9 +97,6 @@ func TestShakedownJudgesTwentyGoodSlots(t *testing.T) {
 	fake.outs = []string{
 		"REPORT: staging-work checks: 8 passed, 0 failed, 0 skipped",
 		"REPORT: staging-work checks: 8 passed, 0 failed, 0 skipped",
-	}
-	if err := seedStateWithRelease(p); err != nil {
-		t.Fatal(err)
 	}
 	p.Shakedown()
 	if fake.calls != 2 {
@@ -272,13 +275,6 @@ func TestShakedownMath(t *testing.T) {
 	if w <= shakedownWaitSec(20, 300) {
 		t.Fatalf("the judge window %d must cover the wait %d", w, shakedownWaitSec(20, 300))
 	}
-}
-
-// seedStateWithRelease puts a release record in the state file so the
-// untouched assertion has something to compare.
-func seedStateWithRelease(p *Promoter) error {
-	p.State.Set("v0.63.23", ReleaseState{Phase: PhaseDone, Note: "seed"})
-	return p.State.Save(p.StatePath)
 }
 
 // assertReleaseStateUntouched is the shakedown's core promise: no release
