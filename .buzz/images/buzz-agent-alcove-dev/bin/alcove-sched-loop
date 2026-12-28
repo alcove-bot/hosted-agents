@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""alcove-sched-loop: the production schedule check on its own clock.
+
+(Brian's Claude, 2026-12-28) the check used to run inside the gate's
+tick, so it stopped exactly when the session pool was busy, which is when
+releases happen. This loop runs beside the agent with no model call:
+every SCHED_LOOP_INTERVAL_S (300) it wakes and decides itself whether the
+hour is up (SCHED_CHECK_S, 3600) or a production deploy happened (the
+watched pods changed), runs the schedule check by importing the gate's
+own code, and writes its findings and the time of its last good look to
+a state file on the state volume that the loop alone owns. The gate only
+reads that file and wakes the agent.
+
+When a schedule goes bad and no gate tick comes, the loop posts the line
+in #alcove-bench itself, once per change. A last good look older than
+SCHED_STALE_S (7200) is a finding of its own, the same way.
+
+Two writers, one file: the loop owns SCHED_STATE and the gate never
+writes it; the gate owns its own state (GATE_STATE) and the loop only
+reads it, to know which findings the gate has already printed and when
+it last ticked. The session container holds no buzz identity (this loop
+starts before the base entrypoint exports one), so a post forwards
+through the broker to the sidecar (broker-client), exactly like
+reach-selftest; the Secret is read into the environment of a single buzz
+call there and never printed.
+
+State file (SCHED_STATE, default $AGENT_WORKDIR/.gate/schedule-loop.json):
+  last_good_look      the last pass that read the schedules
+  schedule_check_last the last pass that ran (or tried) the check
+  findings            [{key, ts, line, posted}] — findings the gate has
+                      not printed and the loop has not posted; pruned by age
+  posted              {key: ts} — changes already posted by the loop or
+                      known delivered; one post per change, never a repeat
+  schedules, schedule_teams, pods, prod_deploy
+                      the check's own state, inherited from the gate's on
+                      the first pass after this loop replaced it
+
+  alcove-sched-loop                 run forever (the entrypoint background)
+  alcove-sched-loop --once          one pass (manual, scratch looks)
+  alcove-sched-loop --post-line TXT the sidecar half: one buzz post
+  SCHED_NOW=<unix>                  tests only: the current time
+  SCHED_LOOP_SELFTEST=1             run the pure tests and exit
+  SCHED_STATE, SCHED_GATE_STATE     the two state files
+  SCHED_GATE_BIN                    the gate script to import (tests)
+  SCHED_BUZZ_BIN                    a fake buzz for tests
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
+RELAY = "wss://buzz-rh.bouterse.casa"
+STATE = os.environ.get(
+    "SCHED_STATE",
+    os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work",
+                 ".gate", "schedule-loop.json"))
+# The gate's own state, read only: its mtime says when a tick last ran,
+# its sched_seen says which findings the gate has already printed.
+GATE_STATE = os.environ.get(
+    "SCHED_GATE_STATE",
+    os.environ.get("GATE_STATE",
+                   os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work",
+                                ".gate", "state.json")))
+CHECK_S = int(os.environ.get("SCHED_CHECK_S", "3600"))
+INTERVAL_S = int(os.environ.get("SCHED_LOOP_INTERVAL_S", "300"))
+STALE_S = int(os.environ.get("SCHED_STALE_S", "7200"))
+FINDING_TTL_S = 48 * 3600  # findings and posted marks live two days, no more
+
+
+def log(msg):
+    print(f"alcove-sched-loop: {msg}", file=sys.stderr)
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(s):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(s, f)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def load_gate():
+    """Import the gate script as a module: the schedule check's code lives
+    there, once, and the loop runs it on its own clock instead of the
+    gate's. The path is the sibling copy (the same bin directory), or
+    SCHED_GATE_BIN where a test points elsewhere."""
+    path = os.environ.get("SCHED_GATE_BIN") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "alcove-gate")
+    spec = importlib.util.spec_from_file_location("alcove_gate_loop", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def gate_mtime(now):
+    """When the gate last ticked, from its own state file's mtime. A gate
+    tick after a finding's discovery means the gate has read the loop's
+    file since (the file is written before the pass ends), so the finding
+    is the gate's to print and never the loop's to post."""
+    try:
+        return os.path.getmtime(GATE_STATE)
+    except OSError:
+        return 0
+
+
+def gate_seen():
+    """The finding keys the gate has already printed, from its own state
+    (read only)."""
+    try:
+        with open(GATE_STATE) as f:
+            s = json.load(f)
+        return set((s.get("sched_seen") or {}).keys())
+    except (OSError, ValueError):
+        return set()
+
+
+def post_line(line):
+    """Post one line to #alcove-bench. True only after the send returned
+    success, so a failed post is retried on the next pass. The session
+    container holds no buzz identity, so the post forwards through the
+    broker to the sidecar; SCHED_BUZZ_BIN swaps in a fake for the self
+    test."""
+    fake = os.environ.get("SCHED_BUZZ_BIN")
+    if fake:
+        p = subprocess.run([fake, line], capture_output=True, text=True)
+        return p.returncode == 0
+    if not os.environ.get("BROKER_MODE"):
+        p = subprocess.run(["broker-client", "alcove-sched-loop",
+                            "--post-line", line],
+                           capture_output=True, text=True, timeout=60)
+        return p.returncode == 0
+    # The sidecar half: the Secret reaches the environment of one buzz
+    # call and is never printed.
+    sec = os.environ.get("AGENT_SECRET_DIR", os.path.join(os.sep, "run", "secrets", "agent"))
+    env = dict(os.environ)
+    with open(os.path.join(sec, "nsec"), "rb") as f:
+        env["BUZZ_PRIVATE_KEY"] = f.read().decode().strip()
+    with open(os.path.join(sec, "auth-tag")) as f:
+        env["BUZZ_AUTH_TAG"] = f.read().strip()
+    env["BUZZ_RELAY_URL"] = RELAY
+    p = subprocess.run(["buzz", "messages", "send", "--channel", BENCH,
+                        "--content", line], capture_output=True, text=True,
+                       env=env, timeout=60)
+    return p.returncode == 0
+
+
+def stale_line(now, lgl):
+    return ("The production schedule check's last good look is "
+            f"{int((now - lgl) / 3600)}h old (over two hours); the loop "
+            "may be stopped or its reads failing.")
+
+
+def tick(now=None):
+    """One pass: due check, findings, delivery. Raises on a broken read so
+    the caller (loop or --once) can say so; state is saved first, so a
+    crash mid-pass keeps what the pass learned."""
+    now = int(now if now is not None else
+              float(os.environ.get("SCHED_NOW") or time.time()))
+    gate = load_gate()
+    st = load()
+    # First pass after this loop replaced the gate's own check: inherit
+    # the schedule state the gate kept, so the transition is not re-read
+    # as a first look with a wall of known-failing lines.
+    if not st and gate_mtime(now):
+        try:
+            with open(GATE_STATE) as f:
+                old = json.load(f)
+            for k in ("schedules", "schedule_teams", "schedule_check_last",
+                      "prod_deploy", "pods"):
+                if k in old:
+                    st[k] = old[k]
+        except (OSError, ValueError):
+            pass
+    brief = []
+    pods_changed = False
+    try:
+        p, bridge_age = gate.pods()
+        pods_changed = st.get("pods") is not None and st.get("pods") != p
+        st["pods"] = p
+        if bridge_age is not None:
+            st["prod_deploy"] = now - bridge_age
+    except Exception as e:
+        log(f"production pods read failed: {type(e).__name__}: {str(e)[:160]}")
+    due = CHECK_S <= 0 or pods_changed or \
+        now - int(st.get("schedule_check_last") or 0) >= CHECK_S
+    if due and CHECK_S > 0:
+        gate.schedule_check(st, now, brief, pods_changed)
+        st["schedule_check_last"] = now
+        st["last_good_look"] = now
+        st.pop("stale_reported", None)
+    # A last good look older than the stale window is a finding of its
+    # own, once per transition into stale, the same delivery rules as any
+    # other finding: the loop posts it when no gate tick comes.
+    lgl = int(st.get("last_good_look") or 0)
+    if lgl and now - lgl > STALE_S and not st.get("stale_reported"):
+        brief.append(stale_line(now, lgl))
+        st["stale_reported"] = True
+    elif lgl and now - lgl <= STALE_S:
+        st.pop("stale_reported", None)
+    findings = st.setdefault("findings", [])
+    posted = st.setdefault("posted", {})
+    for line in brief:
+        key = f"{hashlib.sha256(line.encode()).hexdigest()[:12]}-{now}"
+        findings.append({"key": key, "ts": now, "line": line})
+    save(st)
+    # Delivery: the gate prints a finding when it ticks after the file is
+    # written (the gate reads this file, never writes it), and the loop
+    # posts it itself when no tick comes. One post per change: the key is
+    # marked posted either way and never posted again.
+    st = load()  # the gate may have ticked between save and here
+    seen = gate_seen()
+    mtime = gate_mtime(now)
+    changed = False
+    for f in st.get("findings") or []:
+        if f.get("posted") or f["key"] in posted or f["key"] in seen:
+            continue
+        if mtime > f["ts"]:
+            # A gate tick ran after the change was written: the gate has
+            # it (or will print it on its next tick, its seen list does
+            # not hold the key yet). Not the loop's to post.
+            posted[f["key"]] = f["ts"]
+            changed = True
+            continue
+        if post_line("alcove-sched-loop (no gate tick since the change): "
+                     + f["line"]):
+            f["posted"] = True
+            posted[f["key"]] = f["ts"]
+            changed = True
+    if changed:
+        save(st)
+    # Prune: findings and posted marks live two days, no more.
+    keep = [f for f in (st.get("findings") or []) if f["ts"] > now - FINDING_TTL_S]
+    if len(keep) != len(st.get("findings") or []):
+        st["findings"] = keep
+        save(st)
+    for k in [k for k, ts in posted.items() if ts <= now - FINDING_TTL_S]:
+        del posted[k]
+        changed = True
+    if changed:
+        save(st)
+    return 0
+
+
+def loop():
+    while True:
+        try:
+            tick()
+        except Exception as e:
+            log(f"pass failed: {type(e).__name__}: {str(e)[:160]}")
+        time.sleep(INTERVAL_S)
+
+
+def self_test():
+    """The pure tests (Brian's Claude, 2026-12-28): the check runs while no
+    gate tick comes, a change is posted once, a stale last look is
+    reported, and a gate tick after the change means no post."""
+    import tempfile
+    ok = True
+
+    def check(name, got, want):
+        nonlocal ok
+        if got != want:
+            ok = False
+            print(f"FAIL {name}: got {got!r}, want {want!r}")
+
+    def fresh(tmp, gate_state_age=3600):
+        """A pass environment: a fake gate module, a gate state file aged
+        gate_state_age, a fake buzz that logs posts, a fresh loop state."""
+        d = tempfile.mkdtemp(dir=tmp)
+        gate_bin = os.path.join(d, "fake-gate.py")
+        # The transition fires once, on the first pass: the marker lives in
+        # the loop's own state dict, which persists across passes (each pass
+        # is a fresh interpreter, so a module-level counter would reset).
+        with open(gate_bin, "w") as f:
+            f.write(
+                "def pods():\n"
+                "    return ([], None)\n"
+                "def schedule_check(state, now, brief, pods_changed):\n"
+                "    if not state.get('schedules'):\n"
+                "        state['schedules'] = {'seen': True}\n"
+                "        brief.append('Production schedule nightly went bad "
+                "(pre-existing at the production deploy): its slot starting "
+                "x had no run at all.')\n")
+        gate_state = os.path.join(d, "gate-state.json")
+        with open(gate_state, "w") as f:
+            json.dump({"sched_seen": {}}, f)
+        os.utime(gate_state, (time.time() - gate_state_age,
+                              time.time() - gate_state_age))
+        buzz_log = os.path.join(d, "buzz.log")
+        with open(os.path.join(d, "buzz"), "w") as f:
+            f.write("#!/bin/sh\necho \"$1\" >> " + buzz_log + "\n")
+        os.chmod(os.path.join(d, "buzz"), 0o755)
+        return {"SCHED_STATE": os.path.join(d, "loop-state.json"),
+                "SCHED_GATE_STATE": gate_state,
+                "SCHED_GATE_BIN": gate_bin,
+                "SCHED_BUZZ_BIN": os.path.join(d, "buzz"),
+                "buzz_log": buzz_log, "gate_bin": gate_bin}
+
+    def run_pass(env, now):
+        """One tick in a sub-environment: the module-level paths are read
+        from the environment at import, so run a fresh interpreter."""
+        e = dict(os.environ, **{k: v for k, v in env.items()
+                                if k.isupper() and k != "BUZZ_LOG"})
+        e["SCHED_NOW"] = str(now)
+        p = subprocess.run([sys.executable, os.path.abspath(__file__), "--once"],
+                           capture_output=True, text=True, env=e)
+        return p
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. The check runs while no gate tick comes: the gate state is an
+        # hour old, the hour is up, so the pass runs the check, records a
+        # last good look, and the transition is posted by the loop itself.
+        env = fresh(tmp)
+        now = int(time.time())
+        p = run_pass(env, now)
+        check("pass 1 exits 0", p.returncode, 0)
+        st = json.load(open(env["SCHED_STATE"]))
+        check("the check ran", "schedule_check_last" in st, True)
+        check("last good look recorded", st.get("last_good_look"), now)
+        check("the finding is on file", len(st.get("findings") or []), 1)
+        posts = open(env["buzz_log"]).read().splitlines()
+        check("the change is posted with no gate tick",
+              (len(posts), "nightly went bad" in posts[0]), (1, True))
+        check("the post says who it is from",
+              posts[0].startswith("alcove-sched-loop"), True)
+
+        # 2. A change is posted once: the next pass finds no new
+        # transition and does not post again.
+        p = run_pass(env, now + INTERVAL_S)
+        check("pass 2 exits 0", p.returncode, 0)
+        posts = open(env["buzz_log"]).read().splitlines()
+        check("no second post", len(posts), 1)
+
+        # 3. A gate tick after the change means no loop post: the first
+        # pass's post fails (a down broker), the finding waits, then the
+        # gate ticks; the next pass must leave the finding to the gate
+        # (its seen list prints it on its next tick) and never post.
+        env3 = fresh(tmp)
+        with open(os.path.join(d3 := os.path.dirname(env3["SCHED_STATE"]), "buzz"),
+                  "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")  # the post fails this once
+        os.chmod(os.path.join(d3, "buzz"), 0o755)
+        p = run_pass(env3, now)
+        check("pass 3 exits 0", p.returncode, 0)
+        check("the failed post left no mark",
+              json.load(open(env3["SCHED_STATE"])).get("posted"), {})
+        os.utime(env3["SCHED_GATE_STATE"], (now + 60, now + 60))
+        with open(os.path.join(d3, "buzz"), "w") as f:
+            f.write("#!/bin/sh\necho \"$1\" >> " + env3["buzz_log"] + "\n")
+        os.chmod(os.path.join(d3, "buzz"), 0o755)
+        p = run_pass(env3, now + INTERVAL_S)
+        check("pass 3b exits 0", p.returncode, 0)
+        posts3 = open(env3["buzz_log"]).read().splitlines()
+        check("a gate tick after the change means no post", posts3, [])
+
+        # 4. A stale last good look is a finding of its own: seeded three
+        # hours old, the pass reports it even when the check itself is
+        # not due, and posts it with no gate tick.
+        env4 = fresh(tmp)
+        os.makedirs(os.path.dirname(env4["SCHED_STATE"]), exist_ok=True)
+        with open(env4["SCHED_STATE"], "w") as f:
+            json.dump({"last_good_look": now - 3 * 3600,
+                       "schedule_check_last": now - 60}, f)
+        p = run_pass(env4, now)
+        check("pass 4 exits 0", p.returncode, 0)
+        posts4 = open(env4["buzz_log"]).read().splitlines()
+        check("the stale look is reported",
+              (len(posts4), "over two hours" in posts4[0]), (1, True))
+        p = run_pass(env4, now + INTERVAL_S)
+        check("the stale look is reported once",
+              len(open(env4["buzz_log"]).read().splitlines()), 1)
+
+        # 5. The loop owns its state file: the pass never writes the
+        # gate's state file.
+        before = open(env4["SCHED_GATE_STATE"], "rb").read()
+        run_pass(env4, now + 2 * INTERVAL_S)
+        check("the gate's state is never written",
+              open(env4["SCHED_GATE_STATE"], "rb").read(), before)
+
+    print(f"alcove-sched-loop self test: {'ok' if ok else 'FAILURES'}")
+    return 0 if ok else 1
+
+
+def main():
+    if os.environ.get("SCHED_LOOP_SELFTEST") == "1" or "--selftest" in sys.argv:
+        return self_test()
+    if len(sys.argv) > 2 and sys.argv[1] == "--post-line":
+        # The sidecar half (broker-client forwarded): one buzz post.
+        return 0 if post_line(sys.argv[2]) else 1
+    if "--once" in sys.argv:
+        return tick()
+    loop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
