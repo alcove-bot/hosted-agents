@@ -67,6 +67,13 @@ type fakeGH struct {
 	Statuses []string
 	// SHAs statuses were posted to, in order.
 	PostSHAs []string
+	// StatusReads counts GET /commits/<sha>/statuses requests. The
+	// promoter never reads statuses as input, so a read here is a bug —
+	// not least a read of the shakedown's own verdict context.
+	StatusReads int
+	// ServedStatuses is what a GET /statuses answers with; a test seeds
+	// a red shakedown status here to prove it stops no release.
+	ServedStatuses []map[string]string
 	// FailStatuses: the next N status posts fail with 500 (then succeed).
 	FailStatuses int
 	// FailChecks: the next N check-runs reads fail with 500 (then succeed).
@@ -178,6 +185,9 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				runs = []map[string]any{{"status": status, "conclusion": conclusion}}
 			}
 			json.NewEncoder(w).Encode(map[string]any{"workflow_runs": runs})
+		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodGet:
+			f.StatusReads++
+			json.NewEncoder(w).Encode(map[string]any{"statuses": f.ServedStatuses})
 		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodPost:
 			if f.FailStatuses > 0 {
 				f.FailStatuses--
