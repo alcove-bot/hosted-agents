@@ -338,7 +338,10 @@ class ForwardingTest(unittest.TestCase):
         with open(os.path.join(image, "Containerfile")) as f:
             cf = f.read()
         block = cf[cf.index("chmod 0755"):cf.index("chmod 0644")]
-        names = sorted(os.listdir(os.path.join(image, "bin")))
+        # Only files: repeated local test runs leave a __pycache__ directory
+        # behind in bin/, which is not part of the image.
+        names = sorted(n for n in os.listdir(os.path.join(image, "bin"))
+                       if not n.startswith("__"))
         for name in names:
             with open(os.path.join(image, "bin", name)) as f:
                 src = f.read()
@@ -1886,7 +1889,23 @@ MANIFEST_ROUTES = [
     [r"^gh api repos/[^/]+/[^/]+/issues/(\d+)$", "issue_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release\.yml/runs", "release_runs.json"],
     [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release-tag\.yml/runs", "release_tag_runs.json"],
+    [r"^gh api repos/[^/]+/[^/]+/releases/latest$", "release_latest.json"],
     [r"^gh api repos/[^/]+/[^/]+/releases", "releases.json"],
+    # The production schedule check reads through the alcove wrapper
+    # (Brian's Claude, 2026-12-27): teams, then each team's schedules and
+    # recent sessions.
+    [r"^alcove teams list", "alcove_teams.json"],
+    [r"^alcove --team (\S+) schedules list", "alcove_schedules_{0}.json"],
+    [r"^alcove --team (\S+) list --since", "alcove_sessions_{0}.json"],
+    # The leftover check reads one schedule's completed runs with no
+    # time limit (review, 2026-12-28): `alcove list` without --since
+    # returns only the newest 50 sessions, because the CLI follows pages
+    # only with --since, so the gate asks for the agent filter and the
+    # completed status. The route matches only that exact call, so the
+    # stub test fails if the gate ever drops the two filters; a schedule
+    # that worked for months and broke is bad, not a leftover.
+    [r"^alcove --team (\S+) list --agent (\S+) --status completed$",
+     "alcove_sessions_all_{0}.json"],
     # The wake source resolves a release tag to its commit (target_commitish
     # is only the text "main"), then reads the statuses on that commit.
     [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],
@@ -1965,12 +1984,21 @@ class StubSource:
         router = os.path.join(self.dir, "router.py")
         with open(router, "w") as f:
             f.write(ROUTER)
-        for name in ("gh", "glab", "oc-ro", "buzz"):
+        for name in ("gh", "glab", "oc-ro", "buzz", "alcove"):
             path = os.path.join(self.dir, name)
             shutil.copy(router, path)
             os.chmod(path, 0o755)
         self.write("manifest.json", {"routes": MANIFEST_ROUTES})
         self.write("none.json", {})
+        # The gate's schedule check (Brian's Claude, 2026-12-27) reads
+        # through the alcove stub; with no teams it sees nothing and stays
+        # quiet. A test that wants schedules overwrites these.
+        self.write("alcove_teams.json", {"teams": []})
+        # The leftover check's no-limit read: no completed run ever. A
+        # test wanting a once-good schedule overwrites this.
+        self.write("alcove_sessions_all_team-a.json", {"sessions": []})
+        self.write("release_latest.json",
+                   {"tag_name": "v0.63.11", "published_at": "2026-12-01T00:00:00Z"})
 
     def write(self, name, doc):
         with open(os.path.join(self.data, name), "w") as f:
@@ -1983,11 +2011,13 @@ class StubSource:
     def exists(self, name):
         return os.path.exists(os.path.join(self.data, name))
 
-    def write_pods(self, *pods):
+    def write_pods(self, *pods, age="1h"):
         """The two oc-ro calls the gate makes: the plain pod table plus one
         describe per pod. pods is (name, ready) pairs; every container runs
-        img:1."""
-        table = "".join(f"{n}   {1 if r else 0}/1   Running   0   1h\n"
+        img:1. age is the table's AGE column: the bridge pod's age is the
+        production deploy time the schedule check splits new failures
+        against."""
+        table = "".join(f"{n}   {1 if r else 0}/1   Running   0   {age}\n"
                         for n, r in pods)
         self.write("pods_table.txt", table)
         for n, r in pods:
@@ -2279,6 +2309,130 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("statuses_" + "d" * 40 + ".json", wake)
         self.assertEqual(self.run_gate(), [])
 
+    def test_schedule_health_wakes_once_per_transition(self):
+        """The production schedule check (Brian's Claude, 2026-12-27): the
+        first look reports what is bad right now, a schedule going bad
+        prints one line, the same bad state prints nothing, recovery prints
+        one line, a once-good schedule that fails again is bad (not a
+        leftover), and a never-good schedule is named once as a leftover."""
+        # Quiet the goal-stall source; this test moves hours at a time and
+        # only the schedule source is under test. The bridge pod is 30 days
+        # old, so the production deploy time is far in the past and a new
+        # failure is marked new.
+        big_stall = 24 * 3600
+        self.src.write_pods(("alcove-bridge-1", True), age="30d")
+
+        def sessions_from(statuses, name="nightly"):
+            t0 = self.t - 26 * 3600
+            fires = [t0 - (t0 % 300)]
+            while fires[-1] + 300 < self.t:
+                fires.append(fires[-1] + 300)
+            return {"sessions": [
+                {"task_name": name,
+                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                             time.gmtime(f + 60)),
+                 "status": statuses} for f in fires]}
+
+        def look(expect_quiet):
+            self.t += 7200
+            self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+            return self.run_gate(stall=big_stall)
+
+        self.src.write("alcove_teams.json", {"teams": [{"name": "team-a"}]})
+        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+            {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600}], "count": 1})
+        self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+
+        # First look: everything is good, so it records and prints nothing.
+        self.assertEqual(self.run_gate(stall=big_stall), [])
+        # An hour later, unchanged health prints nothing.
+        self.assertEqual(look(None), [])
+
+        # A slot that goes missing while others are good is an outage, and
+        # it is marked new when it starts after the production deploy (the
+        # bridge pod's own start time, not the GitHub release).
+        broken = sessions_from("completed")
+        t_cut = self.t - 3600
+        broken["sessions"] = [s for s in broken["sessions"]
+                              if s["started_at"] < time.strftime(
+                                  "%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_cut))]
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json", broken)
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
+        self.assertIn("new since the production deploy", lines[0])
+
+        # The same bad state prints nothing.
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json", broken)
+        self.assertEqual(self.run_gate(stall=big_stall), [])
+
+        # Recovery prints once.
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("Production schedule nightly recovered"), lines[0])
+
+        # Every entry failing after a good run is bad again, never a
+        # leftover: leftover means no good run ever, in any entry.
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json", sessions_from("error"))
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
+        self.assertNotIn("leftover", lines[0], lines[0])
+        # The same bad state prints nothing.
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json", sessions_from("error"))
+        self.assertEqual(self.run_gate(stall=big_stall), [])
+
+        # A schedule that has never had a good run is a leftover, named
+        # once.
+        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+            {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600},
+            {"name": "never-worked", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600}], "count": 2})
+        self.src.write("alcove_sessions_team-a.json",
+                       sessions_from("error", "never-worked"))
+        self.t += 7200
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(
+            "Production schedule never-worked became an always-failing leftover"), lines[0])
+        # The same leftover state prints nothing.
+        self.t += 7200
+        self.src.write("alcove_sessions_team-a.json",
+                       sessions_from("error", "never-worked"))
+        self.assertEqual(self.run_gate(stall=big_stall), [])
+
+        # A schedule whose last good run is older than the 26 h window is
+        # bad, not a leftover (review, 2026-12-28): the leftover check
+        # reads the same team's sessions with no time limit, and a
+        # completed run from a month ago says it once worked.
+        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+            {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600},
+            {"name": "never-worked", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600},
+            {"name": "used-to-work", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600}], "count": 3})
+        self.src.write("alcove_sessions_all_team-a.json", {"sessions": [
+            {"task_name": "used-to-work",
+             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                         time.gmtime(self.t - 30 * 86400)),
+             "status": "completed"}]})
+        self.src.write("alcove_sessions_team-a.json",
+                       sessions_from("error", "used-to-work"))
+        self.t += 7200
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(
+            "Production schedule used-to-work went bad"), lines[0])
+        self.assertNotIn("leftover", lines[0], lines[0])
     def test_stall_wakes_only_on_a_verified_yes(self):
         # The record sits past the first 100 comments, the linked comment is
         # decko's, so the goal counts as approved and the stall brief fires.
