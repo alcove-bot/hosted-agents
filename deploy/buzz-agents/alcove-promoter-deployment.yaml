@@ -70,16 +70,17 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.6 (PR 312 at 1402d86, tag built and pushed by cos-rh),
-        # registry digest. Pinned by digest, never a tag. On top of
-        # v0.3.5, this build reads the suite fixture keys below: it runs
-        # a shakedown of its own while suite_shakedown_slots is set —
-        # two report-mode suite runs against the version staging already
-        # has, judging the fixture cron's slots, verdict posted as a
-        # commit status under alcove-promoter/shakedown — and release
-        # runs get no fixture settings, so the work checks keep their
-        # old behavior. v0.3.5 refuses these keys and would crash-loop,
-        # so the keys and this digest swap travel in one change.
+        # v0.3.6 (tag built from the PR 312 merge commit 8e6d69b,
+        # run 52275682832), registry digest. Pinned by digest, never
+        # a tag. On top of v0.3.5, this build reads the suite fixture
+        # keys below: it runs a shakedown of its own while
+        # suite_shakedown_slots is set — two report-mode suite runs
+        # against the version staging already has, judging the fixture
+        # cron's slots, verdict posted as a commit status under
+        # alcove-promoter/shakedown — and release runs get no fixture
+        # settings, so the work checks keep their old behavior. v0.3.5
+        # refuses these keys and would crash-loop, so the keys and
+        # this digest swap travel in one change.
         # Rollback digest: f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773 (v0.3.5).
         image: ghcr.io/pulp/alcove-promoter@sha256:8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b
         imagePullPolicy: IfNotPresent
