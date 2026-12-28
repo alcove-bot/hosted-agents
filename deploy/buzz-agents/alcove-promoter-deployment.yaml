@@ -70,20 +70,18 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.5 (PR 201 at 3041df5, tag pushed by cos-rh), registry
-        # digest. Pinned by digest, never a tag. On top of v0.3.4, this
-        # build reads the two new internal keys (staging test login) and
-        # the suite_mode public key, and runs the staging suite's work
-        # checks on staging after each release to staging: sign-in, the
-        # marker task with its pod-hostname proof, cleanup and masking
-        # checks, all with per-step deadlines. SuiteRunner passes only
-        # the mode and the login to the suite environment, never the
-        # promoter's own tokens. The suite output is logged and its
-        # REPORT summary rides the staging status. On the four old
-        # internal keys the work checks are skipped with a visible SKIP
-        # and releases flow on health alone (tests hold both states).
-        # Rollback digest: b52a8da4e89fa784e26d8746faf16d79a2ff12794613d17e0b9dab0014af19db (v0.3.4).
-        image: ghcr.io/pulp/alcove-promoter@sha256:f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773
+        # v0.3.6 (PR 312 at 1402d86, tag built and pushed by cos-rh),
+        # registry digest. Pinned by digest, never a tag. On top of
+        # v0.3.5, this build reads the suite fixture keys below: it runs
+        # a shakedown of its own while suite_shakedown_slots is set —
+        # two report-mode suite runs against the version staging already
+        # has, judging the fixture cron's slots, verdict posted as a
+        # commit status under alcove-promoter/shakedown — and release
+        # runs get no fixture settings, so the work checks keep their
+        # old behavior. v0.3.5 refuses these keys and would crash-loop,
+        # so the keys and this digest swap travel in one change.
+        # Rollback digest: f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773 (v0.3.5).
+        image: ghcr.io/pulp/alcove-promoter@sha256:8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
@@ -157,11 +155,12 @@ spec:
             # reports their result in the staging status without gating
             # on it; decide makes a red check stop the release. Flipped
             # to decide after two green report passes (v0.63.15 and
-            # v0.63.16). Rollback to the v0.3.4 image is not just the
-            # digest swap below: suite_mode must be removed here and the
-            # PROMOTER_INTERNAL login entry returned to its earlier
-            # four-key version, because v0.3.4 refuses the two new keys
-            # and the mode key.
+            # v0.63.16). Rollback to the v0.3.5 image is not just the
+            # digest swap below: the suite_fixture_* and
+            # suite_shakedown_slots keys must be removed here too,
+            # because v0.3.5 refuses them and would crash-loop. Rolling
+            # back further to v0.3.4 also drops suite_mode and returns
+            # PROMOTER_INTERNAL to its earlier four-key version.
             suite_mode: decide
             # The suite's schedule checks (PR 312): while
             # suite_shakedown_slots is set the promoter runs the shakedown
