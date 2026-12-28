@@ -1973,6 +1973,13 @@ for route in manifest["routes"]:
         sys.exit(0)
     if isinstance(doc, list):
         if name == "buzz":
+            # The real CLI defaults to the agent output format inside an
+            # agent session: it drops each event's sig (and folds its reply
+            # tags) unless BUZZ_OUTPUT_FORMAT=json is set, which is why
+            # goal-yes and alcove-gate force it at import (2026-12-28).
+            if os.environ.get("BUZZ_OUTPUT_FORMAT") != "json":
+                doc = [{k: v for k, v in e.items() if k != "sig"}
+                       for e in doc if isinstance(e, dict)]
             # The real CLI caps one fetch at the newest 200 events no
             # matter what --limit asks for, which is why a yes from
             # earlier in the window needs --before paging (2026-12-27).
@@ -3788,6 +3795,24 @@ class GoalYesTest(unittest.TestCase):
             rc = gy.main(["goal-yes", "1", "--buzz", ev3["id"]])
             self.assertEqual(rc, 2)
 
+    def test_buzz_yes_in_agent_format_env(self):
+        # Inside an agent session the CLI defaults to an output format that
+        # drops each event's sig, so a buzz yes is refused as unverifiable
+        # (2026-12-28, goal 13's revised yes). goal-yes forces
+        # BUZZ_OUTPUT_FORMAT=json at import; this test fails the moment
+        # that line goes away, because the stub strips the sig the way the
+        # real CLI does whenever the format is not json.
+        with unittest.mock.patch.dict(os.environ,
+                                      self.src.env(BUZZ_OUTPUT_FORMAT="agent")):
+            gy = load_module("goal_yes_agentfmt", self.tool)
+            x = 0x1234567890ABCDEF
+            ev = signed_event(gy, "yes on goal #1, go ahead", x, int(time.time()))
+            self.src.write("buzz_events.json", [ev])
+            self.src.write("comment_500.json", {"user": {"login": "x"}, "issue_url": ""})
+            gy.APPROVER_KEYS = {ev["pubkey"]: "Test Approver"}
+            self.assertEqual(gy.main(["goal-yes", "1", "--buzz", ev["id"]]), 0)
+            self.assertIn("author=" + ev["pubkey"][:8], self.comment_log())
+
     def test_buzz_yes_pages_back_past_the_newest_200(self):
         # Brian's 2026-12-25 yes on goal 4 fell past the relay's newest-200
         # page on 2026-12-27, so the record was refused. goal-yes now pages
@@ -3817,8 +3842,14 @@ class GoalYesTest(unittest.TestCase):
 
     def test_gate_verifies_a_buzz_yes_itself(self):
         # alcove-gate's own re-check of a record's linked buzz yes.
-        gate = load_module("alcove_gate_verify", os.path.join(ALCOVE_BIN, "alcove-gate"))
-        with unittest.mock.patch.dict(os.environ, self.src.env()):
+        # Loaded inside the patch so the module's import-time
+        # BUZZ_OUTPUT_FORMAT=json (2026-12-28) is what wins over the
+        # agent format the caller's environment asks for; without that
+        # line the stub strips the sig the way the real CLI does and the
+        # record's linked buzz yes stops verifying.
+        with unittest.mock.patch.dict(os.environ,
+                                      self.src.env(BUZZ_OUTPUT_FORMAT="agent")):
+            gate = load_module("alcove_gate_verify", os.path.join(ALCOVE_BIN, "alcove-gate"))
             x = 0x1234567890ABCDEF
             ev = signed_event(gate.goal_yes, "yes on goal #1, go ahead", x, int(time.time()))
             self.src.write("buzz_events.json", [ev])
