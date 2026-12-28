@@ -49,5 +49,34 @@ export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 # handoff the base entrypoint performs, and never prints it.
 ( reach-selftest --post || true ) &
 
+# The production schedule check on its own clock (Brian's Claude,
+# 2026-12-28): alcove-sched-loop wakes every 5 minutes with no model call
+# and decides itself whether the hour is up or a production deploy
+# happened, because inside the gate's tick the check went silent exactly
+# when the session pool was busy, which is when releases happen. The loop
+# owns the schedule state file; the gate only reads it. It posts a finding
+# itself when no gate tick comes (through the broker, like
+# reach-selftest) and holds no credential: it reads the schedules through
+# the alcove wrapper stub, and its buzz identity is read into the
+# environment of a single buzz call in the sidecar, never printed.
+# Non-fatal and backgrounded, so a loop crash never delays or blocks
+# boot; the loop logs to stderr, which OpenShift keeps with the pod.
+( alcove-sched-loop || true ) &
+
+# The memory sampler (Brian's Claude, 2026-12-28, bench thread 5b38c8e9):
+# one sample per minute of cgroup cur/peak, anon, claude process count and
+# the largest process, with hostname and container start, to
+# /state/mem-samples.log (last two days kept by the script itself).
+# Entrypoint-started so it exists from container start; before, it was
+# restarted by hand after every restart and the gap around the restart
+# was exactly the evidence that went missing. Same non-fatal rule as
+# the sched loop.
+( alcove-mem-sample-loop || true ) &
+
+# The start/exit trace (Brian's Claude, 2026-12-28, bench b2c49109) lives
+# in the base agent-entrypoint, so every agent has it and nothing new
+# sits in front of PID 1; that change is its own PR for cos-rh review,
+# not this one.
+
 # The base entrypoint reads nsec, installs the git definition and starts buzz-acp.
 exec /usr/local/bin/agent-entrypoint "$@"

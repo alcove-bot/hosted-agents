@@ -98,8 +98,11 @@ spec:
         # the alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
         - name: TRANSCRIPTS_ROOT
           value: /state
+        # alcove-sched-loop: the production schedule loop posts its own
+        # findings through the broker when no gate tick comes, the same
+        # forward reach-selftest uses for its boot table.
         - name: BROKER_TOOLS
-          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest
+          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest,alcove-sched-loop
         resources:
           requests:
             cpu: 100m

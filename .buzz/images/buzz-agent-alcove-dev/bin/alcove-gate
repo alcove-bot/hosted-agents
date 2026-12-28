@@ -50,11 +50,16 @@ model call:
   approver posts  new messages from Brian, Dennis, Decko or Brian's Claude in
                   #alcove-bench (a mention already wakes the agent event
                   driven, so those are skipped here)
-  schedule       at most once an hour, and right after each production
-  health         deploy, the watched teams' schedules and their fired
-                  sessions (through the alcove wrapper, so the token stays
-                  in the sidecar; Brian's Claude, 2026-12-27: no new
-                  account). The watched teams are fixed ids in code, never
+  schedule       the findings alcove-sched-loop wrote to its own state file
+  health         (SCHED_STATE): the loop runs the production schedule check on
+                  its own clock, so the gate only reads that file and prints
+                  the findings the loop has not posted and the gate has not
+                  printed yet (once per finding; the loop's file is the
+                  single source). The check reads the watched teams'
+                  schedules and their fired sessions through the alcove
+                  wrapper, so the token stays in the sidecar (Brian's
+                  Claude, 2026-12-27: no new account). The watched teams
+                  are fixed ids in code, never
                   an enumeration of teams list: the admin login's list
                   holds only its own workspaces, so enumeration was blind
                   to Hosted Pulp while the check looked healthy and saw
@@ -67,9 +72,8 @@ model call:
                   fails a slot while another was good is bad, and one whose
                   every slot fired with no good entry ever is an
                   always-failing leftover, listed once for a person, not
-                  an outage. The check keeps its own state and wakes only
-                  when a schedule goes bad or recovers, once per
-                  transition, and separates new failures from pre-existing
+                  an outage. The loop judges each schedule once per
+                  transition and separates new failures from pre-existing
                   ones by the newest release's published time. Schedules
                   known to fail since before the check existed are
                   reported once as known and again only when they change;
@@ -78,7 +82,11 @@ model call:
                   is unreadable its schedules are carried over in the
                   state, never reported gone, and a schedule that was
                   there and is gone now is a finding whatever its verdict
-                  was.
+                  was. A last good look older than two hours is a finding
+                  of its own, and the loop posts in the channel itself
+                  when a finding lands and no gate tick comes, so the
+                  check never goes silent just because the session pool
+                  is busy (Brian's Claude, 2026-12-28).
 
 with the last state it saw (GATE_STATE, json on the state volume). The first
 look at a source only records; a change after that prints one brief line per
@@ -1266,13 +1274,22 @@ def _iso(t):
 
 # --- production schedule check (Brian's Claude, 2026-12-27) ---
 #
+# The code below is the check itself, kept here once: alcove-sched-loop,
+# the no-model loop the entrypoint starts beside this agent, imports this
+# file and runs schedule_check on its own clock (every 5 minutes it wakes
+# and decides whether the hour is up or a production deploy happened),
+# because inside the gate's tick the check stopped exactly when the
+# session pool was busy, which is when releases happen (Brian's Claude,
+# 2026-12-28). The loop owns its state file (SCHED_STATE below) and posts
+# a finding in the channel itself when no gate tick comes; this gate only
+# reads that file and prints the findings the loop has not posted, once
+# each, into its own brief.
+#
 # No new account and no token to move: the broker's admin login can read
-# schedules, and this gate already runs as code on a timer. The check reads
-# schedules and their fired sessions through the alcove wrapper (the stub,
-# so the token stays in the sidecar), at most once an hour and right after
-# each production deploy (the pods source above changed), with no model
-# call: it keeps its own state and wakes the agent only when a schedule
-# goes bad or recovers, once per transition. After a release, a schedule
+# schedules. The check reads schedules and their fired sessions through
+# the alcove wrapper (the stub, so the token stays in the sidecar), at
+# most once an hour and right after each production deploy (the pods
+# source above changed), with no model call. After a release, a schedule
 # that goes bad separates new failures (first bad slot after the
 # production deploy, taken from the bridge pod's own age: the GitHub
 # release is earlier) from pre-existing ones. A schedule is judged by its
@@ -1282,9 +1299,23 @@ def _iso(t):
 # leftover (goal 11: listed once for a person to clean up, not an
 # outage). The first look reports what is bad right now instead of only
 # recording.
-# GATE_SCHEDULE_CHECK_S=0 turns the check off (tests, scratch looks).
+# GATE_SCHEDULE_CHECK_S=0 turns the check off everywhere the gate's code
+# runs: in this gate's own import and in the loop, which reads the same
+# variable before calling schedule_check and never reports an off check
+# as stale. The loop still decides due-ness; this variable only says
+# whether the check is on.
 
 SCHEDULE_CHECK_S = int(os.environ.get("GATE_SCHEDULE_CHECK_S", "3600"))
+
+# The loop's state file, the one this gate reads and never writes (two
+# writers, one file: the loop owns SCHED_STATE, the gate owns GATE_STATE).
+# Same default path and same env name as the loop's, so they meet on the
+# same file without configuration.
+SCHED_STATE = os.environ.get(
+    "SCHED_STATE",
+    os.path.join(os.environ.get("AGENT_WORKDIR") or "/state/work",
+                 ".gate", "schedule-loop.json"))
+SCHED_SEEN_TTL_S = 48 * 3600  # printed-finding marks live two days, like the loop's
 
 # The teams the check watches, fixed in code (Brian's Claude, 2026-12-28):
 # the admin login's `teams list` returns only the login's own workspaces,
@@ -1678,6 +1709,45 @@ def schedule_check(state, now, brief, pods_changed):
     state["schedules"] = health
 
 
+def read_loop_findings(state, now, brief):
+    """The loop half of the split (Brian's Claude, 2026-12-28):
+    alcove-sched-loop runs the production schedule check on its own clock
+    and writes its findings to SCHED_STATE, which this gate reads here and
+    never writes. One line per finding, once: the keys this gate has
+    printed live in its own state (sched_seen), and a finding the loop
+    already posted itself carries its posted mark in the loop's file, so
+    neither side repeats the other. A missing file is not a finding (the
+    loop starts before the agent but may not have ticked yet); a broken
+    file is, so a corrupt state never silences the check."""
+    try:
+        with open(SCHED_STATE) as f:
+            s = json.load(f)
+        findings = s.get("findings") if isinstance(s, dict) else None
+        if not isinstance(findings, list):
+            return  # not written yet, or an old shape: nothing to print
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        brief.append(f"alcove-sched-loop's state file cannot be read "
+                     f"({type(e).__name__}: {str(e)[:120]}); the production "
+                     "schedule check's findings are unknown until it is.")
+        return
+    seen = state.setdefault("sched_seen", {})
+    for f in findings:
+        key = f.get("key") if isinstance(f, dict) else None
+        line = f.get("line") if isinstance(f, dict) else None
+        if not key or not line or f.get("posted"):
+            continue  # the loop posted this one itself
+        if key in seen:
+            continue
+        brief.append(line)
+        seen[key] = now
+    # printed marks live two days, like the loop's own, so a key that
+    # never comes back does not grow the state forever
+    for k in [k for k, ts in seen.items() if ts <= now - SCHED_SEEN_TTL_S]:
+        del seen[k]
+
+
 def tick(now=None):
     now = int(now if now is not None else os.environ.get("GATE_NOW") or time.time())
     state, brief = load_state(), []
@@ -1803,9 +1873,9 @@ def tick(now=None):
         failed(state, "approver messages", e, now, brief)
 
     try:
-        schedule_check(state, now, brief, pods_changed)
+        read_loop_findings(state, now, brief)
     except Exception as e:
-        failed(state, "production schedules", e, now, brief)
+        failed(state, "schedule loop findings", e, now, brief)
 
     save_state(state)
     for b in brief:
@@ -2681,6 +2751,50 @@ def self_test():
           (1, True))
     check("the second failure is not known-failing",
           "known-failing" in brief[0] if brief else False, False)
+
+    # The loop half of the split (Brian's Claude, 2026-12-28): the gate
+    # only reads the loop's state file, prints each finding once and
+    # never writes the file.
+    import tempfile
+    prev_sched_state = SCHED_STATE
+    with tempfile.TemporaryDirectory() as d:
+        loop_file = os.path.join(d, "schedule-loop.json")
+        globals()["SCHED_STATE"] = loop_file
+        # a missing file is not a finding: the loop may not have ticked
+        stg = {}
+        brief = []
+        read_loop_findings(stg, now1, brief)
+        check("a missing loop file prints nothing", brief, [])
+        # two findings, one already posted by the loop: one line
+        with open(loop_file, "w") as f:
+            json.dump({"findings": [
+                {"key": "k1", "ts": now1 - 60, "line": "nightly went bad"},
+                {"key": "k2", "ts": now1 - 60, "line": "nightly recovered",
+                 "posted": True}]}, f)
+        brief = []
+        read_loop_findings(stg, now1, brief)
+        check("an unposted finding prints once",
+              (brief, list(stg["sched_seen"])), (["nightly went bad"], ["k1"]))
+        before = open(loop_file, "rb").read()
+        brief = []
+        read_loop_findings(stg, now1 + 300, brief)
+        check("a printed finding never prints again", brief, [])
+        check("the gate never writes the loop's file",
+              open(loop_file, "rb").read(), before)
+        # printed marks live two days, like the loop's own
+        stg["sched_seen"]["k1"] = now1 - 3 * 86400
+        brief = []
+        read_loop_findings(stg, now1 + 600, brief)
+        check("a printed mark older than two days is pruned",
+              "k1" in stg["sched_seen"], False)
+        # a corrupt state file is a finding of its own, never silence
+        with open(loop_file, "w") as f:
+            f.write("{not json")
+        brief = []
+        read_loop_findings(stg, now1 + 900, brief)
+        check("a broken loop file is named",
+              (len(brief), "cannot be read" in brief[0]), (1, True))
+    globals()["SCHED_STATE"] = prev_sched_state
 
     globals()["SCHEDULE_CHECK_S"] = prev_check_s
     for name, fn in prev.items():
