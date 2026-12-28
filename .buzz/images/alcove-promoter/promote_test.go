@@ -562,6 +562,34 @@ func TestSuiteGetsBaseURLNotHealthURL(t *testing.T) {
 	}
 }
 
+func TestDeployEpochSurvivesRestartBetweenStagingUpAndSuite(t *testing.T) {
+	// The deploy epoch is recorded the first time staging is seen up on a
+	// tag. A promoter restart between "staging up" and the suite must
+	// reuse it: a fresh now would move the epoch later, forgive the
+	// deploy's own slots, and point the crossing check at a run that
+	// never crossed the deploy.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	epoch := time.Unix(1798450000, 0).UTC()
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStagingUp, DeployedAt: epoch})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	// The restart: the promoter comes back from the same state file.
+	s.reload()
+	s.staging.set("0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.suite.DeployedAts) != 1 {
+		t.Fatal("suite never ran")
+	}
+	if !s.suite.DeployedAts[0].Equal(epoch) {
+		t.Fatalf("the suite must judge against the recorded epoch %v, got %v",
+			epoch, s.suite.DeployedAts[0])
+	}
+}
+
 func TestHeldReleaseDoesNotRerunSuiteEveryTick(t *testing.T) {
 	// A release waiting behind a hold must not hammer staging: the suite
 	// ran once for it and stays run.

@@ -54,6 +54,11 @@ type Promoter struct {
 	StatePath  string
 	Logf       func(format string, args ...any)
 
+	// ShakedownSuite overrides the suite the shakedown runs, for the
+	// tests; nil means the shakedown builds its own runner from the
+	// config.
+	ShakedownSuite Suite
+
 	// rehearsing is set by Rehearse: every write is printed instead of
 	// performed, and steps that need the write to have happened (an MR
 	// merging, a rollout landing) are assumed and said so in the log.
@@ -665,9 +670,22 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			p.setPhase(tag, PhaseStagingUp, "")
 		}
 		// The deploy this suite run judges slots against: the moment this
-		// release's version was seen healthy. A restart mid-release re-sees
-		// it immediately, so the epoch moves only later, never earlier.
-		deployedAt := time.Now()
+		// release's version was first seen healthy on staging. It is
+		// recorded in the state the first time staging is seen up on this
+		// tag and reused after a restart, so the epoch never moves later:
+		// a promoter restart between the deploy and the suite must not
+		// forgive the deploy's own slots to a run that never crossed the
+		// deploy.
+		deployedAt := p.State.Get(tag).DeployedAt
+		if deployedAt.IsZero() {
+			deployedAt = time.Now()
+			st := p.State.Get(tag)
+			st.DeployedAt = deployedAt
+			p.State.Set(tag, st)
+			if err := p.save(); err != nil {
+				return err
+			}
+		}
 		// --- the staging suite. Runs once per release; a restart before it
 		// passed runs it, a restart after does not. ---
 		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL), deployedAt)
@@ -691,13 +709,25 @@ func (p *Promoter) staging(rel Release, phase string) error {
 // so two passing releases in a row can be read off the statuses before the
 // flip to decide.
 func stagingGreenDescription(version, suiteOut string) string {
+	if line := reportLine(suiteOut); line != "" {
+		return "staging green on " + version + "; " + line
+	}
+	return "staging green on " + version
+}
+
+// reportLine returns the suite's REPORT summary line ("REPORT: staging-work
+// checks: N passed, N failed, N skipped"), or "" when the output carries
+// none. The shakedown reads its verdict from it: in report mode a failed
+// work check does not fail the suite's exit code, so the summary line is
+// the only place the result is written down.
+func reportLine(suiteOut string) string {
 	for _, line := range strings.Split(suiteOut, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "REPORT: staging-work checks: ") {
-			return "staging green on " + version + "; " + line
+			return line
 		}
 	}
-	return "staging green on " + version
+	return ""
 }
 
 func (p *Promoter) promoteProduction(rel Release) error {

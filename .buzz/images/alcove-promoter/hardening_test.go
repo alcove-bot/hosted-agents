@@ -435,3 +435,45 @@ func TestLoadEnvConfigSuiteFixtureKeys(t *testing.T) {
 		t.Fatalf("the internal part must refuse the fixture keys: %v", err)
 	}
 }
+
+// The shakedown key: one public number, refused in the internal part, and
+// a shakedown without the fixture settings it drives is a load error, not
+// a shakedown that quietly skips everything it set out to prove.
+func TestLoadEnvConfigShakedownSlots(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_shakedown_slots: 20\n"+
+		"suite_fixture_repo_url: https://github.com/alcove-ai/alcove\n"+
+		"suite_fixture_slot: 300\n"+
+		"suite_state_file: /var/lib/promoter/suite-state.json\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteShakedownSlots != 20 {
+		t.Fatalf("suite_shakedown_slots must parse, got %d", cfg.SuiteShakedownSlots)
+	}
+
+	// Without the fixture settings the shakedown could only ever skip.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_shakedown_slots: 20\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_fixture_repo_url") {
+		t.Fatalf("a shakedown without the fixture settings must not load: %v", err)
+	}
+
+	// A negative count is a load error too.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_shakedown_slots: -1\n"+
+		"suite_fixture_repo_url: https://github.com/alcove-ai/alcove\n"+
+		"suite_fixture_slot: 300\n"+
+		"suite_state_file: /var/lib/promoter/suite-state.json\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_shakedown_slots") {
+		t.Fatalf("a negative suite_shakedown_slots must not load: %v", err)
+	}
+
+	// The internal part refuses it like any other public key.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"suite_shakedown_slots: 20\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_shakedown_slots") {
+		t.Fatalf("the internal part must refuse the shakedown key: %v", err)
+	}
+}
