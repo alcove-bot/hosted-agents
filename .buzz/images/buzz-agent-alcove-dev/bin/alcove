@@ -36,9 +36,9 @@
 # their bare forms, and it allows only the read commands of each group.
 # Reading (workflows and runs list, export, agents list and
 # check-credentials, logs, status) stays open, and user management is open
-# (Brian, 2026-12-27, relayed by Brian's Claude, beside 3b66fbde): the five
-# `users` subcommands by name (list, create, delete, reset-password,
-# set-admin); a users subcommand added
+# (Brian, 2026-12-27, relayed by Brian's Claude, beside 3b66fbde): the six
+# `users` subcommands by name (list, create, inspect, delete,
+# reset-password, set-admin); a users subcommand added
 # tomorrow is refused until someone decides, and teams membership add and
 # remove stay refused: reading another team's schedules needs no
 # membership, an admin reaches a team through --team by ID instead.

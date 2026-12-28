@@ -1171,6 +1171,7 @@ class ForwardingTest(unittest.TestCase):
                 (["teams", "remove-member", "t", "u"], 2),
                 (["teams", "use", "t"], 2),
                 (["users", "list"], 0),
+                (["users", "inspect", "bob"], 0),
                 (["users", "create", "bob"], 0),
                 (["users", "delete", "bob", "--confirm"], 0),
                 (["users", "reset-password", "bob"], 0),
