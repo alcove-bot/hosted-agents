@@ -1924,8 +1924,8 @@ MANIFEST_ROUTES = [
     [r"^gh api repos/[^/]+/[^/]+/releases/latest$", "release_latest.json"],
     [r"^gh api repos/[^/]+/[^/]+/releases", "releases.json"],
     # The production schedule check reads through the alcove wrapper
-    # (Brian's Claude, 2026-12-27): teams, then each team's schedules and
-    # recent sessions.
+    # (Brian's Claude, 2026-12-27): the fixed team ids in the gate's code,
+    # then each team's schedules and recent sessions.
     [r"^alcove teams list", "alcove_teams.json"],
     [r"^alcove --team (\S+) schedules list", "alcove_schedules_{0}.json"],
     [r"^alcove --team (\S+) list --since", "alcove_sessions_{0}.json"],
@@ -1954,6 +1954,15 @@ MANIFEST_ROUTES = [
     [r"^oc-ro pulp-stage-rosa describe pod (\S+)", "pod_{0}.txt"],
     [r"^buzz messages get", "buzz_events.json"],
 ]
+
+# The schedule check's watched teams, the same fixed ids the gate holds in
+# code (Brian's Claude, 2026-12-28): the stub fixtures are named by them,
+# because the gate never enumerates `teams list`.
+SCHEDULE_TEAMS = (
+    ("Hosted Pulp", "e04ed342-b74a-4246-a90a-e03a02913a9e"),
+    ("Alcove Development", "d41f3249-f057-4812-9eea-8b675f4b9d77"),
+)
+HP_ID = SCHEDULE_TEAMS[0][1]
 
 APPROVER_HEX = {
     "brian": "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1",
@@ -2022,13 +2031,18 @@ class StubSource:
             os.chmod(path, 0o755)
         self.write("manifest.json", {"routes": MANIFEST_ROUTES})
         self.write("none.json", {})
-        # The gate's schedule check (Brian's Claude, 2026-12-27) reads
-        # through the alcove stub; with no teams it sees nothing and stays
-        # quiet. A test that wants schedules overwrites these.
+        # The gate's schedule check reads the fixed team ids in its code
+        # (Brian's Claude, 2026-12-28), never `teams list`, so the watched
+        # teams get their own default fixtures and the check stays quiet
+        # until a test overwrites them. alcove_teams.json stays for the
+        # JSON-mode route test below; the gate never asks for it.
         self.write("alcove_teams.json", {"teams": []})
-        # The leftover check's no-limit read: no completed run ever. A
-        # test wanting a once-good schedule overwrites this.
-        self.write("alcove_sessions_all_team-a.json", {"sessions": []})
+        for _, team_id in SCHEDULE_TEAMS:
+            self.write(f"alcove_schedules_{team_id}.json", {"schedules": []})
+            self.write(f"alcove_sessions_{team_id}.json", {"sessions": []})
+            # The leftover check's no-limit read: no completed run ever. A
+            # test wanting a once-good schedule overwrites this.
+            self.write(f"alcove_sessions_all_{team_id}.json", {"sessions": []})
         self.write("release_latest.json",
                    {"tag_name": "v0.63.11", "published_at": "2026-12-01T00:00:00Z"})
 
@@ -2375,7 +2389,10 @@ class AlcoveGateRunTest(unittest.TestCase):
         first look reports what is bad right now, a schedule going bad
         prints one line, the same bad state prints nothing, recovery prints
         one line, a once-good schedule that fails again is bad (not a
-        leftover), and a never-good schedule is named once as a leftover."""
+        leftover), and a never-good schedule is named once as a leftover.
+        The fixtures are named by the fixed team ids the gate watches
+        (2026-12-28), not by `teams list`: the nightly schedule lives on
+        Hosted Pulp."""
         # Quiet the goal-stall source; this test moves hours at a time and
         # only the schedule source is under test. The bridge pod is 30 days
         # old, so the production deploy time is far in the past and a new
@@ -2396,14 +2413,13 @@ class AlcoveGateRunTest(unittest.TestCase):
 
         def look(expect_quiet):
             self.t += 7200
-            self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+            self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
             return self.run_gate(stall=big_stall)
 
-        self.src.write("alcove_teams.json", {"teams": [{"name": "team-a"}]})
-        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+        self.src.write(f"alcove_schedules_{HP_ID}.json", {"schedules": [
             {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600}], "count": 1})
-        self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+        self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
 
         # First look: everything is good, so it records and prints nothing.
         self.assertEqual(self.run_gate(stall=big_stall), [])
@@ -2419,7 +2435,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                               if s["started_at"] < time.strftime(
                                   "%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_cut))]
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json", broken)
+        self.src.write(f"alcove_sessions_{HP_ID}.json", broken)
         lines = self.run_gate(stall=big_stall)
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
@@ -2427,12 +2443,12 @@ class AlcoveGateRunTest(unittest.TestCase):
 
         # The same bad state prints nothing.
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json", broken)
+        self.src.write(f"alcove_sessions_{HP_ID}.json", broken)
         self.assertEqual(self.run_gate(stall=big_stall), [])
 
         # Recovery prints once.
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json", sessions_from("completed"))
+        self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
         lines = self.run_gate(stall=big_stall)
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly recovered"), lines[0])
@@ -2440,24 +2456,24 @@ class AlcoveGateRunTest(unittest.TestCase):
         # Every entry failing after a good run is bad again, never a
         # leftover: leftover means no good run ever, in any entry.
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json", sessions_from("error"))
+        self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("error"))
         lines = self.run_gate(stall=big_stall)
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
         self.assertNotIn("leftover", lines[0], lines[0])
         # The same bad state prints nothing.
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json", sessions_from("error"))
+        self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("error"))
         self.assertEqual(self.run_gate(stall=big_stall), [])
 
         # A schedule that has never had a good run is a leftover, named
         # once.
-        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+        self.src.write(f"alcove_schedules_{HP_ID}.json", {"schedules": [
             {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600},
             {"name": "never-worked", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600}], "count": 2})
-        self.src.write("alcove_sessions_team-a.json",
+        self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "never-worked"))
         self.t += 7200
         lines = self.run_gate(stall=big_stall)
@@ -2466,7 +2482,7 @@ class AlcoveGateRunTest(unittest.TestCase):
             "Production schedule never-worked became an always-failing leftover"), lines[0])
         # The same leftover state prints nothing.
         self.t += 7200
-        self.src.write("alcove_sessions_team-a.json",
+        self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "never-worked"))
         self.assertEqual(self.run_gate(stall=big_stall), [])
 
@@ -2474,19 +2490,19 @@ class AlcoveGateRunTest(unittest.TestCase):
         # bad, not a leftover (review, 2026-12-28): the leftover check
         # reads the same team's sessions with no time limit, and a
         # completed run from a month ago says it once worked.
-        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+        self.src.write(f"alcove_schedules_{HP_ID}.json", {"schedules": [
             {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600},
             {"name": "never-worked", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600},
             {"name": "used-to-work", "cron": "*/5 * * * *", "enabled": True,
              "timeout": 600}], "count": 3})
-        self.src.write("alcove_sessions_all_team-a.json", {"sessions": [
+        self.src.write(f"alcove_sessions_all_{HP_ID}.json", {"sessions": [
             {"task_name": "used-to-work",
              "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                          time.gmtime(self.t - 30 * 86400)),
              "status": "completed"}]})
-        self.src.write("alcove_sessions_team-a.json",
+        self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "used-to-work"))
         self.t += 7200
         lines = self.run_gate(stall=big_stall)
