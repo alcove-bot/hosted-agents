@@ -73,14 +73,14 @@ spec:
         # v0.3.6 (tag built from the PR 312 merge commit 8e6d69b,
         # run 52275682832), registry digest. Pinned by digest, never
         # a tag. On top of v0.3.5, this build reads the suite fixture
-        # keys below: it runs a shakedown of its own while
-        # suite_shakedown_slots is set — two report-mode suite runs
-        # against the version staging already has, judging the fixture
-        # cron's slots, verdict posted as a commit status under
-        # alcove-promoter/shakedown — and release runs get no fixture
-        # settings, so the work checks keep their old behavior. v0.3.5
-        # refuses these keys and would crash-loop, so the keys and
-        # this digest swap travel in one change.
+        # keys below and ran the one-off shakedown while
+        # suite_shakedown_slots was set (green 2026-12-28: 23 slots
+        # verified on v0.63.25, verdict under
+        # alcove-promoter/shakedown on the tag commit). With the key
+        # removed, release runs get the fixture settings, so the
+        # schedule checks decide releases from the next release on.
+        # v0.3.5 refuses these keys and would crash-loop, so the keys
+        # and this digest swap travel in one change.
         # Rollback digest: f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773 (v0.3.5).
         image: ghcr.io/pulp/alcove-promoter@sha256:8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b
         imagePullPolicy: IfNotPresent
@@ -157,28 +157,28 @@ spec:
             # on it; decide makes a red check stop the release. Flipped
             # to decide after two green report passes (v0.63.15 and
             # v0.63.16). Rollback to the v0.3.5 image is not just the
-            # digest swap below: the suite_fixture_* and
-            # suite_shakedown_slots keys must be removed here too,
-            # because v0.3.5 refuses them and would crash-loop. Rolling
+            # digest swap below: the suite_fixture_* keys must be
+            # removed here too, because v0.3.5 refuses them and would
+            # crash-loop. Rolling
             # back further to v0.3.4 also drops suite_mode and returns
             # PROMOTER_INTERNAL to its earlier four-key version.
             suite_mode: decide
-            # The suite's schedule checks (PR 312): while
-            # suite_shakedown_slots is set the promoter runs the shakedown
-            # of its own — two report-mode suite runs against the version
-            # staging already has, judging the fixture cron's slots — and
-            # release runs get no fixture settings, so the work checks
-            # keep their old behavior. A green shakedown (20 slots judged,
-            # verdict posted as a commit status under
-            # alcove-promoter/shakedown) is followed by a pull request
-            # that removes suite_shakedown_slots and turns the real
-            # settings on for releases. suite_fixture_repo_ref is the
-            # staging-suite-fixture branch merged by alcove-ai/alcove PR
-            # 843: the fixture cron fires every 300 s with a 480 s
-            # timeout, and the judge window looks back an hour. These keys
-            # ride in the same pull request as the image pin that reads
-            # them; v0.3.5 refuses them and would crash-loop, so the
-            # digest swap below must land with this change.
+            # The suite's schedule checks (PR 312), on for release runs
+            # since the shakedown came back green (23 slots verified on
+            # v0.63.25, 0 failed, 0 skipped, 2026-12-28; verdict under
+            # alcove-promoter/shakedown on the tag commit). While
+            # suite_shakedown_slots was set, release runs got no fixture
+            # settings and the promoter ran the shakedown instead; with
+            # the key gone every release run judges the fixture cron's
+            # slots against staging from the next release on. The suite
+            # skips the schedule checks for a release whose deploy time
+            # it cannot know (ALCOVE_SUITE_DEPLOYED_AT), never for one it
+            # can. suite_fixture_repo_ref is the staging-suite-fixture
+            # branch merged by alcove-ai/alcove PR 843: the fixture cron
+            # fires every 300 s with a 480 s timeout, and the judge
+            # window looks back an hour. v0.3.5 refuses these keys and
+            # would crash-loop, so this config never rides a v0.3.5
+            # digest.
             suite_fixture_repo_url: https://github.com/alcove-ai/alcove
             suite_fixture_repo_ref: staging-suite-fixture
             suite_fixture_slot: 300
@@ -186,7 +186,6 @@ spec:
             suite_judge_window: 3600
             suite_state_file: /var/lib/promoter/suite-state.json
             suite_timeout: 45m
-            suite_shakedown_slots: 20
         resources:
           requests:
             cpu: 50m
