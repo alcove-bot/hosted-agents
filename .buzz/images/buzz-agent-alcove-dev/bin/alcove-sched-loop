@@ -39,12 +39,15 @@ State file (SCHED_STATE, default $AGENT_WORKDIR/.gate/schedule-loop.json):
   alcove-sched-loop --once          one pass (manual, scratch looks)
   alcove-sched-loop --post-line TXT the sidecar half: one buzz post
   SCHED_NOW=<unix>                  tests only: the current time
-  SCHED_LOOP_SELFTEST=1             run the pure tests and exit
+  SCHED_LOOP_SELFTEST=1             legacy: run the pure tests and exit;
+                                    argv flags always win over this
+                                    variable, and new callers use --selftest
   SCHED_STATE, SCHED_GATE_STATE     the two state files
   SCHED_GATE_BIN                    the gate script to import (tests)
   SCHED_BUZZ_BIN                    a fake buzz for tests
 """
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -98,7 +101,12 @@ def load_gate():
     SCHED_GATE_BIN where a test points elsewhere."""
     path = os.environ.get("SCHED_GATE_BIN") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "alcove-gate")
-    spec = importlib.util.spec_from_file_location("alcove_gate_loop", path)
+    # The gate script has no .py suffix, so spec_from_file_location
+    # without a loader returns None (spec.loader crashes on the first
+    # tick): name the loader the way the interpreter would pick it.
+    loader = importlib.machinery.SourceFileLoader("alcove_gate_loop", path)
+    spec = importlib.util.spec_from_file_location("alcove_gate_loop", path,
+                                                  loader=loader)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -310,12 +318,20 @@ def self_test():
 
     def run_pass(env, now):
         """One tick in a sub-environment: the module-level paths are read
-        from the environment at import, so run a fresh interpreter."""
+        from the environment at import, so run a fresh interpreter.
+        SCHED_LOOP_SELFTEST is dropped from the child's environment and
+        the child is started with --once (which main() honors over any
+        variable): the self test used to inherit the variable, so every
+        child ran the self test again and started its own child, a fork
+        bomb that ended two agent containers (Brian's Claude, 2026-12-28,
+        bench b2c49109). The timeout bounds the child even if that ever
+        regresses."""
         e = dict(os.environ, **{k: v for k, v in env.items()
                                 if k.isupper() and k != "BUZZ_LOG"})
+        e.pop("SCHED_LOOP_SELFTEST", None)
         e["SCHED_NOW"] = str(now)
         p = subprocess.run([sys.executable, os.path.abspath(__file__), "--once"],
-                           capture_output=True, text=True, env=e)
+                           capture_output=True, text=True, env=e, timeout=120)
         return p
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -360,6 +376,7 @@ def self_test():
         with open(os.path.join(d3, "buzz"), "w") as f:
             f.write("#!/bin/sh\necho \"$1\" >> " + env3["buzz_log"] + "\n")
         os.chmod(os.path.join(d3, "buzz"), 0o755)
+        open(env3["buzz_log"], "a").close()  # pass 3a wrote nothing; 3b must keep it empty
         p = run_pass(env3, now + INTERVAL_S)
         check("pass 3b exits 0", p.returncode, 0)
         posts3 = open(env3["buzz_log"]).read().splitlines()
@@ -389,18 +406,46 @@ def self_test():
         check("the gate's state is never written",
               open(env4["SCHED_GATE_STATE"], "rb").read(), before)
 
+        # 6. A pass started with the self test variable set in its
+        # environment makes exactly one pass and never recurses: the
+        # variable used to leak through run_pass, and main() honored it
+        # before --once, so each child re-ran the self test and forked
+        # its own children until the container died (bench b2c49109).
+        env6 = fresh(tmp)
+        e6 = dict(os.environ, **{k: v for k, v in env6.items()
+                                  if k.isupper() and k != "BUZZ_LOG"})
+        e6["SCHED_LOOP_SELFTEST"] = "1"  # deliberately not stripped here
+        e6["SCHED_NOW"] = str(now)
+        p6 = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--once"],
+            capture_output=True, text=True, env=e6, timeout=120)
+        check("pass 6 exits 0 with the variable set", p6.returncode, 0)
+        check("pass 6 made exactly one post",
+              len(open(env6["buzz_log"]).read().splitlines()), 1)
+        check("pass 6 wrote loop state, not self test output",
+              "self test: ok" in p6.stdout, False)
+
     print(f"alcove-sched-loop self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
 
 
 def main():
-    if os.environ.get("SCHED_LOOP_SELFTEST") == "1" or "--selftest" in sys.argv:
+    # Every argv flag wins over the environment variable on purpose: a
+    # child started with --once by the self test must run one pass even
+    # if the variable leaks into its environment. Before this ordering
+    # the variable came first, so the self test's own children re-ran the
+    # self test and fork-bombed the container (Brian's Claude,
+    # 2026-12-28, bench b2c49109). The variable stays only as a legacy
+    # entry point; new callers use --selftest.
+    if "--selftest" in sys.argv:
         return self_test()
     if len(sys.argv) > 2 and sys.argv[1] == "--post-line":
         # The sidecar half (broker-client forwarded): one buzz post.
         return 0 if post_line(sys.argv[2]) else 1
     if "--once" in sys.argv:
         return tick()
+    if os.environ.get("SCHED_LOOP_SELFTEST") == "1":
+        return self_test()
     loop()
     return 0
 

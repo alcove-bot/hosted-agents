@@ -2247,6 +2247,36 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return [l for l in p.stdout.splitlines() if l.strip()]
 
+    def run_loop(self):
+        """One alcove-sched-loop pass against the same stubbed source (the
+        loop half of the split, 2026-12-28): the loop runs the production
+        schedule check now, so the transitions arrive as its own posted
+        lines. The fake buzz logs what the loop posts; with no gate state
+        file the loop is the only deliverer. Returns the posted lines with
+        the delivery prefix stripped so assertions read the finding text."""
+        loop_bin = os.path.join(ALCOVE_BIN, "alcove-sched-loop")
+        buzz_log = os.path.join(self.src.dir, "buzz.log")
+        buzz = os.path.join(self.src.dir, "buzz")
+        with open(buzz, "w") as f:
+            f.write("#!/bin/sh\necho \"$1\" >> " + buzz_log + "\n")
+        os.chmod(buzz, 0o755)
+        env = self.src.env(SCHED_STATE=os.path.join(self.src.dir, "schedule-loop.json"),
+                           SCHED_GATE_BIN=self.gate,
+                           SCHED_GATE_STATE=self.state,
+                           SCHED_BUZZ_BIN=buzz, SCHED_NOW=str(self.t))
+        if os.path.exists(buzz_log):
+            os.remove(buzz_log)
+        p = subprocess.run(["python3", loop_bin, "--once"], capture_output=True,
+                           text=True, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        prefix = "alcove-sched-loop (no gate tick since the change): "
+        out = []
+        if os.path.exists(buzz_log):
+            for l in open(buzz_log).read().splitlines():
+                if l.strip():
+                    out.append(l[len(prefix):] if l.startswith(prefix) else l)
+        return out
+
     def step(self):
         self.t += 60
 
@@ -2478,11 +2508,10 @@ class AlcoveGateRunTest(unittest.TestCase):
         The fixtures are named by the fixed team ids the gate watches
         (2026-12-28), not by `teams list`: the nightly schedule lives on
         Hosted Pulp."""
-        # Quiet the goal-stall source; this test moves hours at a time and
-        # only the schedule source is under test. The bridge pod is 30 days
-        # old, so the production deploy time is far in the past and a new
-        # failure is marked new.
-        big_stall = 24 * 3600
+        # The loop runs the production schedule check on its own clock now
+        # (2026-12-28), so the test drives it with run_loop, one pass per
+        # look. The bridge pod is 30 days old, so the production deploy
+        # time is far in the past and a new failure is marked new.
         self.src.write_pods(("alcove-bridge-1", True), age="30d")
 
         def sessions_from(statuses, name="nightly"):
@@ -2499,7 +2528,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         def look(expect_quiet):
             self.t += 7200
             self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
-            return self.run_gate(stall=big_stall)
+            return self.run_loop()
 
         self.src.write(f"alcove_schedules_{HP_ID}.json", {"schedules": [
             {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
@@ -2507,7 +2536,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
 
         # First look: everything is good, so it records and prints nothing.
-        self.assertEqual(self.run_gate(stall=big_stall), [])
+        self.assertEqual(self.run_loop(), [])
         # An hour later, unchanged health prints nothing.
         self.assertEqual(look(None), [])
 
@@ -2521,7 +2550,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                   "%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_cut))]
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json", broken)
-        lines = self.run_gate(stall=big_stall)
+        lines = self.run_loop()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
         self.assertIn("new since the production deploy", lines[0])
@@ -2529,12 +2558,12 @@ class AlcoveGateRunTest(unittest.TestCase):
         # The same bad state prints nothing.
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json", broken)
-        self.assertEqual(self.run_gate(stall=big_stall), [])
+        self.assertEqual(self.run_loop(), [])
 
         # Recovery prints once.
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("completed"))
-        lines = self.run_gate(stall=big_stall)
+        lines = self.run_loop()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly recovered"), lines[0])
 
@@ -2542,14 +2571,14 @@ class AlcoveGateRunTest(unittest.TestCase):
         # leftover: leftover means no good run ever, in any entry.
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("error"))
-        lines = self.run_gate(stall=big_stall)
+        lines = self.run_loop()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Production schedule nightly went bad"), lines[0])
         self.assertNotIn("leftover", lines[0], lines[0])
         # The same bad state prints nothing.
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json", sessions_from("error"))
-        self.assertEqual(self.run_gate(stall=big_stall), [])
+        self.assertEqual(self.run_loop(), [])
 
         # A schedule that has never had a good run is a leftover, named
         # once.
@@ -2561,7 +2590,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "never-worked"))
         self.t += 7200
-        lines = self.run_gate(stall=big_stall)
+        lines = self.run_loop()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith(
             "Production schedule never-worked became an always-failing leftover"), lines[0])
@@ -2569,7 +2598,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.t += 7200
         self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "never-worked"))
-        self.assertEqual(self.run_gate(stall=big_stall), [])
+        self.assertEqual(self.run_loop(), [])
 
         # A schedule whose last good run is older than the 26 h window is
         # bad, not a leftover (review, 2026-12-28): the leftover check
@@ -2590,7 +2619,7 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write(f"alcove_sessions_{HP_ID}.json",
                        sessions_from("error", "used-to-work"))
         self.t += 7200
-        lines = self.run_gate(stall=big_stall)
+        lines = self.run_loop()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith(
             "Production schedule used-to-work went bad"), lines[0])
