@@ -26,7 +26,10 @@ agent_trace() {
     >> "$_AGENT_TRACE" 2>/dev/null || true
 }
 agent_trace "start pid=$$ ppid=$PPID slug=$AGENT_SLUG"
-agent_trace_exit() { agent_trace "exit rc=$? signalled=${signalled:-0}"; }
+agent_trace_exit() {
+  local rc=$?
+  agent_trace "exit slug=$AGENT_SLUG rc=$rc signalled=${signalled:-0}"
+}
 trap agent_trace_exit EXIT
 REPO_DIR=$STATE/definition
 DEF=$REPO_DIR/.buzz/agents/$AGENT_SLUG
