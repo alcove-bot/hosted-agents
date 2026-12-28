@@ -72,7 +72,13 @@ model call:
                   transition, and separates new failures from pre-existing
                   ones by the newest release's published time. Schedules
                   known to fail since before the check existed are
-                  reported once as known and again only when they change.
+                  reported once as known and again only when they change;
+                  known holds only for the first look, so a recovery and
+                  a second failure are news again. While a watched team
+                  is unreadable its schedules are carried over in the
+                  state, never reported gone, and a schedule that was
+                  there and is gone now is a finding whatever its verdict
+                  was.
 
 with the last state it saw (GATE_STATE, json on the state volume). The first
 look at a source only records; a change after that prints one brief line per
@@ -1291,9 +1297,10 @@ SCHEDULE_TEAMS = (
 )
 
 # Schedules failing since before this check existed (Brian's Claude,
-# 2026-12-28): each is reported once as known and again only when it
-# changes, so a person is told what is already broken without a repeat
-# alarm every hour.
+# 2026-12-28): each is reported once as known on the first look and then
+# only on change, so a person is told what is already broken without a
+# repeat alarm every hour. Known holds only for the first look: once a
+# schedule has been seen, a recovery and a second failure are news again.
 KNOWN_FAILING = {
     "Pulp Task Monitor": "failing all day before the schedule check existed",
     "Akamai Report": "failing before the schedule check existed",
@@ -1345,11 +1352,6 @@ def bridge_schedules():
 
 
 def bridge_sessions_all(team, name):
-    # The team arrives as its display name (the health entries carry
-    # names), but the CLI's --team wants the fixed id: a name the admin
-    # login's teams list does not show is exactly what cannot be read by
-    # name on this login (2026-12-28).
-    team = {n: i for n, i in SCHEDULE_TEAMS}.get(team, team)
     """One schedule name's completed runs with no time limit, for the
     leftover check: a schedule that worked for months and broke ten days
     ago is bad, not a leftover, and the 26 h window cannot see its last
@@ -1361,6 +1363,11 @@ def bridge_sessions_all(team, name):
     substrings, so task_name is compared exactly here. Only read for a
     name about to be called a leftover, so the cost is rare; a weekly
     schedule has the same problem at its first failure."""
+    # The team arrives as its display name (the health entries carry
+    # names), but the CLI's --team wants the fixed id: a name the admin
+    # login's teams list does not show is exactly what cannot be read by
+    # name on this login (2026-12-28).
+    team = {n: i for n, i in SCHEDULE_TEAMS}.get(team, team)
     sessions = alcove_json(["--team", team, "list", "--agent", name,
                             "--status", GOOD_SESSION_STATUS]).get("sessions") or []
     return [s for s in sessions
@@ -1608,10 +1615,14 @@ def schedule_check(state, now, brief, pods_changed):
     def report(name, h, first_look):
         v = h["verdict"]
         if v == "bad":
-            if name in KNOWN_FAILING:
+            if name in KNOWN_FAILING and first_look:
                 # Known to fail since before this check existed (Brian's
-                # Claude, 2026-12-28): said once as known, then only on
-                # change, so it is not re-alarmed every hour.
+                # Claude, 2026-12-28): said once as known on the first
+                # look, then only on change, so it is not re-alarmed
+                # every hour. Only the first look: a schedule that
+                # recovers and breaks again is news whatever its history
+                # (review, 2026-12-28), so the second failure carries the
+                # ordinary new/pre-existing age like any other.
                 age = f"known-failing: {KNOWN_FAILING[name]}"
             else:
                 age = ("new since the production deploy"
@@ -1651,10 +1662,19 @@ def schedule_check(state, now, brief, pods_changed):
             brief.append(f"Production schedule {name} recovered: every judged cron slot has a good run again.")
     # A schedule that was there last time and is gone now is a finding of
     # its own whatever its verdict was (Brian's Claude, 2026-12-28); say so
-    # once, with what it was.
-    for name in sorted(set(old) - set(health)):
-        brief.append(f"Production schedule {name} is gone (deleted or no "
-                     f"longer visible); it was {old[name].get('verdict')}.")
+    # once, with what it was. But while any watched team is unreadable,
+    # none is: one failed read must not look like every schedule of the
+    # team vanishing, nor make the next read report them all again as
+    # first looks, so the old entries are carried over in the state and
+    # judged again once the team reads (review, 2026-12-28).
+    gone = sorted(set(old) - set(health))
+    if unread:
+        for name in gone:
+            health[name] = old[name]
+    else:
+        for name in gone:
+            brief.append(f"Production schedule {name} is gone (deleted or no "
+                         f"longer visible); it was {old[name].get('verdict')}.")
     state["schedules"] = health
 
 
@@ -2535,8 +2555,6 @@ def self_test():
         if args[:2] == ["teams", "list"]:
             # Hosted Pulp missing, as the admin login's own list is
             return {"teams": [{"name": "Alcove Development"}]}
-        if args[:2] == ["--team", SCHEDULE_TEAMS[0][1]]:
-            raise RuntimeError("alcove schedules list: exit 1: boom")
         if args[2:4] == ["schedules", "list"]:
             return {"schedules": [sched_fixture("nightly", "*/5 * * * *")]}
         return {"sessions": []}
@@ -2546,8 +2564,22 @@ def self_test():
     globals()["alcove_json"] = prev_json_teams
     check("the schedule check never enumerates teams list",
           any(a[:2] == ["teams", "list"] for a in seen), False)
+    # The real case, not the team the list does show: Hosted Pulp is
+    # missing from the admin login's teams list and is still read fine.
     check("a team missing from teams list is still read",
-          [team for team, _, _ in got], [SCHEDULE_TEAMS[1][0]])
+          [team for team, _, _ in got], [name for name, _ in SCHEDULE_TEAMS])
+    check("both watched teams read", unread, [])
+
+    def fake_alcove_json_unread(args, timeout=120):
+        if args[:2] == ["--team", SCHEDULE_TEAMS[0][1]]:
+            raise RuntimeError("alcove schedules list: exit 1: boom")
+        if args[2:4] == ["schedules", "list"]:
+            return {"schedules": []}
+        return {"sessions": []}
+
+    globals()["alcove_json"] = fake_alcove_json_unread
+    got, unread = prev["bridge_schedules"]()
+    globals()["alcove_json"] = prev_json_teams
     check("an unreadable team is returned, never silence",
           (len(unread), unread[0][0]), (1, SCHEDULE_TEAMS[0][0]))
     check("an unreadable team's error is kept",
@@ -2571,6 +2603,44 @@ def self_test():
           (len(brief), "reads team Hosted Pulp again" in brief[0] if brief else False),
           (1, True))
 
+    # One failed read must not look like every schedule vanishing
+    # (review, 2026-12-28): while a watched team is unreadable, no
+    # schedule is reported gone and its old entry is carried over in the
+    # state, so the next read is not a wall of first looks. Three looks:
+    # read, unreadable, read again. Expected lines: nothing, "cannot read
+    # team", "reads team again", and nothing about schedules.
+    st9 = {"prod_deploy": 0}
+    sched_g = sched_fixture("nightly", "*/5 * * * *", created=now1 - 3600)
+
+    def hp_good(t):
+        return ([("Hosted Pulp", [sched_g],
+                  [sess("nightly", f + 60, "completed")
+                   for f in cron_fires("*/5 * * * *", now1 - 3600, t)])], [])
+
+    def schedule_lines(lines):
+        return [l for l in lines
+                if "schedule" in l and "schedule check" not in l]
+
+    globals()["bridge_schedules"] = lambda: hp_good(now1)
+    brief = []
+    schedule_check(st9, now1, brief, pods_changed=False)
+    check("a good schedule on the first look prints nothing",
+          (brief, st9["schedules"]["nightly"]["verdict"]), ([], "good"))
+    globals()["bridge_schedules"] = lambda: ([], [("Hosted Pulp", "exit 1: boom")])
+    brief = []
+    schedule_check(st9, now1 + 3600, brief, pods_changed=False)
+    check("an unreadable team says only that, nothing about schedules",
+          (len(brief), "cannot read team Hosted Pulp" in brief[0],
+           schedule_lines(brief)), (1, True, []))
+    check("an unreadable team keeps its schedules in the state",
+          st9["schedules"].get("nightly", {}).get("verdict"), "good")
+    globals()["bridge_schedules"] = lambda: hp_good(now1 + 7200)
+    brief = []
+    schedule_check(st9, now1 + 7200, brief, pods_changed=False)
+    check("a team that reads again says only that, nothing about schedules",
+          (len(brief), "reads team Hosted Pulp again" in brief[0],
+           schedule_lines(brief)), (1, True, []))
+
     # A schedule known to fail since before the check existed is reported
     # once as known and again only when it changes (Brian's Claude,
     # 2026-12-28), so it is not re-alarmed every hour.
@@ -2589,6 +2659,28 @@ def self_test():
     brief = []
     schedule_check(st8, now1 + 1800, brief, pods_changed=False)
     check("a known-failing schedule prints nothing while unchanged", brief, [])
+
+    # Known holds only for the first look (review, 2026-12-28): a
+    # recovery and a second failure are news again, with the ordinary age.
+    def kteam(t, status):
+        return ([("team-a", [sched_k],
+                  [sess("Pulp Task Monitor", f + 60, status)
+                   for f in cron_fires("*/5 * * * *", t - 3600, t)])], [])
+
+    globals()["bridge_schedules"] = lambda: kteam(now1 + 3600, "completed")
+    brief = []
+    schedule_check(st8, now1 + 3600, brief, pods_changed=False)
+    check("a known-failing schedule that recovers is named once",
+          (len(brief), "Pulp Task Monitor recovered" in brief[0] if brief else False),
+          (1, True))
+    globals()["bridge_schedules"] = lambda: kteam(now1 + 7200, "error")
+    brief = []
+    schedule_check(st8, now1 + 7200, brief, pods_changed=False)
+    check("a recovered schedule that fails again is news",
+          (len(brief), "Pulp Task Monitor went bad" in brief[0] if brief else False),
+          (1, True))
+    check("the second failure is not known-failing",
+          "known-failing" in brief[0] if brief else False, False)
 
     globals()["SCHEDULE_CHECK_S"] = prev_check_s
     for name, fn in prev.items():
