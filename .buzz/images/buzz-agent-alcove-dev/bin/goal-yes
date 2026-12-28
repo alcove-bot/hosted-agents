@@ -67,6 +67,12 @@ import subprocess
 import sys
 import time
 
+# Inside an agent session the buzz CLI defaults to an output format that
+# drops each event's sig and folds its reply tags, so fetch_buzz_event
+# cannot verify anything and every buzz yes is refused (Brian's Claude,
+# 2026-12-28). Force the raw json format the verification reads.
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"
+
 REPO = "alcove-ai/alcove-goals"
 BENCH = "4e4a3cef-bca1-4324-8073-b9b28bc3d194"
 TRIGGER_EXACT = ("needs-planning", "ready-for-dev", "ready-for-sdlc-v2")

@@ -138,6 +138,11 @@ import subprocess
 import sys
 import time
 
+# Same as goal-yes: the agent-session buzz output format drops each event's
+# sig, and this reads the channel in two places (_verify_yes checks a record's
+# linked buzz yes; buzz_approver_posts reads approver posts). Force json.
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"
+
 REPO = "alcove-ai/alcove"
 # Goals live in their own repo (staff afd3fdf5, 2026-12-23): every open
 # issue there is a goal, and Alcove's workflows do not listen to it.
