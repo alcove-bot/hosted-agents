@@ -64,7 +64,7 @@ spec:
       # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6097a2808881a710f4396ef0186b4f61b0906f49218faa8f65f1fe8ca1b69309  # v0.1.17, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:057f2cd66281473497c151bced2a3732ddf14fce71e91baf4ceeca649b6d9634  # v0.1.19, registry digest
         imagePullPolicy: IfNotPresent
         restartPolicy: Always
         command:
@@ -156,7 +156,7 @@ spec:
         # one restart, once merged).
         # Rollback digest:
         # 0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf (v0.1.16).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6097a2808881a710f4396ef0186b4f61b0906f49218faa8f65f1fe8ca1b69309  # v0.1.17, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:057f2cd66281473497c151bced2a3732ddf14fce71e91baf4ceeca649b6d9634  # v0.1.19, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -167,7 +167,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.17
+          value: v0.1.19
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -243,6 +243,15 @@ spec:
         # stop, so a restart does not wait on a session idle for hours.
         - name: BUZZ_ACP_IDLE_SESSION_TTL
           value: '14400'
+        # Goal tasks on: with GATE_GOAL_TASKS set the gate starts approved
+        # goals through the task runner (buzz-acp run --task) with the claim
+        # as the lease, per goal 4's plan (issue 4 step 6). The cap of two
+        # is the plan's two-goal shape; parallelism for ordinary wakes
+        # stays 1. With the switch unset no tick ever starts a task.
+        - name: GATE_GOAL_TASKS
+          value: '1'
+        - name: GATE_GOAL_TASK_CAP
+          value: '2'
         lifecycle:
           preStop:
             exec:
