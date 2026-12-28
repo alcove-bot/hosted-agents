@@ -1277,10 +1277,14 @@ GOOD_SESSION_STATUS = "completed"
 def alcove_json(args, timeout=120):
     """Run the alcove CLI through the broker stub with JSON output. The
     stub is the agent's normal path: the token stays in the sidecar and
-    never reaches this process."""
-    env = dict(os.environ, ALCOVE_OUTPUT="json")
-    p = subprocess.run(["alcove", *args], capture_output=True, text=True,
-                       timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    never reaches this process. JSON mode is asked for as the --output
+    flag, never the ALCOVE_OUTPUT env var: the stub forwards argv and
+    stdin to the sidecar, not this process's environment, so the env var
+    never reaches the CLI and the calls come back as tables (the
+    JSONDecodeError the gate hit on production schedules, 2026-12-28)."""
+    p = subprocess.run(["alcove", "--output", "json", *args],
+                       capture_output=True, text=True,
+                       timeout=timeout, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         raise RuntimeError(f"alcove {' '.join(args[:3])}: exit {p.returncode}: "
                            f"{p.stderr.strip()[:160]}")
