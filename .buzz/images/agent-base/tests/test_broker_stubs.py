@@ -1819,12 +1819,44 @@ class ForwardingTest(unittest.TestCase):
 # maps a regex over the joined command line to a JSON fixture file (list
 # fixtures are page-sliced like the GitHub API; the buzz stub honors --since).
 # A route with a "record" option appends the command line to a log instead.
+#
+# The fake alcove behaves like the real CLI (Brian's Claude, 2026-12-28): it
+# prints a table unless --output json is among its arguments, and the
+# environment never reaches it, because the broker stub forwards argv and
+# stdin only. A caller that asks for JSON by setting ALCOVE_OUTPUT gets the
+# table back and its json.loads fails, which is the bug that got past both
+# of us in #283.
 
 ROUTER = '''#!/usr/bin/env python3
 import json, os, re, sys
 data = os.environ["STUB_DATA"]
 name = os.path.basename(sys.argv[0])
-joined = name + " " + " ".join(sys.argv[1:])
+args = sys.argv[1:]
+if name == "alcove":
+    # Parse a global --output flag wherever it sits in the line, the way
+    # the real CLI does, and strip it before route matching.
+    out_json = False
+    stripped = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--output" and i + 1 < len(args) and args[i + 1] == "json":
+            out_json = True
+            i += 2
+            continue
+        if args[i] == "--output=json":
+            out_json = True
+            i += 1
+            continue
+        stripped.append(args[i])
+        i += 1
+    if not out_json:
+        # Table output, the real CLI's default: not JSON, so a caller
+        # counting on the environment for JSON mode fails to parse it.
+        print("NAME   STATUS")
+        print("no --output json: table output")
+        sys.exit(0)
+    args = stripped
+joined = name + " " + " ".join(args)
 with open(os.path.join(data, "manifest.json")) as f:
     manifest = json.load(f)
 for route in manifest["routes"]:
@@ -2308,6 +2340,35 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.step()
         self.src.write("statuses_" + "d" * 40 + ".json", wake)
         self.assertEqual(self.run_gate(), [])
+
+    def test_alcove_stub_json_needs_the_flag_not_the_environment(self):
+        """The #283 bug (Brian's Claude, 2026-12-28): the gate used to ask
+        for JSON by setting ALCOVE_OUTPUT in the environment, but the
+        broker stub forwards argv and stdin only, so the env var never
+        reached the CLI and every call came back as a table. The fake
+        alcove behaves like the real one: JSON only with --output json in
+        the arguments, a table otherwise, environment ignored."""
+        self.src.write("alcove_teams.json", {"teams": [{"name": "team-a"}]})
+
+        def call(*args, **envextra):
+            p = subprocess.run(["python3", os.path.join(self.src.dir, "alcove"), *args],
+                               capture_output=True, text=True,
+                               env=self.src.env(**envextra))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+
+        # --output json in the arguments: JSON, parseable.
+        out = call("--output", "json", "teams", "list")
+        doc = json.loads(out)
+        self.assertEqual(doc["teams"][0]["name"], "team-a")
+
+        # The environment alone is not JSON mode: the same call with
+        # ALCOVE_OUTPUT=json and no flag gets the table back and cannot
+        # be parsed, which is exactly how the bug looked in production.
+        out = call("teams", "list", ALCOVE_OUTPUT="json")
+        self.assertIn("table output", out)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(out)
 
     def test_schedule_health_wakes_once_per_transition(self):
         """The production schedule check (Brian's Claude, 2026-12-27): the
