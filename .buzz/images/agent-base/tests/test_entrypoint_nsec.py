@@ -121,6 +121,27 @@ class NsecTest(unittest.TestCase):
         self.wait_for_nseen(self.start({"BUZZ_PRIVATE_KEY": "nsec-from-env"}),
                             "nsec-from-file")
 
+    def test_start_and_exit_trace_lines(self):
+        """The start/exit trace (bench b2c49109, 2026-12-28): one line at
+        every start and every exit, on the state volume, so a container
+        that dies without one is visible as a missing exit line. A normal
+        TERM stop leaves start + exit rc=0 signalled=1 with the hostname
+        in both lines."""
+        with open(os.path.join(self.w_path, "sec", "nsec"), "w") as f:
+            f.write("nsec-from-file")
+        self.wait_for_nseen(self.start({}), "nsec-from-file")
+        trace = os.path.join(self.w_path, "state", "restart",
+                             "entrypoint-trace.log")
+        with open(trace) as f:
+            lines = [l for l in f.read().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 2, lines)
+        for l in lines:
+            self.assertIn("host=", l, l)
+            self.assertIn("slug=t", l, l)
+        self.assertTrue(lines[0].startswith("20"), lines[0])
+        self.assertIn(" start pid=", lines[0], lines[0])
+        self.assertIn(" exit rc=0 signalled=1", lines[1], lines[1])
+
     def test_no_nsec_anywhere_refuses_to_start(self):
         proc = self.start({})
         out, _ = proc.communicate(timeout=60)

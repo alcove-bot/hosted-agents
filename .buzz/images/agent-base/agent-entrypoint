@@ -10,6 +10,24 @@ export STATE=${AGENT_STATE_DIR:-/state}
 export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-$STATE/claude}
 export AGENT_WORKDIR=${AGENT_WORKDIR:-$STATE/work}
 export HOME=${HOME:-/home/agent}
+# Start/exit trace (Brian's Claude, 2026-12-28, bench b2c49109): an agent
+# container ended twice in one morning with no trace on the state volume,
+# and the exit code and reason died with the pod log. One line here at
+# every start, one at every exit this entrypoint can see, so the next
+# restart explains itself: rc is the shell's exit status (buzz-acp's on
+# the natural path), signalled says whether the pod's stop path ran. A
+# SIGKILL leaves no exit line, and that missing line is itself the
+# finding. Non-fatal by design: a failed write never blocks boot or stop.
+_AGENT_TRACE="$STATE/restart/entrypoint-trace.log"
+agent_trace() {
+  mkdir -p "$(dirname "$_AGENT_TRACE")" 2>/dev/null
+  printf '%s host=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(cat /etc/hostname 2>/dev/null || echo unknown)" "$*" \
+    >> "$_AGENT_TRACE" 2>/dev/null || true
+}
+agent_trace "start pid=$$ ppid=$PPID slug=$AGENT_SLUG"
+agent_trace_exit() { agent_trace "exit rc=$? signalled=${signalled:-0}"; }
+trap agent_trace_exit EXIT
 REPO_DIR=$STATE/definition
 DEF=$REPO_DIR/.buzz/agents/$AGENT_SLUG
 
