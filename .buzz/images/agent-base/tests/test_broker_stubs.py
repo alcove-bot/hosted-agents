@@ -1897,9 +1897,15 @@ MANIFEST_ROUTES = [
     [r"^alcove teams list", "alcove_teams.json"],
     [r"^alcove --team (\S+) schedules list", "alcove_schedules_{0}.json"],
     [r"^alcove --team (\S+) list --since", "alcove_sessions_{0}.json"],
-    # The leftover check reads with no time limit (review, 2026-12-28): a
-    # schedule that worked for months and broke is bad, not a leftover.
-    [r"^alcove --team (\S+) list$", "alcove_sessions_all_{0}.json"],
+    # The leftover check reads one schedule's completed runs with no
+    # time limit (review, 2026-12-28): `alcove list` without --since
+    # returns only the newest 50 sessions, because the CLI follows pages
+    # only with --since, so the gate asks for the agent filter and the
+    # completed status. The route matches only that exact call, so the
+    # stub test fails if the gate ever drops the two filters; a schedule
+    # that worked for months and broke is bad, not a leftover.
+    [r"^alcove --team (\S+) list --agent (\S+) --status completed$",
+     "alcove_sessions_all_{0}.json"],
     # The wake source resolves a release tag to its commit (target_commitish
     # is only the text "main"), then reads the statuses on that commit.
     [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],

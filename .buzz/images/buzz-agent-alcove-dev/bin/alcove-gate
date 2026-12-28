@@ -1308,14 +1308,23 @@ def bridge_schedules():
     return out
 
 
-def bridge_sessions_all(team):
-    """One team's sessions with no time limit, for the leftover check: a
-    schedule that worked for months and broke ten days ago is bad, not a
-    leftover, and the 26 h window cannot see its last good run (review,
-    2026-12-28). Only read for a name about to be called a leftover, so
-    the cost is rare; a weekly schedule has the same problem at its
-    first failure."""
-    return alcove_json(["--team", team, "list"]).get("sessions") or []
+def bridge_sessions_all(team, name):
+    """One schedule name's completed runs with no time limit, for the
+    leftover check: a schedule that worked for months and broke ten days
+    ago is bad, not a leftover, and the 26 h window cannot see its last
+    good run (review, 2026-12-28). `alcove list` without --since returns
+    only the newest 50 sessions, because the CLI follows pages only with
+    --since, so this asks for exactly what it needs (review,
+    2026-12-28): the agent filter narrows the result to this schedule
+    and --status completed to its good runs. The agent filter matches
+    substrings, so task_name is compared exactly here. Only read for a
+    name about to be called a leftover, so the cost is rare; a weekly
+    schedule has the same problem at its first failure."""
+    sessions = alcove_json(["--team", team, "list", "--agent", name,
+                            "--status", GOOD_SESSION_STATUS]).get("sessions") or []
+    return [s for s in sessions
+            if str(s.get("task_name") or "") == name
+            and str(s.get("status") or "") == GOOD_SESSION_STATUS]
 
 
 def parse_age(s):
@@ -1521,15 +1530,14 @@ def schedule_check(state, now, brief, pods_changed):
     # A leftover verdict is only real when no good run of that name
     # exists anywhere, with no time limit: the 26 h window cannot see a
     # schedule that worked for months and broke (review, 2026-12-28).
+    # One exact hit is enough to say it worked once.
     for name, h in health.items():
         if h["verdict"] != "leftover" or h.get("ever_good"):
             continue
         for team, scheds, _ in teams:
             if not any(str(s.get("name") or "") == name for s in scheds):
                 continue
-            if any(str(s.get("task_name") or "") == name and
-                   str(s.get("status") or "") == GOOD_SESSION_STATUS
-                   for s in bridge_sessions_all(team)):
+            if bridge_sessions_all(team, name):
                 # It worked once and broke: an outage, not a leftover.
                 h["verdict"] = "bad"
                 h["ever_good"] = True
@@ -2303,7 +2311,7 @@ def self_test():
     brief = []
     prev_check_s = SCHEDULE_CHECK_S
     globals()["SCHEDULE_CHECK_S"] = 60  # the self test walks in minutes
-    globals()["bridge_sessions_all"] = lambda team: []  # nothing good ever
+    globals()["bridge_sessions_all"] = lambda team, name: []  # nothing good ever
     sched5 = sched_fixture("nightly", "*/5 * * * *")
 
     def bridge_with(sessions, teams=(("team-a", []),)):
@@ -2408,8 +2416,8 @@ def self_test():
     # problem at its first failure.
     st4 = {"prod_deploy": 0}
     brief = []
-    globals()["bridge_sessions_all"] = lambda team: [
-        sess("nightly", t - 30 * 86400, "completed")]
+    globals()["bridge_sessions_all"] = lambda team, name: [
+        sess(name, t - 30 * 86400, "completed")]
     globals()["bridge_schedules"] = bridge_with(
         [sess("nightly", f + 60, "error")
          for f in cron_fires("*/5 * * * *", now1 - 26 * 3600, now1)])
@@ -2418,7 +2426,7 @@ def self_test():
           st4["schedules"]["nightly"]["verdict"], "bad")
     check("the bad line says what its runs ended as",
           "runs ending error" in brief[0] if brief else False, True)
-    globals()["bridge_sessions_all"] = lambda team: []
+    globals()["bridge_sessions_all"] = lambda team, name: []
 
     # A schedule that disappears while bad says so once.
     globals()["bridge_schedules"] = lambda: []
@@ -2431,8 +2439,34 @@ def self_test():
     globals()["SCHEDULE_CHECK_S"] = prev_check_s
     for name, fn in prev.items():
         globals()[name] = fn
-    for name, fn in prev.items():
-        globals()[name] = fn
+
+    # The leftover lookup asks the CLI for exactly what it needs (review,
+    # 2026-12-28): `alcove list` without --since returns only the newest
+    # 50 sessions, because the CLI follows pages only with --since, so a
+    # months-old last good run would stay invisible and its schedule
+    # would still be called a leftover. The call must carry the team, the
+    # agent filter and the completed status, and the agent filter matches
+    # substrings, so the exact task_name is compared here: one exact hit
+    # is enough, a substring cousin is not.
+    seen = []
+    prev_json = alcove_json
+
+    def fake_alcove_json(args, timeout=120):
+        seen.append(list(args))
+        return {"sessions": [sess("nightly-report", t - 30 * 86400, "completed"),
+                             sess("nightly", t - 40 * 86400, "completed")]}
+    globals()["alcove_json"] = fake_alcove_json
+    hits = bridge_sessions_all("team-a", "nightly")
+    globals()["alcove_json"] = prev_json
+    pairs = list(zip(seen[0], seen[0][1:]))
+    check("the leftover lookup asks within the team",
+          ("--team", "team-a") in pairs, True)
+    check("the leftover lookup filters by agent",
+          ("--agent", "nightly") in pairs, True)
+    check("the leftover lookup filters by status",
+          ("--status", "completed") in pairs, True)
+    check("only the exact task_name is a hit",
+          [s["task_name"] for s in hits], ["nightly"])
 
     print(f"alcove-gate self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
