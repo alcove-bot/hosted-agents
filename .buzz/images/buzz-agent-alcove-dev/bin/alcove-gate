@@ -1299,8 +1299,11 @@ def _iso(t):
 # leftover (goal 11: listed once for a person to clean up, not an
 # outage). The first look reports what is bad right now instead of only
 # recording.
-# GATE_SCHEDULE_CHECK_S=0 turns the check off where this file is imported
-# (tests, scratch looks): the loop decides due-ness itself around it.
+# GATE_SCHEDULE_CHECK_S=0 turns the check off everywhere the gate's code
+# runs: in this gate's own import and in the loop, which reads the same
+# variable before calling schedule_check and never reports an off check
+# as stale. The loop still decides due-ness; this variable only says
+# whether the check is on.
 
 SCHEDULE_CHECK_S = int(os.environ.get("GATE_SCHEDULE_CHECK_S", "3600"))
 

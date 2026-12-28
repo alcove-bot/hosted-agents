@@ -43,6 +43,10 @@ State file (SCHED_STATE, default $AGENT_WORKDIR/.gate/schedule-loop.json):
                                     argv flags always win over this
                                     variable, and new callers use --selftest
   SCHED_STATE, SCHED_GATE_STATE     the two state files
+  GATE_SCHEDULE_CHECK_S=0           the check's off switch, honored here
+                                    too (the gate module's documented
+                                    variable), not only in the gate;
+                                    an off check is never stale-reported
   SCHED_GATE_BIN                    the gate script to import (tests)
   SCHED_BUZZ_BIN                    a fake buzz for tests
 """
@@ -142,12 +146,14 @@ def post_line(line):
     test."""
     fake = os.environ.get("SCHED_BUZZ_BIN")
     if fake:
-        p = subprocess.run([fake, line], capture_output=True, text=True)
+        p = subprocess.run([fake, line], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
         return p.returncode == 0
     if not os.environ.get("BROKER_MODE"):
         p = subprocess.run(["broker-client", "alcove-sched-loop",
                             "--post-line", line],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
         return p.returncode == 0
     # The sidecar half: the Secret reaches the environment of one buzz
     # call and is never printed.
@@ -160,7 +166,7 @@ def post_line(line):
     env["BUZZ_RELAY_URL"] = RELAY
     p = subprocess.run(["buzz", "messages", "send", "--channel", BENCH,
                         "--content", line], capture_output=True, text=True,
-                       env=env, timeout=60)
+                       env=env, timeout=60, stdin=subprocess.DEVNULL)
     return p.returncode == 0
 
 
@@ -201,9 +207,15 @@ def tick(now=None):
             st["prod_deploy"] = now - bridge_age
     except Exception as e:
         log(f"production pods read failed: {type(e).__name__}: {str(e)[:160]}")
-    due = CHECK_S <= 0 or pods_changed or \
+    # One off switch for the whole check (cos-rh review of PR 326):
+    # GATE_SCHEDULE_CHECK_S=0, the variable the gate's code documents,
+    # stops the check here too, and an off check is never reported as
+    # stale. The gate module read the variable at import; a fake gate in
+    # the self test may not define it, and then the check is on.
+    off = CHECK_S <= 0 or int(getattr(gate, "SCHEDULE_CHECK_S", 3600)) <= 0
+    due = pods_changed or \
         now - int(st.get("schedule_check_last") or 0) >= CHECK_S
-    if due and CHECK_S > 0:
+    if due and not off:
         gate.schedule_check(st, now, brief, pods_changed)
         st["schedule_check_last"] = now
         st["last_good_look"] = now
@@ -212,7 +224,7 @@ def tick(now=None):
     # own, once per transition into stale, the same delivery rules as any
     # other finding: the loop posts it when no gate tick comes.
     lgl = int(st.get("last_good_look") or 0)
-    if lgl and now - lgl > STALE_S and not st.get("stale_reported"):
+    if not off and lgl and now - lgl > STALE_S and not st.get("stale_reported"):
         brief.append(stale_line(now, lgl))
         st["stale_reported"] = True
     elif lgl and now - lgl <= STALE_S:
@@ -424,6 +436,27 @@ def self_test():
               len(open(env6["buzz_log"]).read().splitlines()), 1)
         check("pass 6 wrote loop state, not self test output",
               "self test: ok" in p6.stdout, False)
+
+        # 7. The gate's documented off switch is honored here too
+        # (cos-rh review of PR 326): a gate module that read
+        # GATE_SCHEDULE_CHECK_S=0 turns the check off, so a due pass
+        # neither runs it nor reports the seeded stale look.
+        env7 = fresh(tmp)
+        open(env7["buzz_log"], "a").close()  # exists even with no post
+        with open(env7["gate_bin"], "a") as f:
+            f.write("SCHEDULE_CHECK_S = 0\n")
+        with open(env7["SCHED_STATE"], "w") as f:
+            json.dump({"last_good_look": now - 3 * 3600,
+                       "schedule_check_last": now - 2 * CHECK_S}, f)
+        p = run_pass(env7, now)
+        check("pass 7 exits 0", p.returncode, 0)
+        st7 = json.load(open(env7["SCHED_STATE"]))
+        check("the off switch stops the check",
+              st7.get("schedules"), None)
+        check("the off switch keeps the look time",
+              st7.get("last_good_look"), now - 3 * 3600)
+        check("an off check is never stale-reported",
+              open(env7["buzz_log"]).read().splitlines(), [])
 
     print(f"alcove-sched-loop self test: {'ok' if ok else 'FAILURES'}")
     return 0 if ok else 1
