@@ -1015,12 +1015,18 @@ def pods():
     structured -o (pod-template output carries raw Environment values), so
     the names come from the plain table and each watched pod is described:
     describe is the path whose Environment values are redacted on the way
-    out."""
+    out. The bridge pod's AGE also comes back, so the production deploy
+    time of the running image is known (now minus that age)."""
     names = []
+    bridge_age = None
     for line in run(["oc-ro", "pulp-stage-rosa", "get", "pods", "--no-headers"]).splitlines():
         cols = line.split()
         if cols and WATCH_PODS.search(cols[0]):
             names.append(cols[0])
+            if "bridge" in cols[0].lower() and len(cols) >= 5:
+                a = parse_age(cols[-1])
+                if a is not None and (bridge_age is None or a < bridge_age):
+                    bridge_age = a
     image_re = re.compile(r"^    Image:\s+(\S+)")
     ready_re = re.compile(r"^    Ready:\s+(\S+)")
     out = []
@@ -1034,7 +1040,7 @@ def pods():
             m = ready_re.match(line)
             if m:
                 out.append([image or "", m.group(1) == "True"])
-    return sorted(out)
+    return sorted(out), bridge_age
 
 
 def buzz_approver_posts(since):
@@ -1236,7 +1242,9 @@ def _iso(t):
     if not t:
         return 0
     try:
-        return calendar.timegm(time.strptime(t, "%Y-%m-%dT%H:%M:%SZ"))
+        # the first 19 characters skip fractional seconds and any zone
+        # suffix: the Bridge's timestamps are GMT
+        return calendar.timegm(time.strptime(str(t)[:19], "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return 0
 
@@ -1250,11 +1258,14 @@ def _iso(t):
 # each production deploy (the pods source above changed), with no model
 # call: it keeps its own state and wakes the agent only when a schedule
 # goes bad or recovers, once per transition. After a release, a schedule
-# that goes bad separates new failures (first bad slot after the newest
-# release) from pre-existing ones (Brian's Claude, 2026-12-27: the script
-# reads the last production release time itself). A schedule whose every
-# judged slot has entries and none good is an always-failing leftover
-# (goal 11: listed once for a person to clean up, not an outage).
+# that goes bad separates new failures (first bad slot after the
+# production deploy, taken from the bridge pod's own age: the GitHub
+# release is earlier) from pre-existing ones. A schedule is judged by its
+# name across every team: a slot is good when any of its entries, in any
+# team, has a good run in the slot (goal 11, criterion 5). A schedule with
+# no good run ever, in any entry, is an always-failing leftover (goal 11:
+# listed once for a person to clean up, not an outage). The first look
+# reports what is bad right now instead of only recording.
 # GATE_SCHEDULE_CHECK_S=0 turns the check off (tests, scratch looks).
 
 SCHEDULE_CHECK_S = int(os.environ.get("GATE_SCHEDULE_CHECK_S", "3600"))
@@ -1280,7 +1291,30 @@ def bridge_schedules():
     """Every team's schedules and each team's recent sessions, as the admin
     login sees them. The scheduler stamps a fired session with the
     schedule's name (task_name), so sessions are matched to schedules by
-    name."""
+    task_name. The CLI follows the API's pages with --since, so the whole
+    window is fetched, not just the first 50 sessions."""
+    teams = alcove_json(["teams", "list"]).get("teams") or []
+    out = []
+    for t in teams:
+        name = t.get("name")
+        if not name:
+            continue
+        scheds = alcove_json(["--team", name, "schedules", "list"]).get("schedules") or []
+        if not scheds:
+            continue
+        sess = alcove_json(["--team", name, "list", "--since",
+                            f"{SCHEDULE_MAX_WINDOW_S}s"]).get("sessions") or []
+        out.append((name, scheds, sess))
+    return out
+
+
+def parse_age(s):
+    """A kubectl-style pod age ("2d3h", "5m", "72s") as seconds, or None."""
+    total, found = 0, False
+    for n, unit in re.findall(r"(\d+)([smhd])", str(s)):
+        found = True
+        total += int(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return total if found else None
     teams = alcove_json(["teams", "list"]).get("teams") or []
     out = []
     for t in teams:
@@ -1354,13 +1388,12 @@ def cron_fires(expr, t0, t1, cap=SCHEDULE_MAX_WINDOW_S // 60):
         tt = time.gmtime(m)
         if tt.tm_min not in minute or tt.tm_hour not in hour or tt.tm_mon not in month:
             continue
-        # A day-of-month and day-of-week pair is OR-ed when both are
-        # restricted, AND-ed when one is a wildcard (cron's usual rule,
-        # same as the Bridge's parser).
-        dom_all = len(dom) == 31
-        dow_all = len(dow) == 7
-        day_match = (tt.tm_mday in dom) if (dom_all or dow_all) else ((tt.tm_mday in dom) or (tt.tm_wday in dow))
-        if not day_match:
+        # Day matching is the Bridge's own rule (scheduler.go: the fields
+        # are AND-ed, and a wildcard field holds every value so it never
+        # excludes a day): with day-of-month *, the weekday decides; cron
+        # counts Sunday as 0 while time.gmtime() counts Monday as 0.
+        cron_dow = (tt.tm_wday + 1) % 7
+        if tt.tm_mday not in dom or cron_dow not in dow:
             continue
         fires.append(m)
         if len(fires) >= cap:
@@ -1376,56 +1409,37 @@ def session_start(s):
         return 0
 
 
-def judge_schedule(sched, sessions, t0, t1, now):
-    """One schedule's health over [t0, t1): "good" (every judged slot has a
-    good entry), "bad" (a slot went missing or failed while another slot
-    was good), "leftover" (every judged slot fired and none of its entries
-    was ever good), or "quiet" (nothing judged yet: disabled, no cron, or
-    no slot old enough). A slot is judged only once its timeout plus slack
-    has passed, so an in-flight run is never a failure."""
-    if not sched.get("enabled"):
-        return "quiet", []
-    expr = str(sched.get("cron") or "")
+def judge_schedule(entries, expr, timeout, from_slot, now):
+    """One schedule name's health over [from_slot, now): returns
+    (verdict, bad_slots, last_judged).
+
+    verdict: "good" (every judged slot has a good entry), "bad" (a judged
+    slot fired without a good entry), or "quiet" (no slot was old enough
+    to judge). A slot is judged only once its timeout plus slack has
+    passed, so an in-flight run is never a failure. last_judged is the
+    newest judged slot, or from_slot when none was judged: a pass that
+    judges nothing re-offers the same slots next time instead of moving
+    past them forever."""
     if not expr:
-        return "quiet", []
-    timeout = int(sched.get("timeout") or 0) or 3600
+        return "quiet", [], from_slot
     deadline_slack = timeout + SCHEDULE_SLOT_SLACK_S
-    name = str(sched.get("name") or "")
-    entries = [s for s in sessions
-               if str(s.get("agent") or "") == name and session_start(s) >= t0 - deadline_slack]
-    judged, bad_slots, fired_slots = 0, [], 0
-    for fire in cron_fires(expr, t0, t1):
+    judged, bad_slots, last_judged = 0, [], from_slot
+    for fire in cron_fires(expr, from_slot, now):
         if fire + deadline_slack > now:
             continue  # its runs may still be in flight
         judged += 1
+        last_judged = fire
         slot_entries = [s for s in entries
                         if fire <= session_start(s) < fire + deadline_slack]
         if not slot_entries:
             bad_slots.append(fire)  # the schedule did not fire at all
             continue
-        fired_slots += 1
         if not any(str(s.get("status") or "") == GOOD_SESSION_STATUS
                    for s in slot_entries):
             bad_slots.append(fire)
     if judged == 0:
-        return "quiet", []
-    if bad_slots and fired_slots == judged and not any(
-            str(s.get("status") or "") == GOOD_SESSION_STATUS for s in entries):
-        # every judged slot fired, none was good in this window, and no good
-        # run shows anywhere in the fetched history: a chronic always-failing
-        # entry, a leftover for a person, not an outage
-        return "leftover", bad_slots
-    if bad_slots:
-        return "bad", bad_slots
-    return "good", []
-
-
-def release_time():
-    """The newest production release's time, from the repo itself (the
-    promoter writes the deploy ref, and the release tag names it): the
-    published time of the latest release on alcove-ai/alcove."""
-    r = gh("repos/alcove-ai/alcove/releases/latest")
-    return _iso(r.get("published_at")), str(r.get("tag_name") or "")
+        return "quiet", [], from_slot
+    return ("bad" if bad_slots else "good"), bad_slots, last_judged
 
 
 def schedule_check(state, now, brief, pods_changed):
@@ -1436,49 +1450,100 @@ def schedule_check(state, now, brief, pods_changed):
         return
     try:
         teams = bridge_schedules()
-        rel_time, rel_tag = release_time()
     except Exception:
         # A broken read retries in an hour, not on the next five-minute
         # tick; failed() still says it once.
         state["schedule_check_last"] = now
         raise
-    old = state.get("schedules")
-    health = {}
+    state["schedule_check_last"] = now
+
+    # Group every team's schedule entries by schedule name: a name is
+    # judged by whether any of its entries, in any team, had a good run
+    # in the slot (goal 11, criterion 5).
+    by_name = {}
     for team, scheds, sessions in teams:
         for sched in scheds:
-            key = f"{team}/{sched.get('name')}"
-            verdict, bad_slots = judge_schedule(sched, sessions,
-                                                last or now - SCHEDULE_MAX_WINDOW_S,
-                                                now, now)
-            health[key] = {"verdict": verdict,
-                           "first_bad": bad_slots[0] if bad_slots else 0}
-    if old is None:  # the first look only records
+            name = str(sched.get("name") or "")
+            if not name:
+                continue
+            g = by_name.setdefault(name, {"scheds": [], "sessions": []})
+            g["scheds"].append(sched)
+            g["sessions"].extend(sessions)
+
+    old = state.get("schedules")
+    deploy = int(state.get("prod_deploy") or 0)
+    health = {}
+    for name, g in sorted(by_name.items()):
+        entries = [s for s in g["sessions"]
+                   if str(s.get("task_name") or "") == name]
+        sched = next((s for s in g["scheds"] if s.get("enabled")),
+                     g["scheds"][0])
+        expr = str(sched.get("cron") or "") if sched.get("enabled") else ""
+        timeout = int(sched.get("timeout") or 0) or 3600
+        prev = (old or {}).get(name, {})
+        # Judge from the last slot this name already had judged; a name
+        # seen for the first time is judged from when its schedule was
+        # created, so slots before it existed are not failures.
+        created = _iso(str(sched.get("created_at") or ""))
+        from_slot = int(prev.get("last_judged") or 0) or \
+            max(created, now - SCHEDULE_MAX_WINDOW_S)
+        verdict, bad_slots, last_judged = judge_schedule(
+            entries, expr, timeout, from_slot, now)
+        ever_good = bool(prev.get("ever_good")) or any(
+            str(s.get("status") or "") == GOOD_SESSION_STATUS for s in entries)
+        if verdict == "quiet" and prev:
+            # Nothing was judged this pass: keep the last verdict instead
+            # of overwriting it with quiet, and re-offer the same slots
+            # next time.
+            verdict = str(prev.get("verdict") or "quiet")
+            first_bad = int(prev.get("first_bad") or 0)
+            last_judged = from_slot
+        else:
+            first_bad = bad_slots[0] if bad_slots else 0
+            if bad_slots and not ever_good:
+                # No good run ever, in any entry: a chronic always-failing
+                # leftover for a person, not an outage.
+                verdict = "leftover"
+        health[name] = {"verdict": verdict, "first_bad": first_bad,
+                        "last_judged": last_judged, "ever_good": ever_good}
+
+    def report(name, h, first_look):
+        v = h["verdict"]
+        if v == "bad":
+            age = ("new since" if h["first_bad"] and deploy and h["first_bad"] >= deploy
+                   else "pre-existing at" if deploy else "unknown against")
+            went = "is bad" if first_look else "went bad"
+            brief.append(f"Production schedule {name} {went} ({age} the production deploy): "
+                         "at least one cron slot fired without a good run while another "
+                         "slot was good. The gate wakes once per transition; the schedule "
+                         "needs a person to look.")
+        elif v == "leftover":
+            went = "is" if first_look else "became"
+            brief.append(f"Production schedule {name} {went} an always-failing leftover: "
+                         "no run of it was ever good, in any team. Listed once for cleanup, "
+                         "not counted as an outage; tell an owner to fix or remove it.")
+
+    if old is None:
+        # The first look reports what is bad right now instead of only
+        # recording (goal 11, criterion 5).
         state["schedules"] = health
-        state["schedule_check_last"] = now
+        for name, h in sorted(health.items()):
+            if h["verdict"] in ("bad", "leftover"):
+                report(name, h, True)
         return
-    for key, h in sorted(health.items()):
-        was = old.get(key, {}).get("verdict")
+    for name, h in sorted(health.items()):
+        was = old.get(name, {}).get("verdict")
         if was == h["verdict"]:
             continue
-        if h["verdict"] == "bad":
-            new = h["first_bad"] and rel_time and h["first_bad"] >= rel_time
-            age = "new since" if new else ("pre-existing at" if rel_time else "unknown against")
-            tag = f" {rel_tag}" if rel_tag else ""
-            brief.append(f"Production schedule {key} went bad ({age}{tag}): at least one "
-                         f"cron slot fired without a good run while another slot was good. "
-                         "The gate wakes once per transition; the schedule needs a person to look.")
-        elif h["verdict"] == "leftover" and was != "leftover":
-            brief.append(f"Production schedule {key} is an always-failing leftover: every judged "
-                         "slot fired and none of its runs was ever good. Listed once for cleanup, "
-                         "not counted as an outage; tell an owner to fix or remove it.")
+        if h["verdict"] in ("bad", "leftover") and was not in ("bad", "leftover"):
+            report(name, h, False)
         elif was in ("bad", "leftover") and h["verdict"] == "good":
-            brief.append(f"Production schedule {key} recovered: every judged cron slot has a good run again.")
+            brief.append(f"Production schedule {name} recovered: every judged cron slot has a good run again.")
     # schedules that vanished while bad also recover into silence; say so once
-    for key in sorted(set(old) - set(health)):
-        if old[key].get("verdict") in ("bad", "leftover"):
-            brief.append(f"Production schedule {key} is gone (deleted or no longer visible) while it was {old[key]['verdict']}.")
+    for name in sorted(set(old) - set(health)):
+        if old[name].get("verdict") in ("bad", "leftover"):
+            brief.append(f"Production schedule {name} is gone (deleted or no longer visible) while it was {old[name]['verdict']}.")
     state["schedules"] = health
-    state["schedule_check_last"] = now
 
 
 def tick(now=None):
@@ -1580,11 +1645,17 @@ def tick(now=None):
 
     pods_changed = False
     try:
-        p = pods()
+        p, bridge_age = pods()
         pods_changed = state.get("pods") is not None and state.get("pods") != p
         if pods_changed:  # the first look only records
             brief.append("Production pods changed (a bridge or hail pod's image or readiness differ from the last look).")
         state["pods"] = p
+        if bridge_age is not None:
+            # The bridge pod's own start time is the production deploy time
+            # of the running image: the schedule check splits new failures
+            # from pre-existing ones against it, not against the GitHub
+            # release, which is earlier.
+            state["prod_deploy"] = now - bridge_age
     except Exception as e:
         failed(state, "production pods", e, now, brief)
 
@@ -2093,16 +2164,29 @@ def self_test():
     except ValueError:
         check("cron five fields parse", True, False)
 
-    # 2026-12-27 03:00:00 UTC is a Sunday; every-window arithmetic is gmt.
+    # 2026-12-27 is a Sunday; 2026-12-28 is the Monday after it. cron
+    # counts Sunday as 0, time.gmtime() counts Monday as 0, and the
+    # Bridge's parser ANDs day-of-month with day-of-week (scheduler.go),
+    # so a wildcard day-of-month must not swallow the weekday.
     t = calendar.timegm((2026, 12, 27, 0, 0, 0, 0, 0, 0))
+    monday = t + 86400
+    sunday = calendar.timegm((2027, 1, 3, 0, 0, 0, 0, 0, 0))
     check("cron fires every five minutes",
           len(cron_fires("*/5 * * * *", t, t + 3600)), 12)
     check("cron fires hourly at 3",
           cron_fires("0 3 * * *", t, t + 86400), [t + 3 * 3600])
     check("cron fires dom-restricted",
           cron_fires("0 0 28 * *", t, t + 86400), [])
-    check("cron fires dow-restricted (Sunday)",
-          cron_fires("0 0 * * 0", t, t + 86400), [t])
+    # windows stay under the check's 26 h judging cap
+    check("cron weekly at Sunday midnight only",
+          cron_fires("0 0 * * 0", sunday - 12 * 3600, sunday + 3600), [sunday])
+    check("cron weekly never fires on a Monday",
+          cron_fires("0 0 * * 0", monday, monday + 86400), [])
+    check("cron weekday with dom wildcard still restricts the weekday",
+          cron_fires("0 12 * * 1", monday, monday + 25 * 3600), [monday + 12 * 3600])
+    feb28 = calendar.timegm((2027, 2, 28, 0, 0, 0, 0, 0, 0))
+    check("cron ANDs dom with dow like the Bridge",
+          cron_fires("0 0 28 * 0", feb28 - 86400, feb28 + 3600), [feb28])
     check("cron window start is included",
           cron_fires("* * * * *", t, t + 60), [t])
     check("cron window end is not",
@@ -2111,74 +2195,101 @@ def self_test():
     check("cron minute fires land on the minute",
           (len(fires), fires[0] % 60), (2, 0))
 
-    def sess(agent, start, status):
-        return {"agent": agent, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
-                "status": status}
+    # Fixtures shaped like the CLI's own JSON: a session from `alcove list
+    # --output json` (sessionSummary: the Bridge's task_name, never an
+    # "agent" field) and a schedule from `alcove schedules list`. Values
+    # stand in for the real ones.
+    def sess(task, start, status):
+        return {"id": f"sess-{start}", "prompt": f"[{task}] run", "provider": "default",
+                "status": status,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
+                "task_name": task, "transcript_event_count": 3}
 
-    sched = {"name": "nightly", "cron": "0 * * * *", "enabled": True, "timeout": 600}
+    def sched_fixture(name, cron, timeout=600, enabled=True, created=None):
+        return {"id": f"sch-{name}", "name": name, "cron": cron, "prompt": f"[{name}] run",
+                "timeout": timeout, "enabled": enabled,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S.000000Z",
+                                            time.gmtime(created if created is not None else 0)),
+                "debug": False, "repo_disabled": False}
+
+    hourly = "0 * * * *"
     now = t + 4 * 3600
-    window = (t, now)
+    good_hourly = [sess("nightly", t + 60, "completed"),
+                   sess("nightly", t + 3660, "completed"),
+                   sess("nightly", t + 7260, "completed"),
+                   sess("nightly", t + 10860, "completed")]
     check("schedule good when every judged slot has a good entry",
-          judge_schedule(sched, [sess("nightly", t + 60, "completed"),
-                                 sess("nightly", t + 3660, "completed"),
-                                 sess("nightly", t + 7260, "completed"),
-                                 sess("nightly", t + 10860, "completed")], *window, now)[0],
-          "good")
+          judge_schedule(good_hourly, hourly, 600, t, now)[0], "good")
     check("schedule bad when a slot goes missing",
-          judge_schedule(sched, [sess("nightly", t + 60, "completed")], *window, now)[0],
-          "bad")
-    check("schedule leftover when every slot fired and failed",
-          judge_schedule(sched, [sess("nightly", t + 60, "error"),
-                                 sess("nightly", t + 3660, "timeout"),
-                                 sess("nightly", t + 7260, "error"),
-                                 sess("nightly", t + 10860, "error")], *window, now)[0],
-          "leftover")
+          judge_schedule(good_hourly[:1], hourly, 600, t, now)[0], "bad")
     check("schedule good on any good entry per slot",
-          judge_schedule(sched, [sess("nightly", t + 60, "error"),
-                                 sess("nightly", t + 70, "completed"),
-                                 sess("nightly", t + 3660, "completed"),
-                                 sess("nightly", t + 7260, "completed"),
-                                 sess("nightly", t + 10860, "completed")], *window, now)[0],
-          "good")
+          judge_schedule([sess("nightly", t + 60, "error"),
+                          sess("nightly", t + 70, "completed")] + good_hourly[1:],
+                         hourly, 600, t, now)[0], "good")
     check("in-flight slot is never judged",
-          judge_schedule(sched, [sess("nightly", t + 60, "completed")],
-                         t, t + 1000, t + 1000)[0],
-          "quiet")
-    check("disabled schedule is quiet",
-          judge_schedule(dict(sched, enabled=False), [], *window, now)[0], "quiet")
+          judge_schedule(good_hourly, hourly, 600, t, t + 1000)[0], "quiet")
     check("sessions of other agents never count",
-          judge_schedule(sched, [sess("other", t + 60, "completed")], *window, now)[0],
+          judge_schedule([sess("other", t + 60, "completed")], hourly, 600, t, now)[0],
           "bad")
+    check("no cron is quiet",
+          judge_schedule(good_hourly, "", 600, t, now)[0], "quiet")
+    check("last judged slot advances past the judged slots only",
+          judge_schedule(good_hourly, hourly, 600, t, now)[2], t + 3 * 3600)
+    check("a quiet pass re-offers the same slots",
+          judge_schedule(good_hourly, hourly, 600, t, t + 1000)[2], t)
+    # a slot too young to judge at one pass is judged at the next, because
+    # the next pass starts at the last slot actually judged, not at the
+    # previous pass's time
+    v1, _, lj1 = judge_schedule(good_hourly, hourly, 600, t, t + 11000)
+    v2, _, lj2 = judge_schedule(good_hourly + [sess("nightly", t + 10860, "completed")],
+                                hourly, 600, lj1, t + 12200)
+    check("a too-young slot is not dropped forever",
+          (lj1, v2, lj2), (t + 7200, "good", t + 10800))
 
-    # The transition logic: first look records, then only transitions print,
-    # a recovery prints once, and a new failure is split from a pre-existing
-    # one by the release time. The schedule fires every five minutes with a
+    # The transition logic. The schedule fires every five minutes with a
     # 600 s timeout, so a slot is judged 20 minutes after its fire.
     prev = {}
-    for name in ("bridge_schedules", "release_time"):
+    for name in ("bridge_schedules",):
         prev[name] = globals()[name]
     brief = []
     prev_check_s = SCHEDULE_CHECK_S
     globals()["SCHEDULE_CHECK_S"] = 60  # the self test walks in minutes
-    sched5 = {"name": "nightly", "cron": "*/5 * * * *", "enabled": True, "timeout": 600}
+    sched5 = sched_fixture("nightly", "*/5 * * * *")
 
-    def bridge_with(sessions):
-        return lambda: [("team-a", [dict(sched5)], sessions)]
+    def bridge_with(sessions, teams=(("team-a", []),)):
+        return lambda: [(team, [dict(sched5)], list(sessions)) for team, _ in teams]
 
+    def fires_between(expr, a, b):
+        return cron_fires(expr, a, b)
+
+    now1 = t + 7200
+    st = {"prod_deploy": now1 - 7200}
+    # First look: a schedule already bad is named right away (goal 11,
+    # criterion 5), not silently recorded.
     globals()["bridge_schedules"] = bridge_with(
         [sess("nightly", t + 60, "completed"), sess("nightly", t + 360, "error")])
-    globals()["release_time"] = lambda: (0, "")
-    now1 = t + 7200
-    st = {}
-    schedule_check(st, now1, brief, pods_changed=False)  # first look records
-    check("first schedule look records only", brief, [])
-    check("first schedule look stores health",
-          st["schedules"]["team-a/nightly"]["verdict"], "bad")
-    check("first schedule look stores the timer", st["schedule_check_last"], now1)
+    schedule_check(st, now1, brief, pods_changed=False)
+    check("first schedule look reports the bad one", len(brief), 1)
+    check("first look names the schedule", "nightly" in brief[0], True)
+    check("first look marks it pre-existing against the deploy",
+          "pre-existing at" in brief[0], True)
+    check("first look stores health",
+          st["schedules"]["nightly"]["verdict"], "bad")
+    check("first look stores the timer", st["schedule_check_last"], now1)
+    check("first look remembers a good run ever",
+          st["schedules"]["nightly"]["ever_good"], True)
 
     brief = []
-    schedule_check(st, now1 + 1800, brief, pods_changed=False)  # still bad: quiet
+    schedule_check(st, now1 + 1800, brief, pods_changed=False)  # still bad
     check("unchanged schedule health prints nothing", brief, [])
+
+    # A pass where nothing is new enough to judge keeps the last verdict
+    # instead of overwriting it with quiet, and re-offers the same slots.
+    brief = []
+    schedule_check(st, now1 + 1800 + 90, brief, pods_changed=False)
+    check("a quiet pass keeps the verdict",
+          st["schedules"]["nightly"]["verdict"], "bad")
+    check("a quiet pass prints nothing", brief, [])
 
     # Every slot now has a good entry: one recovery line.
     good = [sess("nightly", f + 60, "completed")
@@ -2189,11 +2300,11 @@ def self_test():
     schedule_check(st, now1 + 3600, brief, pods_changed=False)
     check("recovery prints once on the transition", len(brief), 1)
     check("recovery line names the schedule",
-          "team-a/nightly recovered" in brief[0], True)
+          "nightly recovered" in brief[0], True)
 
-    # It goes bad again after the release: one line, marked new.
-    globals()["release_time"] = lambda: (now1 + 1800, "v9.9.9")
+    # It goes bad again after the production deploy: one line, marked new.
     rel = now1 + 3600
+    st["prod_deploy"] = rel
     globals()["bridge_schedules"] = bridge_with(
         [sess("nightly", f + 60, "completed") for f in cron_fires("*/5 * * * *", now1, rel)]
         + [sess("nightly", f + 60, "error")
@@ -2201,18 +2312,56 @@ def self_test():
     brief = []
     schedule_check(st, rel + 1800, brief, pods_changed=False)
     check("going bad prints once on the transition", len(brief), 1)
-    check("a failure after the release is marked new",
-          "new since v9.9.9" in brief[0], True)
+    check("a failure after the deploy is marked new",
+          "new since the production deploy" in brief[0], True)
+
+    # A schedule that worked and then breaks completely is bad, not a
+    # leftover: leftover means no good run ever, in any entry.
+    brief = []
+    schedule_check(st, rel + 1800 + 3600, brief, pods_changed=False)
+    check("a broken but once-good schedule stays bad",
+          st["schedules"]["nightly"]["verdict"] in ("bad", "quiet"), True)
+    check("a broken but once-good schedule is never a leftover",
+          st["schedules"]["nightly"]["verdict"], "bad")
+
+    # A schedule judged across two teams: a slot is good when any of its
+    # entries, in any team, has a good run (goal 11, criterion 5).
+    st2 = {"prod_deploy": 0}
+    brief = []
+    sched_b = sched_fixture("nightly", "*/5 * * * *", created=t)
+    globals()["bridge_schedules"] = lambda: [
+        ("team-a", [dict(sched_b)],
+         [sess("nightly", t + 60, "error")]),
+        ("team-b", [dict(sched_b)],
+         [sess("nightly", t + 60, "completed")]
+         + [sess("nightly", f + 60, "completed")
+            for f in cron_fires("*/5 * * * *", t + 300, now1)]),
+    ]
+    schedule_check(st2, now1, brief, pods_changed=False)
+    check("any team's good run makes the slot good",
+          st2["schedules"]["nightly"]["verdict"], "good")
+
+    # An always-failing schedule with no good run ever is a leftover.
+    st3 = {"prod_deploy": 0}
+    brief = []
+    globals()["bridge_schedules"] = bridge_with(
+        [sess("nightly", f + 60, "error") for f in cron_fires("*/5 * * * *", t, now1)])
+    schedule_check(st3, now1, brief, pods_changed=False)
+    check("a never-good schedule is a leftover",
+          st3["schedules"]["nightly"]["verdict"], "leftover")
+    check("the leftover line asks for cleanup", "cleanup" in brief[0], True)
 
     # A schedule that disappears while bad says so once.
     globals()["bridge_schedules"] = lambda: []
     brief = []
     schedule_check(st, rel + 1800 + 7200, brief, pods_changed=False)
     check("a bad schedule that vanishes is named once",
-          (len(brief), "team-a/nightly is gone" in brief[0] if brief else False),
+          (len(brief), "nightly is gone" in brief[0] if brief else False),
           (1, True))
 
     globals()["SCHEDULE_CHECK_S"] = prev_check_s
+    for name, fn in prev.items():
+        globals()[name] = fn
     for name, fn in prev.items():
         globals()[name] = fn
 
