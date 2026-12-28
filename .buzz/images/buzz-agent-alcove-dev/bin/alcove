@@ -41,9 +41,11 @@
 # set-admin) plus teams member add and remove, so the admin can put a new
 # user into the team that owns the schedules; a users subcommand added
 # tomorrow is refused until someone decides. --password-out/--token-out
-# with `-` (stdout) is refused on both paths: through the broker, stdout
-# goes back into the session transcript, so a secret goes only to a file
-# path in the sidecar, a directory the session cannot read. `|| exit $?` (not
+# is refused on both paths unless it names a normalized absolute file path
+# under the broker's own /home/agent: through the broker, stdout (`-`) goes
+# back into the session transcript, and the broker's state volume is
+# readable from the session, so a secret goes only to the broker's own
+# home. `|| exit $?` (not
 # `if ! ...; then exit $?`, whose $? is the inverted status, staff review of
 # PR 97): a refusal must reach the caller as the guard's own nonzero exit
 # code, never as success.

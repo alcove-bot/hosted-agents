@@ -22,8 +22,11 @@ owns the schedules is part of managing users. A `users` subcommand added to
 the CLI tomorrow is refused until someone decides, like every other group.
 `--password-out`/`--token-out` with `-` (stdout) is refused on both paths:
 through the broker, stdout goes back into the session, so the secret would
-land in its transcript; only a file path in the sidecar is allowed, a
-directory the session cannot read. `login`, `config` and run control stay
+land in its transcript; and the only destination allowed is a normalized
+absolute file path under the broker's own /home/agent, because the broker's
+state volume is mounted writable and the session reads that same volume, so
+a password written anywhere else would be readable from the session
+(Brian's Claude, 2026-12-27). `login`, `config` and run control stay
 refused, and the other writes outside run control (catalog, credentials,
 agent repos) are refused too: they are not user management.
 
@@ -35,6 +38,7 @@ path and the sidecar path refuse the same.
   alcove-run-guard --test    # self test, for CI
 """
 import os
+import posixpath
 import sys
 
 # Root flags that take a value: the token after them is data, not a
@@ -82,31 +86,56 @@ def subcommands(argv):
     return subs
 
 
-# Flags that carry a generated secret to its destination. `-` means stdout,
-# which through the broker flows back into the session transcript.
+# Flags that carry a generated secret to its destination. Only a normalized
+# absolute file path under the broker's own home is allowed: through the
+# broker, stdout ('-') flows back into the session transcript, and the
+# broker's state volume is mounted writable while the session reads that
+# same volume, so a password written anywhere else would be readable from
+# the session (Brian's Claude, 2026-12-27).
 SECRET_OUT_FLAGS = {"--password-out", "--token-out"}
+SECRET_OUT_DIR = "/home/agent"
 
 
-def stdout_secret_flag(argv):
-    """The first secret-out flag set to stdout ('-'), if any."""
+def secret_out_destination(argv):
+    """The first secret-out flag and the destination it was given, if any."""
     for i, a in enumerate(argv):
         flag, eq, val = a.partition("=")
         if flag not in SECRET_OUT_FLAGS:
             continue
-        if eq and val == "-":
-            return flag
-        if not eq and i + 1 < len(argv) and argv[i + 1] == "-":
-            return flag
+        if eq:
+            return flag, val
+        if i + 1 < len(argv):
+            return flag, argv[i + 1]
+        return flag, None
+    return None, None
+
+
+def secret_out_violation(argv):
+    """Why the secret-out destination is not allowed, or None if it is."""
+    flag, val = secret_out_destination(argv)
+    if not flag:
+        return None
+    if val is None or val == "":
+        return f"'{flag}' was given no file path"
+    if val == "-":
+        return ("'-' (stdout) goes back into the session transcript, so the "
+                "secret would land in it")
+    if not val.startswith("/"):
+        return f"'{val}' is not an absolute path"
+    norm = posixpath.normpath(val)
+    if norm == SECRET_OUT_DIR or not norm.startswith(SECRET_OUT_DIR + "/"):
+        return (f"'{val}' is not under {SECRET_OUT_DIR}/, the broker's own "
+                "home; the broker's state volume is readable from the "
+                "session, so a password written there would leak")
     return None
 
 
 def guard(argv):
-    flag = stdout_secret_flag(argv)
-    if flag:
-        print(f"alcove: refusing '{flag} -': through the broker, stdout goes back "
-              "into the session, so the secret would land in its transcript; "
-              "pass a file path in the sidecar instead, a directory the "
-              "session cannot read (Brian's Claude, 2026-12-27)", file=sys.stderr)
+    why = secret_out_violation(argv)
+    if why:
+        print(f"alcove: refusing secret-out flag: {why}; pass a normalized "
+              f"absolute file path under {SECRET_OUT_DIR}/ instead "
+              "(Brian's Claude, 2026-12-27)", file=sys.stderr)
         return 2
     subs = subcommands(argv)
     if not subs or subs[0] in READ_TOP:
@@ -186,11 +215,21 @@ def self_test():
         (["users", "reset-password", "bob"], 0),
         (["users", "set-admin", "bob", "true"], 0),
         (["users", "something-new"], 2),
-        (["users", "create", "bob", "--password-out", "/secrets/pw"], 0),
-        (["users", "create", "bob", "--token-out", "/secrets/tok",
-          "--password-out", "/secrets/pw"], 0),
+        (["users", "create", "bob", "--password-out", "/home/agent/pw"], 0),
+        (["users", "create", "bob", "--token-out", "/home/agent/sub/tok",
+          "--password-out", "/home/agent/pw"], 0),
+        (["users", "create", "bob", "--password-out",
+          "/home/agent/../agent/pw"], 0),
         (["users", "create", "bob", "--password-out", "-"], 2),
         (["users", "create", "bob", "--password-out=-"], 2),
+        (["users", "create", "bob", "--password-out"], 2),
+        (["users", "create", "bob", "--password-out", ""], 2),
+        (["users", "create", "bob", "--password-out", "secrets/pw"], 2),
+        (["users", "create", "bob", "--password-out", "./pw"], 2),
+        (["users", "create", "bob", "--password-out", "/home/agent/../pw"], 2),
+        (["users", "create", "bob", "--password-out", "/home/agent-evil/pw"], 2),
+        (["users", "create", "bob", "--password-out", "/secrets/pw"], 2),
+        (["users", "create", "bob", "--password-out", "/home/agent"], 2),
         (["users", "reset-password", "bob", "--token-out", "-"], 2),
         (["--team", "X", "users", "create", "bob", "--password-out", "-"], 2),
         (["catalog", "list"], 0),
