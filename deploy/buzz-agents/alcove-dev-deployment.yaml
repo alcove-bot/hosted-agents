@@ -64,7 +64,7 @@ spec:
       # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf  # v0.1.16, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6097a2808881a710f4396ef0186b4f61b0906f49218faa8f65f1fe8ca1b69309  # v0.1.17, registry digest
         imagePullPolicy: IfNotPresent
         restartPolicy: Always
         command:
@@ -149,21 +149,14 @@ spec:
           readOnly: true
       containers:
       - name: agent
-        # buzz-agent-alcove-dev-v0.1.11, pinned by registry digest like the
-        # other agents (built from main after #224 merges, so one image
-        # carries the goal-order tool and its confirmation round together;
-        # the v0.1.10 pin of PR 223 was dropped for this one, restart once).
-        # Carries the goal-order goal-yes (Order section parsing, fixed
-        # areas, self/circle/shared-area and comes-after refusals,
-        # whitespace-normalized criteria+order hashes), the cos-rh
-        # confirmation of an Order-lines change as the one order-yes line,
-        # and the gate's own re-check of the record a confirmation stands
-        # on. Built on cos-rh's new agent-base, which carries the memory
-        # fix and the fast stop, so this restart waited for cos-rh's build;
-        # the registry digest above is cos-rh's build of v0.1.11.
+        # buzz-agent-alcove-dev-v0.1.17, pinned by registry digest like the
+        # other agents (built from main 13f0eb2, carrying #326, #331 and
+        # #332: the schedule loop on its own clock for the production
+        # scheduled-agent check, and the two broker-stub fixes beside it;
+        # one restart, once merged).
         # Rollback digest:
-        # bbfeaaeb098ada5cbcd1b3e17b45c880314a64fd0a29d89482a72b46b257a1f8 (v0.1.15).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf  # v0.1.16, registry digest
+        # 0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf (v0.1.16).
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6097a2808881a710f4396ef0186b4f61b0906f49218faa8f65f1fe8ca1b69309  # v0.1.17, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -174,7 +167,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.16
+          value: v0.1.17
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
