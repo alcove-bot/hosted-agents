@@ -102,12 +102,21 @@ func main() {
 		Staging:    &HealthPoller{URL: cfg.StagingHealthURL, Logf: log.Printf},
 		Production: &HealthPoller{URL: cfg.ProductionHealthURL, Logf: log.Printf},
 		Suite: SuiteRunner{
-			RepoURL: fmt.Sprintf("https://github.com/%s.git", cfg.GitHubRepo),
-			Command: cfg.SuiteCommand,
-			Timeout: 30 * time.Minute,
-			Mode:    cfg.SuiteMode,
+			RepoURL:  fmt.Sprintf("https://github.com/%s.git", cfg.GitHubRepo),
+			Command:  cfg.SuiteCommand,
+			Timeout:  cfg.SuiteTimeout,
+			Mode:     cfg.SuiteMode,
 			TestUser: cfg.SuiteTestUser,
 			TestPass: cfg.SuiteTestPass,
+			// The schedule checks skip themselves while these are unset;
+			// they reach this pod only in the same pull request as the
+			// image pin that reads them.
+			FixtureRepoURL: cfg.SuiteFixtureRepoURL,
+			FixtureRepoRef: cfg.SuiteFixtureRepoRef,
+			FixtureSlot:    cfg.SuiteFixtureSlot,
+			FixtureTimeout: cfg.SuiteFixtureTimeout,
+			JudgeWindow:    cfg.SuiteJudgeWindow,
+			StateFile:      cfg.SuiteStateFile,
 		},
 		State:     &st,
 		StatePath: cfg.StateFile,

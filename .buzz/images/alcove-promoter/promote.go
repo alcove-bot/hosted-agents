@@ -624,7 +624,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		if h, ok, herr := p.Staging.CheckVersion(tag); herr != nil || !ok {
 			p.logf("ASSUMED: staging would come up on %s (it reports %+v now)", tag, h)
 			p.logf("ASSUMED: staging suite green on %s", tag)
-		} else if out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL)); err != nil {
+		} else if out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL), time.Time{}); err != nil {
 			p.logf("staging suite output:\n%s", out)
 			// In rehearsal only, a release older than the staging suite
 			// cannot run it; the assumption is printed and the pass goes
@@ -664,9 +664,13 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		if phase != PhaseStagingUp {
 			p.setPhase(tag, PhaseStagingUp, "")
 		}
+		// The deploy this suite run judges slots against: the moment this
+		// release's version was seen healthy. A restart mid-release re-sees
+		// it immediately, so the epoch moves only later, never earlier.
+		deployedAt := time.Now()
 		// --- the staging suite. Runs once per release; a restart before it
 		// passed runs it, a restart after does not. ---
-		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL))
+		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL), deployedAt)
 		suiteOut = out
 		if strings.TrimSpace(out) != "" {
 			p.logf("staging suite output:\n%s", out)

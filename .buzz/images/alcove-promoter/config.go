@@ -49,6 +49,24 @@ type Config struct {
 	// move nothing on production.
 	SuiteTestUser string
 	SuiteTestPass string
+	// Suite fixture settings: passed to the suite so its schedule checks
+	// stop skipping. All optional and all in the public part: they point at
+	// public repositories and paths, nothing credentialed. While
+	// suite_fixture_repo_url is absent the suite keeps skipping the
+	// schedule checks, so releases keep flowing; the keys reach the
+	// deployment manifest only in the same pull request as the image pin
+	// that reads them, because the version running before this one refuses
+	// any key it does not know.
+	SuiteFixtureRepoURL   string
+	SuiteFixtureRepoRef   string
+	SuiteFixtureSlot      int // seconds
+	SuiteFixtureTimeout   int // seconds
+	SuiteJudgeWindow      int // seconds
+	SuiteStateFile        string
+	// SuiteTimeout bounds one suite run. The schedule checks add roughly a
+	// slot of waiting (sync plus one firing slot plus the run itself), so
+	// the default has room for them.
+	SuiteTimeout time.Duration
 
 	// Behavior
 	StateFile          string
@@ -212,6 +230,20 @@ func parseConfig(cfg *Config, source, data string, allowed func(string) bool) er
 			cfg.SuiteTestUser = val
 		case "staging_test_password":
 			cfg.SuiteTestPass = val
+		case "suite_fixture_repo_url":
+			cfg.SuiteFixtureRepoURL = val
+		case "suite_fixture_repo_ref":
+			cfg.SuiteFixtureRepoRef = val
+		case "suite_fixture_slot":
+			cfg.SuiteFixtureSlot, perr = strconv.Atoi(val)
+		case "suite_fixture_timeout":
+			cfg.SuiteFixtureTimeout, perr = strconv.Atoi(val)
+		case "suite_judge_window":
+			cfg.SuiteJudgeWindow, perr = strconv.Atoi(val)
+		case "suite_state_file":
+			cfg.SuiteStateFile = val
+		case "suite_timeout":
+			cfg.SuiteTimeout, perr = parseDuration(val)
 		case "state_file":
 			cfg.StateFile = val
 		case "poll_interval":
@@ -291,6 +323,9 @@ func validateConfig(cfg Config, source string) (Config, error) {
 	}
 	if cfg.SuiteMode == "" {
 		cfg.SuiteMode = "report"
+	}
+	if cfg.SuiteTimeout == 0 {
+		cfg.SuiteTimeout = 30 * time.Minute
 	}
 	return cfg, nil
 }

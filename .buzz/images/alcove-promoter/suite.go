@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,13 +38,35 @@ type SuiteRunner struct {
 	// values: the runner's own tokens stay out of its environment below.
 	TestUser string
 	TestPass string
+	// Fixture settings for the suite's schedule checks (the fixture agent
+	// the staging Bridge must schedule on its own). While FixtureRepoURL is
+	// empty the suite skips both schedule checks (a visible SKIP beside the
+	// other results), so releases keep flowing in the window before the
+	// keys reach the deployment manifest. Like suite_mode, the keys ride in
+	// the same pull request as the image pin that reads them: the promoter
+	// version running before this one refuses any key it does not know.
+	// FixtureRepoURL is passed as ALCOVE_SUITE_FIXTURE_REPO_URL; the rest
+	// only pass when set, and the suite's own defaults apply otherwise.
+	FixtureRepoURL  string
+	FixtureRepoRef  string
+	FixtureSlot     int // seconds
+	FixtureTimeout  int // seconds
+	JudgeWindow     int // seconds
+	StateFile       string
 }
 
 // Run clones the tag and runs the suite. Exit 0 is pass; anything else,
 // including a clone failure, is a failed suite. It returns the suite's whole
 // output (the suite masks its own credentials before printing) so the caller
 // can log it and carry its REPORT summary into the staging status text.
-func (s SuiteRunner) Run(tag, targetURL string) (string, error) {
+//
+// deployedAt is the epoch the caller saw the target install come up on this
+// tag (the moment health went green); it passes as
+// ALCOVE_SUITE_DEPLOYED_AT, which the suite's schedule-survival check needs
+// to judge only slots from the one before this deploy onward. A zero time
+// (the rehearsal branch, where nothing is deployed) passes nothing and the
+// check skips itself.
+func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, error) {
 	dir, err := os.MkdirTemp("", "alcove-suite-")
 	if err != nil {
 		return "", err
@@ -85,6 +108,31 @@ func (s SuiteRunner) Run(tag, targetURL string) (string, error) {
 		"ALCOVE_STAGING_TEST_USERNAME=" + s.TestUser,
 		"ALCOVE_STAGING_TEST_PASSWORD=" + s.TestPass,
 	}
+	// The schedule checks' settings, only when configured: unset means the
+	// suite skips them, exactly like the test login before them. The state
+	// file and the deploy epoch pass independently of the fixture settings
+	// so a partial configuration skips only what it cannot run.
+	if s.FixtureRepoURL != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_REPO_URL="+s.FixtureRepoURL)
+		if s.FixtureRepoRef != "" {
+			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_REPO_REF="+s.FixtureRepoRef)
+		}
+		if s.FixtureSlot > 0 {
+			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_SLOT="+strconv.Itoa(s.FixtureSlot))
+		}
+		if s.FixtureTimeout > 0 {
+			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_TIMEOUT="+strconv.Itoa(s.FixtureTimeout))
+		}
+	}
+	if s.JudgeWindow > 0 {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_JUDGE_WINDOW="+strconv.Itoa(s.JudgeWindow))
+	}
+	if s.StateFile != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_STATE_FILE="+s.StateFile)
+	}
+	if !deployedAt.IsZero() {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_DEPLOYED_AT="+strconv.FormatInt(deployedAt.Unix(), 10))
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("staging suite failed: %v: %s", err, out)
@@ -102,5 +150,7 @@ func trimV(tag string) string {
 // Suite is one run of the staging suite against a target. The returned
 // string is the suite's output; the error decides the release.
 type Suite interface {
-	Run(tag, targetURL string) (string, error)
+	// Run(tag, targetURL, deployedAt): deployedAt is zero when nothing
+	// was deployed (rehearsal).
+	Run(tag, targetURL string, deployedAt time.Time) (string, error)
 }

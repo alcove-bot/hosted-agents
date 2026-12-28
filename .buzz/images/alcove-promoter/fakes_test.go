@@ -947,9 +947,12 @@ type fakeSuite struct {
 	// TargetURLs the suite was given, in order; asserted to be install
 	// base URLs, never health endpoints.
 	TargetURLs []string
+	// DeployedAts the suite was given, in order; a zero entry means the
+	// rehearsal branch (nothing was deployed).
+	DeployedAts []time.Time
 }
 
-func (s *fakeSuite) Run(tag, targetURL string) (string, error) {
+func (s *fakeSuite) Run(tag, targetURL string, deployedAt time.Time) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.Contains(targetURL, "/api/v1/health") {
@@ -958,6 +961,7 @@ func (s *fakeSuite) Run(tag, targetURL string) (string, error) {
 	s.Calls++
 	s.Tags = append(s.Tags, tag)
 	s.TargetURLs = append(s.TargetURLs, targetURL)
+	s.DeployedAts = append(s.DeployedAts, deployedAt)
 	return s.Out, s.Err
 }
 
