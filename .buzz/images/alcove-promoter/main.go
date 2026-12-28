@@ -2,7 +2,6 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -101,14 +100,10 @@ func main() {
 		},
 		Staging:    &HealthPoller{URL: cfg.StagingHealthURL, Logf: log.Printf},
 		Production: &HealthPoller{URL: cfg.ProductionHealthURL, Logf: log.Printf},
-		Suite: SuiteRunner{
-			RepoURL: fmt.Sprintf("https://github.com/%s.git", cfg.GitHubRepo),
-			Command: cfg.SuiteCommand,
-			Timeout: 30 * time.Minute,
-			Mode:    cfg.SuiteMode,
-			TestUser: cfg.SuiteTestUser,
-			TestPass: cfg.SuiteTestPass,
-		},
+		// While the shakedown key is set, release runs get no fixture
+		// settings, so the schedule checks keep skipping and releases
+		// keep flowing; the shakedown proves them on its own.
+		Suite:     buildSuiteRunner(cfg),
 		State:     &st,
 		StatePath: cfg.StateFile,
 		Logf:      log.Printf,
@@ -135,6 +130,13 @@ func main() {
 			log.Fatalf("tick: %v", err)
 		}
 		return
+	}
+	// The shakedown runs beside the release loop, in its own goroutine:
+	// it takes the whole wait long and must never hold a release back.
+	// Once per process; a restart mid-shakedown starts it over, and its
+	// state file carries the walk's progress across the restart.
+	if cfg.SuiteShakedownSlots > 0 {
+		go p.Shakedown()
 	}
 	for {
 		if err := p.Tick(); err != nil {

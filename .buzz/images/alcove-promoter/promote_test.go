@@ -161,7 +161,7 @@ func TestSuiteRunnerReportsMissingSuiteFile(t *testing.T) {
 	run("tag", "v0.1.0")
 
 	s := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
-	_, err := s.Run("v0.1.0", "http://example.invalid")
+	_, err := s.Run("v0.1.0", "http://example.invalid", time.Time{})
 	if !errors.Is(err, errSuiteMissing) {
 		t.Fatalf("want errSuiteMissing, got %v", err)
 	}
@@ -176,7 +176,7 @@ func TestSuiteRunnerReportsMissingSuiteFile(t *testing.T) {
 	run("commit", "-qm", "add suite")
 	run("tag", "-f", "v0.1.0")
 	s2 := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute}
-	if _, err := s2.Run("v0.1.0", "http://example.invalid"); err != nil {
+	if _, err := s2.Run("v0.1.0", "http://example.invalid", time.Time{}); err != nil {
 		t.Fatalf("suite with the file present must run: %v", err)
 	}
 }
@@ -553,6 +553,40 @@ func TestSuiteGetsBaseURLNotHealthURL(t *testing.T) {
 	}
 	if got, want := s.suite.TargetURLs[0], strings.TrimSuffix(s.cfg.StagingHealthURL, "/api/v1/health"); got != want {
 		t.Fatalf("suite got %q, want the base URL %q", got, want)
+	}
+	// The real promotion passes the deploy epoch so the suite's
+	// schedule-survival check judges slots against this deploy; the
+	// rehearsal branch passes a zero time and the check skips.
+	if s.suite.DeployedAts[0].IsZero() {
+		t.Fatal("a real promotion must pass the deploy epoch")
+	}
+}
+
+func TestDeployEpochSurvivesRestartBetweenStagingUpAndSuite(t *testing.T) {
+	// The deploy epoch is recorded the first time staging is seen up on a
+	// tag. A promoter restart between "staging up" and the suite must
+	// reuse it: a fresh now would move the epoch later, forgive the
+	// deploy's own slots, and point the crossing check at a run that
+	// never crossed the deploy.
+	s := newStack(t, "v0.1.0", nil)
+	s.gl.MergeTitles = []string{"Promote v0.1.0 to staging", "Promote v0.1.0 to production"}
+	epoch := time.Unix(1798450000, 0).UTC()
+	s.state.Set("v0.1.0", ReleaseState{Phase: PhaseStagingUp, DeployedAt: epoch})
+	if err := s.state.Save(s.cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	// The restart: the promoter comes back from the same state file.
+	s.reload()
+	s.staging.set("0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.suite.DeployedAts) != 1 {
+		t.Fatal("suite never ran")
+	}
+	if !s.suite.DeployedAts[0].Equal(epoch) {
+		t.Fatalf("the suite must judge against the recorded epoch %v, got %v",
+			epoch, s.suite.DeployedAts[0])
 	}
 }
 
@@ -2591,7 +2625,7 @@ func TestSuiteRunnerPassesOnlySuiteEnv(t *testing.T) {
 		TestUser: "suite",
 		TestPass: "s3cret",
 	}
-	out, err := s.Run("v0.1.0", "https://stage.example")
+	out, err := s.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2610,6 +2644,88 @@ func TestSuiteRunnerPassesOnlySuiteEnv(t *testing.T) {
 		if strings.Contains(out, banned) {
 			t.Fatalf("suite env must not contain %s; output:\n%s", banned, out)
 		}
+	}
+	// With no fixture settings the schedule checks' variables never reach
+	// the suite, so it skips them (the state before the wiring reaches the
+	// deployment manifest).
+	for _, absent := range []string{
+		"ALCOVE_SUITE_FIXTURE_REPO_URL",
+		"ALCOVE_SUITE_STATE_FILE",
+		"ALCOVE_SUITE_DEPLOYED_AT",
+	} {
+		if strings.Contains(out, absent+"=") {
+			t.Fatalf("unset fixture settings must not pass %s; output:\n%s", absent, out)
+		}
+	}
+}
+
+func TestSuiteRunnerPassesFixtureEnv(t *testing.T) {
+	// The schedule checks' settings pass exactly when configured, the
+	// optional ones only when set, and the deploy epoch only when the
+	// caller has one. The suite script prints its environment; the test
+	// asserts on it. Same repo-with-tag shape as the test above.
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte("#!/bin/sh\nenv\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	deployedAt := time.Unix(1798450000, 0)
+	s := SuiteRunner{
+		RepoURL:        "file://" + repo,
+		Command:        "./staging-tests/run.sh",
+		Timeout:        time.Minute,
+		Mode:           "decide",
+		FixtureRepoURL: "https://github.com/alcove-ai/alcove",
+		FixtureSlot:    300,
+		FixtureTimeout: 480,
+		JudgeWindow:    7200,
+		StateFile:      "/var/lib/promoter/suite-state.json",
+	}
+	out, err := s.Run("v0.1.0", "https://stage.example", deployedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ALCOVE_SUITE_FIXTURE_REPO_URL=https://github.com/alcove-ai/alcove",
+		"ALCOVE_SUITE_FIXTURE_SLOT=300",
+		"ALCOVE_SUITE_FIXTURE_TIMEOUT=480",
+		"ALCOVE_SUITE_JUDGE_WINDOW=7200",
+		"ALCOVE_SUITE_STATE_FILE=/var/lib/promoter/suite-state.json",
+		"ALCOVE_SUITE_DEPLOYED_AT=1798450000",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("suite env must contain %s; output:\n%s", want, out)
+		}
+	}
+	// The ref is unset in the runner above on purpose: the suite's own
+	// default branch name applies, so the variable must not appear.
+	if strings.Contains(out, "ALCOVE_SUITE_FIXTURE_REPO_REF=") {
+		t.Fatalf("an unset fixture ref must not pass a default; output:\n%s", out)
+	}
+	// A zero deploy time passes nothing: the rehearsal branch, where no
+	// deploy happened and the schedule-survival check must skip.
+	out, err = s.Run("v0.1.0", "https://stage.example", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "ALCOVE_SUITE_DEPLOYED_AT=") {
+		t.Fatalf("a zero deploy time must not pass ALCOVE_SUITE_DEPLOYED_AT; output:\n%s", out)
 	}
 }
 
@@ -2656,7 +2772,7 @@ echo "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
 	runner := SuiteRunner{RepoURL: "file://" + repo, Command: "./staging-tests/run.sh", Timeout: time.Minute, Mode: "report"}
 
 	// Four old keys: empty login, work checks reported as not run, release green.
-	out, err := runner.Run("v0.1.0", "https://stage.example")
+	out, err := runner.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
 		t.Fatalf("with the four old keys the suite must pass: %v", err)
 	}
@@ -2670,7 +2786,7 @@ echo "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
 
 	// Six keys: the login is passed and the work checks run.
 	runner.TestUser, runner.TestPass = "suite", "s3cret"
-	out, err = runner.Run("v0.1.0", "https://stage.example")
+	out, err = runner.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
 		t.Fatalf("with the six keys the suite must pass: %v", err)
 	}
@@ -2736,7 +2852,7 @@ echo "REPORT: staging-work checks: 0 passed, 0 failed, 1 skipped"
 		TestUser: cfg.SuiteTestUser,
 		TestPass: cfg.SuiteTestPass,
 	}
-	out, err := runner.Run("v0.1.0", "https://stage.example")
+	out, err := runner.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
 		t.Fatalf("the four-key path must run green: %v; output:\n%s", err, out)
 	}

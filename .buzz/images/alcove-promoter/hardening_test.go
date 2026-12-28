@@ -381,3 +381,99 @@ func TestLoadEnvConfigSuiteMode(t *testing.T) {
 		t.Fatalf("the internal part must refuse suite_mode: %v", err)
 	}
 }
+
+// The suite's fixture settings are public keys (public repo URLs, paths,
+// timings): they load from the public part, validate their numbers, are
+// refused in the internal part, and default so the suite keeps skipping
+// the schedule checks while they are absent.
+func TestLoadEnvConfigSuiteFixtureKeys(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_fixture_repo_url: https://github.com/alcove-ai/alcove\n"+
+		"suite_fixture_repo_ref: staging-suite-fixture\n"+
+		"suite_fixture_slot: 300\n"+
+		"suite_fixture_timeout: 480\n"+
+		"suite_judge_window: 7200\n"+
+		"suite_state_file: /var/lib/promoter/suite-state.json\n"+
+		"suite_timeout: 45m\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteFixtureRepoURL != "https://github.com/alcove-ai/alcove" ||
+		cfg.SuiteFixtureRepoRef != "staging-suite-fixture" ||
+		cfg.SuiteFixtureSlot != 300 || cfg.SuiteFixtureTimeout != 480 ||
+		cfg.SuiteJudgeWindow != 7200 ||
+		cfg.SuiteStateFile != "/var/lib/promoter/suite-state.json" ||
+		cfg.SuiteTimeout != 45*time.Minute {
+		t.Fatalf("fixture settings wrong: %+v", cfg)
+	}
+
+	// A bad number is a load error, not a silently-ignored line.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_fixture_slot: soon\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_fixture_slot") {
+		t.Fatalf("suite_fixture_slot must validate: %v", err)
+	}
+
+	// Absent, everything stays unset and the suite skips the schedule
+	// checks; suite_timeout defaults so a run is still bounded.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	cfg, err = LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteFixtureRepoURL != "" || cfg.SuiteStateFile != "" || cfg.SuiteJudgeWindow != 0 {
+		t.Fatalf("absent fixture settings must stay unset: %+v", cfg)
+	}
+	if cfg.SuiteTimeout != 30*time.Minute {
+		t.Fatalf("suite_timeout must default to 30m, got %v", cfg.SuiteTimeout)
+	}
+
+	// The internal part refuses them like any other public key.
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"suite_state_file: /tmp/x\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_state_file") {
+		t.Fatalf("the internal part must refuse the fixture keys: %v", err)
+	}
+}
+
+// The shakedown key: one public number, refused in the internal part, and
+// a shakedown without the fixture settings it drives is a load error, not
+// a shakedown that quietly skips everything it set out to prove.
+func TestLoadEnvConfigShakedownSlots(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_shakedown_slots: 20\n"+
+		"suite_fixture_repo_url: https://github.com/alcove-ai/alcove\n"+
+		"suite_fixture_slot: 300\n"+
+		"suite_state_file: /var/lib/promoter/suite-state.json\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteShakedownSlots != 20 {
+		t.Fatalf("suite_shakedown_slots must parse, got %d", cfg.SuiteShakedownSlots)
+	}
+
+	// Without the fixture settings the shakedown could only ever skip.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_shakedown_slots: 20\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_fixture_repo_url") {
+		t.Fatalf("a shakedown without the fixture settings must not load: %v", err)
+	}
+
+	// A negative count is a load error too.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_shakedown_slots: -1\n"+
+		"suite_fixture_repo_url: https://github.com/alcove-ai/alcove\n"+
+		"suite_fixture_slot: 300\n"+
+		"suite_state_file: /var/lib/promoter/suite-state.json\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_shakedown_slots") {
+		t.Fatalf("a negative suite_shakedown_slots must not load: %v", err)
+	}
+
+	// The internal part refuses it like any other public key.
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"suite_shakedown_slots: 20\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_shakedown_slots") {
+		t.Fatalf("the internal part must refuse the shakedown key: %v", err)
+	}
+}

@@ -54,6 +54,13 @@ type ReleaseState struct {
 	// updated_at cannot serve, because every later repost is newer than
 	// the approval.
 	StoppedAt time.Time `json:"stopped_at,omitempty"`
+	// DeployedAt is the moment this release's version was first seen
+	// healthy on staging, recorded once and reused after a restart: the
+	// suite's schedule-survival walk judges slots against the deploy that
+	// actually happened, so a promoter restart between the deploy and the
+	// suite must not move the epoch later — that would forgive the
+	// deploy's own slots to a run that never crossed the deploy.
+	DeployedAt time.Time `json:"deployed_at,omitempty"`
 }
 
 // DequeuedPR is a pull request the promoter cancelled from the merge

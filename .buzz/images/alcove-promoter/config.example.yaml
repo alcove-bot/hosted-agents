@@ -83,6 +83,31 @@ hold_production: true
 # defaults to report.
 suite_mode: report
 
+# The suite's schedule checks (the fixture agent the staging Bridge must
+# schedule on its own, and the survival walk across releases). All public
+# values, so all live here in the reviewed part, never in the Vault entry.
+# While suite_fixture_repo_url is absent the suite skips both schedule
+# checks (a visible SKIP beside the other results) and releases keep
+# flowing; like suite_mode, these keys reach the deployment only in the
+# same pull request as the image pin that reads them.
+# suite_fixture_repo_url: https://github.com/alcove-ai/alcove
+# suite_fixture_repo_ref: staging-suite-fixture
+# suite_fixture_slot: 300          # the fixture cron's slot, seconds
+# suite_fixture_timeout: 480       # the fixture run's timeout, seconds
+# suite_judge_window: 3600         # how far back slots are judged, seconds
+# suite_state_file: /var/lib/promoter/suite-state.json
+# suite_timeout: 30m               # bounds one suite run; the schedule
+#                                  # checks add roughly a slot of waiting
+
+# The shakedown: while suite_shakedown_slots is set, the promoter runs the
+# schedule checks on its own, outside any release — two suite runs against
+# the version staging already has, in report mode, with the suite's state
+# file kept apart — and release runs get no fixture settings, so they keep
+# skipping and releases keep flowing. The pin PR after a green shakedown
+# removes this key and turns the real settings on. Unset means no shakedown.
+# suite_shakedown_slots: 20         # slots judged by the shakedown's second
+#                                  # run; the promoter waits them out first
+
 # A hold set by a production failure never lifts by itself: staging was green
 # for the release that broke production too. It ends with this reviewed
 # one-line pull request, naming a release strictly newer than the one that
