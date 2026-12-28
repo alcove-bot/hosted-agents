@@ -16,17 +16,21 @@ User management is open (Brian, 2026-12-27, relayed by Brian's Claude:
 "I'd like alcove dev to be able to manage users fully and handle this kind
 of stuff first and then use that to do all this stuff", beside 3b66fbde):
 the five `users` subcommands the CLI has today (list, create, delete,
-reset-password, set-admin) are named one by one, and teams member add and
-remove are allowed with them, because putting a new user into the team that
-owns the schedules is part of managing users. A `users` subcommand added to
-the CLI tomorrow is refused until someone decides, like every other group.
+reset-password, set-admin) are named one by one. A `users` subcommand added
+to the CLI tomorrow is refused until someone decides, like every other
+group. Teams membership add and remove stay refused: reading another
+team's schedules needs no membership, and an admin reaching a team through
+`--team` by ID is the path instead (Brian's Claude, 2026-12-28).
 `--password-out`/`--token-out` with `-` (stdout) is refused on both paths:
 through the broker, stdout goes back into the session, so the secret would
 land in its transcript; and the only destination allowed is a normalized
 absolute file path under the broker's own /home/agent, because the broker's
 state volume is mounted writable and the session reads that same volume, so
 a password written anywhere else would be readable from the session
-(Brian's Claude, 2026-12-27). `login`, `config` and run control stay
+(Brian's Claude, 2026-12-27). Every occurrence of these flags is checked,
+not only the first: a command may carry both, or the same flag twice, and a
+forbidden second destination hid behind a valid first one (Brian's Claude,
+2026-12-28). `login`, `config` and run control stay
 refused, and the other writes outside run control (catalog, credentials,
 agent repos) are refused too: they are not user management.
 
@@ -51,7 +55,7 @@ GROUPS = {"workflows", "agents", "teams", "catalog", "credentials", "users"}
 READ_GROUP = {
     "workflows": {"list", "runs", "export"},
     "agents": {"list", "check-credentials", "repos"},
-    "teams": {"list", "add-member", "remove-member"},
+    "teams": {"list"},
     "catalog": {"list", "search", "items"},
     "credentials": {"list"},
     # The five users subcommands are named, not the whole group: the guard's
@@ -96,25 +100,41 @@ SECRET_OUT_FLAGS = {"--password-out", "--token-out"}
 SECRET_OUT_DIR = "/home/agent"
 
 
-def secret_out_destination(argv):
-    """The first secret-out flag and the destination it was given, if any."""
-    for i, a in enumerate(argv):
-        flag, eq, val = a.partition("=")
+def secret_out_destinations(argv):
+    """Every secret-out flag and the destination it was given, in order.
+
+    All of them, not only the first: a command may carry both
+    --password-out and --token-out, or the same flag twice, and checking
+    only the first let a forbidden later destination through.
+    """
+    i = 0
+    while i < len(argv):
+        flag, eq, val = argv[i].partition("=")
         if flag not in SECRET_OUT_FLAGS:
+            i += 1
             continue
         if eq:
-            return flag, val
-        if i + 1 < len(argv):
-            return flag, argv[i + 1]
-        return flag, None
-    return None, None
+            yield flag, val
+            i += 1
+        elif i + 1 < len(argv):
+            yield flag, argv[i + 1]
+            i += 2
+        else:
+            yield flag, None
+            i += 1
 
 
 def secret_out_violation(argv):
-    """Why the secret-out destination is not allowed, or None if it is."""
-    flag, val = secret_out_destination(argv)
-    if not flag:
-        return None
+    """Why a secret-out destination is not allowed, or None if all are."""
+    for flag, val in secret_out_destinations(argv):
+        why = _destination_violation(flag, val)
+        if why:
+            return why
+    return None
+
+
+def _destination_violation(flag, val):
+    """Why one secret-out destination is not allowed, or None if it is."""
     if val is None or val == "":
         return f"'{flag}' was given no file path"
     if val == "-":
@@ -202,8 +222,8 @@ def self_test():
         (["agents", "sync"], 2),
         (["agents", "run", "needs-planning"], 2),
         (["teams", "list"], 0),
-        (["teams", "add-member", "t", "u"], 0),
-        (["teams", "remove-member", "t", "u"], 0),
+        (["teams", "add-member", "t", "u"], 2),
+        (["teams", "remove-member", "t", "u"], 2),
         (["teams", "use", "t"], 2),
         (["teams", "create", "t"], 2),
         (["teams", "delete", "t"], 2),
@@ -232,6 +252,16 @@ def self_test():
         (["users", "create", "bob", "--password-out", "/home/agent"], 2),
         (["users", "reset-password", "bob", "--token-out", "-"], 2),
         (["--team", "X", "users", "create", "bob", "--password-out", "-"], 2),
+        # Every occurrence is checked, not only the first (Brian's Claude,
+        # 2026-12-28).
+        (["users", "create", "bob", "--token-out", "/home/agent/t",
+          "--password-out", "/state/rh/pw"], 2),
+        (["users", "create", "bob", "--password-out", "/home/agent/a",
+          "--password-out", "-"], 2),
+        (["users", "create", "bob", "--token-out=/home/agent/t",
+          "--password-out=/state/rh/pw"], 2),
+        (["users", "create", "bob", "--password-out", "/home/agent/a",
+          "--token-out", "/home/agent/b"], 0),
         (["catalog", "list"], 0),
         (["catalog", "search", "x"], 0),
         (["catalog", "items", "src"], 0),

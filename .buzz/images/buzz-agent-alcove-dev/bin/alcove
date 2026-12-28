@@ -38,9 +38,11 @@
 # check-credentials, logs, status) stays open, and user management is open
 # (Brian, 2026-12-27, relayed by Brian's Claude, beside 3b66fbde): the five
 # `users` subcommands by name (list, create, delete, reset-password,
-# set-admin) plus teams member add and remove, so the admin can put a new
-# user into the team that owns the schedules; a users subcommand added
-# tomorrow is refused until someone decides. --password-out/--token-out
+# set-admin); a users subcommand added
+# tomorrow is refused until someone decides, and teams membership add and
+# remove stay refused: reading another team's schedules needs no
+# membership, an admin reaches a team through --team by ID instead.
+# --password-out/--token-out
 # is refused on both paths unless it names a normalized absolute file path
 # under the broker's own /home/agent: through the broker, stdout (`-`) goes
 # back into the session transcript, and the broker's state volume is
