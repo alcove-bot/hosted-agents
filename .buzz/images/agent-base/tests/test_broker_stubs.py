@@ -1168,6 +1168,29 @@ class ForwardingTest(unittest.TestCase):
                 (["agents", "run", "needs-planning"], 2),
                 (["login"], 2),
                 (["teams", "add-member", "t", "u"], 2),
+                (["teams", "remove-member", "t", "u"], 2),
+                (["teams", "use", "t"], 2),
+                (["users", "list"], 0),
+                (["users", "create", "bob"], 0),
+                (["users", "delete", "bob", "--confirm"], 0),
+                (["users", "reset-password", "bob"], 0),
+                (["users", "set-admin", "bob", "true"], 0),
+                (["users", "something-new"], 2),
+                (["users", "create", "bob", "--password-out", "/home/agent/pw"], 0),
+                (["users", "create", "bob", "--token-out", "/home/agent/sub/tok",
+                  "--password-out", "/home/agent/pw"], 0),
+                (["users", "create", "bob", "--password-out", "/secrets/pw"], 2),
+                (["users", "create", "bob", "--password-out", "-"], 2),
+                (["users", "create", "bob", "--password-out=-"], 2),
+                (["users", "create", "bob", "--password-out", "secrets/pw"], 2),
+                (["users", "create", "bob", "--password-out", "/home/agent/../pw"], 2),
+                (["users", "reset-password", "bob", "--token-out", "-"], 2),
+                (["users", "create", "bob", "--token-out", "/home/agent/t",
+                  "--password-out", "/state/rh/pw"], 2),
+                (["users", "create", "bob", "--password-out", "/home/agent/a",
+                  "--password-out", "-"], 2),
+                (["users", "create", "bob", "--token-out=/home/agent/t",
+                  "--password-out=/state/rh/pw"], 2),
                 (["credentials", "create"], 2),
                 (["--team", "X", "workflows", "runs"], 0),
                 (["--team", "X", "workflows", "list"], 0),
@@ -1184,6 +1207,8 @@ class ForwardingTest(unittest.TestCase):
                     self.assertNotIn("forwarded", p.stdout, f"{args}: a refusal must not forward")
                     if args[0] in ("login", "logout", "config", "profile"):
                         self.assertIn("credentials", p.stderr, f"{args}: the refusal says why")
+                    elif any("--password-out" in a or "--token-out" in a for a in args):
+                        self.assertIn("2026-12-27", p.stderr, f"{args}: the refusal names the review decision")
                     else:
                         self.assertIn("3b66fbde", p.stderr, f"{args}: the refusal names the decision")
                 else:
