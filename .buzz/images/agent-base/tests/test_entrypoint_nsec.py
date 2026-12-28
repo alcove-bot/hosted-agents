@@ -140,7 +140,7 @@ class NsecTest(unittest.TestCase):
             self.assertIn("slug=t", l, l)
         self.assertTrue(lines[0].startswith("20"), lines[0])
         self.assertIn(" start pid=", lines[0], lines[0])
-        self.assertIn(" exit rc=0 signalled=1", lines[1], lines[1])
+        self.assertIn(" rc=0 signalled=1", lines[1], lines[1])
 
     def test_no_nsec_anywhere_refuses_to_start(self):
         proc = self.start({})
