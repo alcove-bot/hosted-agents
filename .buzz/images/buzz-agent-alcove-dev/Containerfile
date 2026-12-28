@@ -45,8 +45,8 @@ ARG GLAB_VERSION=1.100.0-r2
 ARG GH_VERSION=2.97.0-r2
 ARG OC_VERSION=4.16.20
 ARG OC_SHA256=7762c0ad23897772887f0d74e7593005565738fa660765a7e8110974fa4a12d8
-ARG ALCOVE_VERSION=v0.63.22
-ARG ALCOVE_SHA256=36cf688670bcd67a6c90d2bf04900b61a9f9c6219d54b0c3afe674209ef5ece3
+ARG ALCOVE_VERSION=v0.63.24
+ARG ALCOVE_SHA256=821f1a180b130189eaaa76728f2ac91dbfa7a65fabd55edbd183bd9c39f2384e
 
 RUN apk add --no-cache gcompat tar "glab=${GLAB_VERSION}" "github-cli=${GH_VERSION}" \
  && curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux-${OC_VERSION}.tar.gz" \
