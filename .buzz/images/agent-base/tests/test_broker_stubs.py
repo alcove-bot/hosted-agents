@@ -1897,6 +1897,9 @@ MANIFEST_ROUTES = [
     [r"^alcove teams list", "alcove_teams.json"],
     [r"^alcove --team (\S+) schedules list", "alcove_schedules_{0}.json"],
     [r"^alcove --team (\S+) list --since", "alcove_sessions_{0}.json"],
+    # The leftover check reads with no time limit (review, 2026-12-28): a
+    # schedule that worked for months and broke is bad, not a leftover.
+    [r"^alcove --team (\S+) list$", "alcove_sessions_all_{0}.json"],
     # The wake source resolves a release tag to its commit (target_commitish
     # is only the text "main"), then reads the statuses on that commit.
     [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],
@@ -1985,6 +1988,9 @@ class StubSource:
         # through the alcove stub; with no teams it sees nothing and stays
         # quiet. A test that wants schedules overwrites these.
         self.write("alcove_teams.json", {"teams": []})
+        # The leftover check's no-limit read: no completed run ever. A
+        # test wanting a once-good schedule overwrites this.
+        self.write("alcove_sessions_all_team-a.json", {"sessions": []})
         self.write("release_latest.json",
                    {"tag_name": "v0.63.11", "published_at": "2026-12-01T00:00:00Z"})
 
@@ -2396,6 +2402,31 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("alcove_sessions_team-a.json",
                        sessions_from("error", "never-worked"))
         self.assertEqual(self.run_gate(stall=big_stall), [])
+
+        # A schedule whose last good run is older than the 26 h window is
+        # bad, not a leftover (review, 2026-12-28): the leftover check
+        # reads the same team's sessions with no time limit, and a
+        # completed run from a month ago says it once worked.
+        self.src.write("alcove_schedules_team-a.json", {"schedules": [
+            {"name": "nightly", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600},
+            {"name": "never-worked", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600},
+            {"name": "used-to-work", "cron": "*/5 * * * *", "enabled": True,
+             "timeout": 600}], "count": 3})
+        self.src.write("alcove_sessions_all_team-a.json", {"sessions": [
+            {"task_name": "used-to-work",
+             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                         time.gmtime(self.t - 30 * 86400)),
+             "status": "completed"}]})
+        self.src.write("alcove_sessions_team-a.json",
+                       sessions_from("error", "used-to-work"))
+        self.t += 7200
+        lines = self.run_gate(stall=big_stall)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(
+            "Production schedule used-to-work went bad"), lines[0])
+        self.assertNotIn("leftover", lines[0], lines[0])
     def test_stall_wakes_only_on_a_verified_yes(self):
         # The record sits past the first 100 comments, the linked comment is
         # decko's, so the goal counts as approved and the stall brief fires.
