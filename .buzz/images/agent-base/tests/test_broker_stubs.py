@@ -140,6 +140,20 @@ class ForwardingTest(unittest.TestCase):
     def test_alcove_dev(self):
         for name in ("alcove", "oc-ro", "reach-selftest"):
             self.check("buzz-agent-alcove-dev", name)
+        # alcove-sched-loop forwards through subprocess.run, not exec, so
+        # the same invariant spelled for its shape: the BROKER_MODE guard
+        # decides session path (broker-client) before sidecar path
+        # (secret read), and no secret is touched before the guard.
+        src, path = wrapper("buzz-agent-alcove-dev", "alcove-sched-loop")
+        self.assertIn("BROKER_MODE", src, f"{path} has no BROKER_MODE guard")
+        guard = src.index("BROKER_MODE")
+        fwd = src.index('"broker-client"')
+        self.assertLess(guard, fwd, f"{path}: the guard must come first")
+        # the loop builds its secret dir with os.path.join, so the marker
+        # is the env name that opens it
+        secret = src.find("AGENT_SECRET_DIR")
+        if secret != -1:
+            self.assertLess(fwd, secret, f"{path} touches a secret path before forwarding")
         # glab delegates its broker forward to gh-file-args, the same as gh.
         src, path = wrapper("buzz-agent-alcove-dev", "glab")
         self.assertIn("BROKER_MODE", src, path)
@@ -391,6 +405,10 @@ class ForwardingTest(unittest.TestCase):
                 fwd.update(re.findall(
                     r'execvp\("broker-client", \["broker-client", "([a-z0-9-]+)"',
                     src))
+                # python subprocess.run with a literal first arg, the way
+                # alcove-sched-loop posts its findings
+                fwd.update(re.findall(
+                    r'subprocess\.run\(\["broker-client", "([a-z0-9-]+)"', src))
                 if not fwd and 'execvp("broker-client", ["broker-client", tool]' in src:
                     fwd = {"gh", "glab"}
                 for tool in fwd:

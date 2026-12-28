@@ -1,0 +1,31 @@
+#!/bin/bash
+# Memory sampler requested by Brian's Claude 2026-12-28 (bench thread
+# 5b38c8e9): per-minute samples of cgroup current/peak and the largest
+# process, written to the state volume, keeping the last two days.
+# Started by alcove-entrypoint (Brian's Claude, 2026-12-28, thread
+# b2c49109) so it always runs from container start instead of being
+# restarted by hand after every restart. Pod-scoped: records container
+# start and hostname beside every sample so a restart is visible.
+# 1 sample/minute -> 2 days ~ 2880 lines; keep 3000.
+# Non-fatal by design: a bad read records "unknown", never kills boot.
+
+LOG="${ALCOVE_MEM_SAMPLE_LOG:-/state/mem-samples.log}"
+TMP="$LOG.tmp"
+INTERVAL=60
+KEEP_LINES=3000
+HOST=$(cat /etc/hostname 2>/dev/null || echo unknown)
+
+while true; do
+    cur=$(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo unknown)
+    peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo unknown)
+    big=$(for p in /proc/[0-9]*; do r=$(awk '/^VmRSS:/{print $2}' "$p/status" 2>/dev/null); [ -n "$r" ] && echo "$r $(cat "$p/comm" 2>/dev/null)"; done | sort -rn | head -1)
+    # anon from memory.stat (the kill rule's counter; memory.current also
+    # counts file cache), and the number of claude processes.
+    anon=$(awk '$1=="anon"{print $2}' /sys/fs/cgroup/memory.stat 2>/dev/null)
+    nclaude=$(ls -d /proc/[0-9]*/exe 2>/dev/null | xargs -r -n1 readlink 2>/dev/null | grep -c claude)
+    [ -z "$nclaude" ] && nclaude=0
+    cstart=$(stat -c %Y /proc/1 2>/dev/null || echo 0)
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) host=$HOST cur=${cur} peak=${peak} anon=${anon:-unknown} nclaude=${nclaude} biggest=${big:-unknown} container_start=${cstart}" >> "$LOG"
+    tail -n "$KEEP_LINES" "$LOG" > "$TMP" 2>/dev/null && mv "$TMP" "$LOG"
+    sleep "$INTERVAL"
+done

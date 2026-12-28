@@ -49,5 +49,63 @@ export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 # handoff the base entrypoint performs, and never prints it.
 ( reach-selftest --post || true ) &
 
+# The production schedule check on its own clock (Brian's Claude,
+# 2026-12-28): alcove-sched-loop wakes every 5 minutes with no model call
+# and decides itself whether the hour is up or a production deploy
+# happened, because inside the gate's tick the check went silent exactly
+# when the session pool was busy, which is when releases happen. The loop
+# owns the schedule state file; the gate only reads it. It posts a finding
+# itself when no gate tick comes (through the broker, like
+# reach-selftest) and holds no credential: it reads the schedules through
+# the alcove wrapper stub, and its buzz identity is read into the
+# environment of a single buzz call in the sidecar, never printed.
+# Non-fatal and backgrounded, so a loop crash never delays or blocks
+# boot; the loop logs to stderr, which OpenShift keeps with the pod.
+( alcove-sched-loop || true ) &
+
+# The memory sampler (Brian's Claude, 2026-12-28, bench thread 5b38c8e9):
+# one sample per minute of cgroup cur/peak, anon, claude process count and
+# the largest process, with hostname and container start, to
+# /state/mem-samples.log (last two days kept by the script itself).
+# Entrypoint-started so it exists from container start; before, it was
+# restarted by hand after every restart and the gap around the restart
+# was exactly the evidence that went missing. Same non-fatal rule as
+# the sched loop.
+( alcove-mem-sample-loop || true ) &
+
+# Start/exit trace (Brian's Claude, 2026-12-28, bench thread b2c49109):
+# two unexplained container ends in one morning left no trace on the
+# state volume, because agent-entrypoint exec'd away and buzz-acp's exit
+# code died with the pod log. So this wrapper stays resident instead of
+# exec'ing: it appends one line at every start and every exit it can
+# see. A SIGKILL leaves no exit line, and that absence is itself the
+# finding. The TERM/INT traps forward to agent-entrypoint within
+# milliseconds, so its hold logic (which counts from its own signal
+# receipt) still runs the stop path unchanged.
+TRACE_DIR=/state/restart
+TRACE="$TRACE_DIR/entrypoint-trace.log"
+trace() {
+  printf '%s host=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(cat /etc/hostname 2>/dev/null || echo unknown)" "$*" >> "$TRACE" 2>/dev/null
+}
+trace "start pid=$$ ppid=$PPID"
+sig=none
+forward() {
+  sig=$1
+  trace "forwarding signal $1"
+  kill -s "$1" "$ENTRY" 2>/dev/null
+}
+trap 'forward TERM' TERM
+trap 'forward INT' INT
+
 # The base entrypoint reads nsec, installs the git definition and starts buzz-acp.
-exec /usr/local/bin/agent-entrypoint "$@"
+/usr/local/bin/agent-entrypoint "$@" &
+ENTRY=$!
+# Each interrupted wait returns 128+signal; re-wait until the child is
+# really gone, so rc is its true exit status, then record it.
+while :; do
+  wait "$ENTRY"; rc=$?
+  kill -0 "$ENTRY" 2>/dev/null || break
+done
+trace "exit agent-entrypoint-exit=$rc signal=$sig"
+exit "$rc"

@@ -16,7 +16,7 @@
 # ghcr.io/pulp/buzz-agent-alcove-dev.
 #
 # v0.1.0 is the first tag: launch image for the DESIGN go-live steps.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.11@sha256:b89c58e103ac4eee839aaaf28cd7e486624f821bfbcc3172dd391da813c77628
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.12@sha256:a8e3f2d415522014129070a21c24d309119ff008f0bd1bd243cb0436767252e4
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 
@@ -81,6 +81,8 @@ RUN chmod 0755 /usr/local/bin/alcove-entrypoint /usr/local/bin/gh \
       /usr/local/bin/alcove-gate \
       /usr/local/bin/alcove-run-guard \
       /usr/local/bin/goal-yes /usr/local/bin/gh-area-guard \
+      /usr/local/bin/alcove-sched-loop \
+      /usr/local/bin/alcove-mem-sample-loop \
       /usr/local/bin/secret-guard /usr/local/bin/reach-selftest \
  && chmod 0644 /opt/agent/managed-settings.json \
  && chmod -R go-w /opt/agent \

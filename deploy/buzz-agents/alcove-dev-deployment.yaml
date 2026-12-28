@@ -99,7 +99,10 @@ spec:
         - name: TRANSCRIPTS_ROOT
           value: /state
         - name: BROKER_TOOLS
-          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest
+          # alcove-sched-loop: the production schedule loop posts its own
+          # findings through the broker when no gate tick comes, the same
+          # forward reach-selftest uses for its boot table.
+          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest,alcove-sched-loop
         resources:
           requests:
             cpu: 100m
