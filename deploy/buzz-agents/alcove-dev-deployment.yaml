@@ -64,7 +64,7 @@ spec:
       # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:bbfeaaeb098ada5cbcd1b3e17b45c880314a64fd0a29d89482a72b46b257a1f8  # v0.1.15, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf  # v0.1.16, registry digest
         imagePullPolicy: IfNotPresent
         restartPolicy: Always
         command:
@@ -159,8 +159,8 @@ spec:
         # fix and the fast stop, so this restart waited for cos-rh's build;
         # the registry digest above is cos-rh's build of v0.1.11.
         # Rollback digest:
-        # cd6185feb288a028cf34a7385962b642da1a4e2e8c9cfa01343452ff20f6adcd (v0.1.14).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:bbfeaaeb098ada5cbcd1b3e17b45c880314a64fd0a29d89482a72b46b257a1f8  # v0.1.15, registry digest
+        # bbfeaaeb098ada5cbcd1b3e17b45c880314a64fd0a29d89482a72b46b257a1f8 (v0.1.15).
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf  # v0.1.16, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -171,7 +171,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.15
+          value: v0.1.16
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
