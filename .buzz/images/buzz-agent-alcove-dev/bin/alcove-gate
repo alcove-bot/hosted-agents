@@ -51,19 +51,28 @@ model call:
                   #alcove-bench (a mention already wakes the agent event
                   driven, so those are skipped here)
   schedule       at most once an hour, and right after each production
-  health         deploy, every team's schedules and their fired sessions
-                  (through the alcove wrapper, so the token stays in the
-                  sidecar; Brian's Claude, 2026-12-27: no new account).
-                  Each enabled cron schedule is judged by its own cron:
-                  a slot is good when any of its entries completed; a
-                  schedule that misses or fails a slot while another was
-                  good is bad, and one whose every slot fired with no good
-                  entry ever is an always-failing leftover, listed once
-                  for a person, not an outage. The check keeps its own
-                  state and wakes only when a schedule goes bad or
-                  recovers, once per transition, and separates new
-                  failures from pre-existing ones by the newest release's
-                  published time.
+  health         deploy, the watched teams' schedules and their fired
+                  sessions (through the alcove wrapper, so the token stays
+                  in the sidecar; Brian's Claude, 2026-12-27: no new
+                  account). The watched teams are fixed ids in code, never
+                  an enumeration of teams list: the admin login's list
+                  holds only its own workspaces, so enumeration was blind
+                  to Hosted Pulp while the check looked healthy and saw
+                  nothing (Brian's Claude, 2026-12-28). A team that cannot
+                  be read is a finding of its own, never silence, and a
+                  schedule that was there last time and is gone now is a
+                  finding whatever its verdict was. Each enabled cron
+                  schedule is judged by its own cron: a slot is good when
+                  any of its entries completed; a schedule that misses or
+                  fails a slot while another was good is bad, and one whose
+                  every slot fired with no good entry ever is an
+                  always-failing leftover, listed once for a person, not
+                  an outage. The check keeps its own state and wakes only
+                  when a schedule goes bad or recovers, once per
+                  transition, and separates new failures from pre-existing
+                  ones by the newest release's published time. Schedules
+                  known to fail since before the check existed are
+                  reported once as known and again only when they change.
 
 with the last state it saw (GATE_STATE, json on the state volume). The first
 look at a source only records; a change after that prints one brief line per
@@ -1261,14 +1270,34 @@ def _iso(t):
 # that goes bad separates new failures (first bad slot after the
 # production deploy, taken from the bridge pod's own age: the GitHub
 # release is earlier) from pre-existing ones. A schedule is judged by its
-# name across every team: a slot is good when any of its entries, in any
-# team, has a good run in the slot (goal 11, criterion 5). A schedule with
-# no good run ever, in any entry, is an always-failing leftover (goal 11:
-# listed once for a person to clean up, not an outage). The first look
-# reports what is bad right now instead of only recording.
+# name across the watched teams: a slot is good when any of its entries,
+# in any team, has a good run in the slot (goal 11, criterion 5). A
+# schedule with no good run ever, in any entry, is an always-failing
+# leftover (goal 11: listed once for a person to clean up, not an
+# outage). The first look reports what is bad right now instead of only
+# recording.
 # GATE_SCHEDULE_CHECK_S=0 turns the check off (tests, scratch looks).
 
 SCHEDULE_CHECK_S = int(os.environ.get("GATE_SCHEDULE_CHECK_S", "3600"))
+
+# The teams the check watches, fixed in code (Brian's Claude, 2026-12-28):
+# the admin login's `teams list` returns only the login's own workspaces,
+# so enumerating it was blind to Hosted Pulp while explicit-id reads
+# worked, and the check looked healthy while it saw nothing. Ids, not
+# names: an explicit id reads a team the login's teams list does not show.
+SCHEDULE_TEAMS = (
+    ("Hosted Pulp", "e04ed342-b74a-4246-a90a-e03a02913a9e"),
+    ("Alcove Development", "d41f3249-f057-4812-9eea-8b675f4b9d77"),
+)
+
+# Schedules failing since before this check existed (Brian's Claude,
+# 2026-12-28): each is reported once as known and again only when it
+# changes, so a person is told what is already broken without a repeat
+# alarm every hour.
+KNOWN_FAILING = {
+    "Pulp Task Monitor": "failing all day before the schedule check existed",
+    "Akamai Report": "failing before the schedule check existed",
+}
 SCHEDULE_MAX_WINDOW_S = 26 * 3600  # a gap in runs judges one day back, no more
 SCHEDULE_SLOT_SLACK_S = 600        # a slot is judged only after its timeout plus this
 GOOD_SESSION_STATUS = "completed"
@@ -1292,27 +1321,35 @@ def alcove_json(args, timeout=120):
 
 
 def bridge_schedules():
-    """Every team's schedules and each team's recent sessions, as the admin
-    login sees them. The scheduler stamps a fired session with the
-    schedule's name (task_name), so sessions are matched to schedules by
-    task_name. The CLI follows the API's pages with --since, so the whole
-    window is fetched, not just the first 50 sessions."""
-    teams = alcove_json(["teams", "list"]).get("teams") or []
-    out = []
-    for t in teams:
-        name = t.get("name")
-        if not name:
-            continue
-        scheds = alcove_json(["--team", name, "schedules", "list"]).get("schedules") or []
-        if not scheds:
-            continue
-        sess = alcove_json(["--team", name, "list", "--since",
-                            f"{SCHEDULE_MAX_WINDOW_S}s"]).get("sessions") or []
-        out.append((name, scheds, sess))
-    return out
+    """The watched teams' schedules and each team's recent sessions, as the
+    admin login sees them, plus the teams it could not read. The scheduler
+    stamps a fired session with the schedule's name (task_name), so
+    sessions are matched to schedules by task_name. The CLI follows the
+    API's pages with --since, so the whole window is fetched, not just the
+    first 50 sessions. The teams are the fixed SCHEDULE_TEAMS ids, never
+    an enumeration of `teams list`: the admin login's list holds only its
+    own workspaces, so enumeration was blind to Hosted Pulp while the
+    check looked healthy and saw nothing (2026-12-28). A team whose read
+    fails is returned in unreadable, a finding of its own, never silence
+    (Brian's Claude, 2026-12-28)."""
+    out, unreadable = [], []
+    for name, team_id in SCHEDULE_TEAMS:
+        try:
+            scheds = alcove_json(["--team", team_id, "schedules", "list"]).get("schedules") or []
+            sess = alcove_json(["--team", team_id, "list", "--since",
+                                f"{SCHEDULE_MAX_WINDOW_S}s"]).get("sessions") or []
+            out.append((name, scheds, sess))
+        except Exception as e:
+            unreadable.append((name, str(e)[:160]))
+    return out, unreadable
 
 
 def bridge_sessions_all(team, name):
+    # The team arrives as its display name (the health entries carry
+    # names), but the CLI's --team wants the fixed id: a name the admin
+    # login's teams list does not show is exactly what cannot be read by
+    # name on this login (2026-12-28).
+    team = {n: i for n, i in SCHEDULE_TEAMS}.get(team, team)
     """One schedule name's completed runs with no time limit, for the
     leftover check: a schedule that worked for months and broke ten days
     ago is bad, not a leftover, and the 26 h window cannot see its last
@@ -1470,13 +1507,34 @@ def schedule_check(state, now, brief, pods_changed):
     if not pods_changed and now - last < SCHEDULE_CHECK_S:
         return
     try:
-        teams = bridge_schedules()
+        teams, unreadable = bridge_schedules()
     except Exception:
         # A broken read retries in an hour, not on the next five-minute
         # tick; failed() still says it once.
         state["schedule_check_last"] = now
         raise
     state["schedule_check_last"] = now
+
+    # A team that cannot be read is a finding of its own, never silence
+    # (Brian's Claude, 2026-12-28): the check once looked healthy while it
+    # saw nothing. Readability is tracked like a verdict, one line per
+    # transition, so a team that stays unreadable is not re-alarmed every
+    # hour but its schedules are never silently skipped either.
+    unread = dict(unreadable)
+    team_health = {name: ("unreadable" if name in unread else "read")
+                   for name, _ in SCHEDULE_TEAMS}
+    old_teams = state.get("schedule_teams") or {}
+    for name, th in sorted(team_health.items()):
+        was = old_teams.get(name)
+        if was == th:
+            continue
+        if th == "unreadable":
+            brief.append(f"Production schedule check cannot read team {name}: "
+                         f"{unread[name]}. Its schedules are not checked; "
+                         "the gate says this once per transition.")
+        elif was == "unreadable":
+            brief.append(f"Production schedule check reads team {name} again.")
+    state["schedule_teams"] = team_health
 
     # Group every team's schedule entries by schedule name: a name is
     # judged by whether any of its entries, in any team, had a good run
@@ -1550,15 +1608,23 @@ def schedule_check(state, now, brief, pods_changed):
     def report(name, h, first_look):
         v = h["verdict"]
         if v == "bad":
-            age = ("new since" if h["first_bad"] and deploy and h["first_bad"] >= deploy
-                   else "pre-existing at" if deploy else "unknown against")
+            if name in KNOWN_FAILING:
+                # Known to fail since before this check existed (Brian's
+                # Claude, 2026-12-28): said once as known, then only on
+                # change, so it is not re-alarmed every hour.
+                age = f"known-failing: {KNOWN_FAILING[name]}"
+            else:
+                age = ("new since the production deploy"
+                       if h["first_bad"] and deploy and h["first_bad"] >= deploy
+                       else "pre-existing at the production deploy" if deploy
+                       else "unknown against the production deploy")
             went = "is bad" if first_look else "went bad"
             when = (time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(h["first_bad"]))
                     if h["first_bad"] else "an unjudged slot")
             runs = h.get("first_bad_runs")
             what = ("no run at all" if not runs
                     else "runs ending " + ", ".join(sorted(set(runs))))
-            brief.append(f"Production schedule {name} {went} ({age} the production deploy): "
+            brief.append(f"Production schedule {name} {went} ({age}): "
                          f"its slot starting {when} had {what}. The gate wakes once per "
                          "transition; the schedule needs a person to look.")
         elif v == "leftover":
@@ -1583,10 +1649,12 @@ def schedule_check(state, now, brief, pods_changed):
             report(name, h, False)
         elif was in ("bad", "leftover") and h["verdict"] == "good":
             brief.append(f"Production schedule {name} recovered: every judged cron slot has a good run again.")
-    # schedules that vanished while bad also recover into silence; say so once
+    # A schedule that was there last time and is gone now is a finding of
+    # its own whatever its verdict was (Brian's Claude, 2026-12-28); say so
+    # once, with what it was.
     for name in sorted(set(old) - set(health)):
-        if old[name].get("verdict") in ("bad", "leftover"):
-            brief.append(f"Production schedule {name} is gone (deleted or no longer visible) while it was {old[name]['verdict']}.")
+        brief.append(f"Production schedule {name} is gone (deleted or no "
+                     f"longer visible); it was {old[name].get('verdict')}.")
     state["schedules"] = health
 
 
@@ -2318,8 +2386,9 @@ def self_test():
     globals()["bridge_sessions_all"] = lambda team, name: []  # nothing good ever
     sched5 = sched_fixture("nightly", "*/5 * * * *")
 
-    def bridge_with(sessions, teams=(("team-a", []),)):
-        return lambda: [(team, [dict(sched5)], list(sessions)) for team, _ in teams]
+    def bridge_with(sessions, teams=(("team-a", []),), unreadable=()):
+        base = [(team, [dict(sched5)], list(sessions)) for team, _ in teams]
+        return lambda: (base, list(unreadable))
 
     def fires_between(expr, a, b):
         return cron_fires(expr, a, b)
@@ -2391,14 +2460,14 @@ def self_test():
     st2 = {"prod_deploy": 0}
     brief = []
     sched_b = sched_fixture("nightly", "*/5 * * * *", created=t)
-    globals()["bridge_schedules"] = lambda: [
+    globals()["bridge_schedules"] = lambda: ([
         ("team-a", [dict(sched_b)],
          [sess("nightly", t + 60, "error")]),
         ("team-b", [dict(sched_b)],
          [sess("nightly", t + 60, "completed")]
          + [sess("nightly", f + 60, "completed")
             for f in cron_fires("*/5 * * * *", t + 300, now1)]),
-    ]
+    ], [])
     schedule_check(st2, now1, brief, pods_changed=False)
     check("any team's good run makes the slot good",
           st2["schedules"]["nightly"]["verdict"], "good")
@@ -2433,12 +2502,93 @@ def self_test():
     globals()["bridge_sessions_all"] = lambda team, name: []
 
     # A schedule that disappears while bad says so once.
-    globals()["bridge_schedules"] = lambda: []
+    globals()["bridge_schedules"] = lambda: ([], [])
     brief = []
     schedule_check(st, rel + 1800 + 7200, brief, pods_changed=False)
     check("a bad schedule that vanishes is named once",
           (len(brief), "nightly is gone" in brief[0] if brief else False),
           (1, True))
+
+    # A schedule that was there last time and is gone now is a finding
+    # whatever its verdict was (Brian's Claude, 2026-12-28), so one that
+    # was good and vanished is named too.
+    st6 = {"prod_deploy": 0, "schedules": {"nightly": {"verdict": "good"}}}
+    globals()["bridge_schedules"] = lambda: ([], [])
+    brief = []
+    schedule_check(st6, now1, brief, pods_changed=False)
+    check("a good schedule that vanishes is named once",
+          (len(brief), "nightly is gone" in brief[0] if brief else False),
+          (1, True))
+    check("the gone line says what it was",
+          "it was good" in brief[0] if brief else False, True)
+
+    # The watched teams are fixed in code (Brian's Claude, 2026-12-28):
+    # teams list is never consulted, so a team missing from it is still
+    # read, and a team that cannot be read is a finding of its own, never
+    # silence. That was the real fault: the check looked healthy and saw
+    # nothing.
+    seen = []
+    prev_json_teams = alcove_json
+
+    def fake_alcove_json_teams(args, timeout=120):
+        seen.append(list(args))
+        if args[:2] == ["teams", "list"]:
+            # Hosted Pulp missing, as the admin login's own list is
+            return {"teams": [{"name": "Alcove Development"}]}
+        if args[:2] == ["--team", SCHEDULE_TEAMS[0][1]]:
+            raise RuntimeError("alcove schedules list: exit 1: boom")
+        if args[2:4] == ["schedules", "list"]:
+            return {"schedules": [sched_fixture("nightly", "*/5 * * * *")]}
+        return {"sessions": []}
+
+    globals()["alcove_json"] = fake_alcove_json_teams
+    got, unread = prev["bridge_schedules"]()  # the real one, not the mock above
+    globals()["alcove_json"] = prev_json_teams
+    check("the schedule check never enumerates teams list",
+          any(a[:2] == ["teams", "list"] for a in seen), False)
+    check("a team missing from teams list is still read",
+          [team for team, _, _ in got], [SCHEDULE_TEAMS[1][0]])
+    check("an unreadable team is returned, never silence",
+          (len(unread), unread[0][0]), (1, SCHEDULE_TEAMS[0][0]))
+    check("an unreadable team's error is kept",
+          "boom" in unread[0][1], True)
+
+    # A team that cannot be read is its own finding, once per transition.
+    st7 = {"prod_deploy": 0}
+    globals()["bridge_schedules"] = lambda: ([], [("Hosted Pulp", "exit 1: boom")])
+    brief = []
+    schedule_check(st7, now1, brief, pods_changed=False)
+    check("an unreadable team prints its own finding on first look",
+          (len(brief), "cannot read team Hosted Pulp" in brief[0] if brief else False),
+          (1, True))
+    brief = []
+    schedule_check(st7, now1 + 1800, brief, pods_changed=False)
+    check("an unreadable team prints nothing while unchanged", brief, [])
+    globals()["bridge_schedules"] = lambda: ([], [])
+    brief = []
+    schedule_check(st7, now1 + 3600, brief, pods_changed=False)
+    check("a team that reads again is named once",
+          (len(brief), "reads team Hosted Pulp again" in brief[0] if brief else False),
+          (1, True))
+
+    # A schedule known to fail since before the check existed is reported
+    # once as known and again only when it changes (Brian's Claude,
+    # 2026-12-28), so it is not re-alarmed every hour.
+    st8 = {"prod_deploy": 0}
+    sched_k = sched_fixture("Pulp Task Monitor", "*/5 * * * *", created=now1 - 7200)
+    globals()["bridge_schedules"] = lambda: ([("team-a", [sched_k],
+        [sess("Pulp Task Monitor", now1 - 7200 + 60, "completed")]
+        + [sess("Pulp Task Monitor", f + 60, "error")
+           for f in cron_fires("*/5 * * * *", now1 - 7200, now1)])], [])
+    brief = []
+    schedule_check(st8, now1, brief, pods_changed=False)
+    check("a known-failing schedule is reported as known",
+          "known-failing" in brief[0] if brief else False, True)
+    check("the known line says what is failing",
+          "Pulp Task Monitor" in brief[0] if brief else False, True)
+    brief = []
+    schedule_check(st8, now1 + 1800, brief, pods_changed=False)
+    check("a known-failing schedule prints nothing while unchanged", brief, [])
 
     globals()["SCHEDULE_CHECK_S"] = prev_check_s
     for name, fn in prev.items():
