@@ -38,6 +38,20 @@ type SuiteRunner struct {
 	// values: the runner's own tokens stay out of its environment below.
 	TestUser string
 	TestPass string
+	// SuiteGitlabURL, SuiteGitlabProject and SuiteGitlabToken point at the
+	// throwaway GitLab test project the suite's gitlab-publish and
+	// workflow-run checks (goal 11 lines 6 and 7) publish to and read back
+	// from, passed as ALCOVE_SUITE_GITLAB_URL/PROJECT/TOKEN. The URL and
+	// the project come from the reviewed public part of the config; the
+	// token is a seventh internal key, a project access token on that one
+	// empty project. All three are optional and all-or-nothing in effect:
+	// while any is empty the suite skips both checks with a visible line
+	// naming the missing keys, so releases keep flowing in the window
+	// before the token lands in the Vault entry (only after this promoter
+	// version is live, like the test login before it).
+	SuiteGitlabURL     string
+	SuiteGitlabProject string
+	SuiteGitlabToken   string
 	// Fixture settings for the suite's schedule checks (the fixture agent
 	// the staging Bridge must schedule on its own). While FixtureRepoURL is
 	// empty the suite skips both schedule checks (a visible SKIP beside the
@@ -123,6 +137,15 @@ func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, e
 		if s.FixtureTimeout > 0 {
 			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_TIMEOUT="+strconv.Itoa(s.FixtureTimeout))
 		}
+	}
+	if s.SuiteGitlabURL != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_URL="+s.SuiteGitlabURL)
+	}
+	if s.SuiteGitlabProject != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_PROJECT="+s.SuiteGitlabProject)
+	}
+	if s.SuiteGitlabToken != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_TOKEN="+s.SuiteGitlabToken)
 	}
 	if s.JudgeWindow > 0 {
 		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_JUDGE_WINDOW="+strconv.Itoa(s.JudgeWindow))

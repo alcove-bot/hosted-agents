@@ -67,12 +67,15 @@ func shakedownJudgeWindowSec(slots, slotSec, timeoutSec int) int {
 // shakedown.
 func buildSuiteRunner(cfg Config) SuiteRunner {
 	r := SuiteRunner{
-		RepoURL:  fmt.Sprintf("https://github.com/%s.git", cfg.GitHubRepo),
-		Command:  cfg.SuiteCommand,
-		Timeout:  cfg.SuiteTimeout,
-		Mode:     cfg.SuiteMode,
-		TestUser: cfg.SuiteTestUser,
-		TestPass: cfg.SuiteTestPass,
+		RepoURL:            fmt.Sprintf("https://github.com/%s.git", cfg.GitHubRepo),
+		Command:            cfg.SuiteCommand,
+		Timeout:            cfg.SuiteTimeout,
+		Mode:               cfg.SuiteMode,
+		TestUser:           cfg.SuiteTestUser,
+		TestPass:           cfg.SuiteTestPass,
+		SuiteGitlabURL:     cfg.SuiteGitlabURL,
+		SuiteGitlabProject: cfg.SuiteGitlabProject,
+		SuiteGitlabToken:   cfg.SuiteGitlabToken,
 	}
 	if cfg.SuiteShakedownSlots == 0 {
 		r.FixtureRepoURL = cfg.SuiteFixtureRepoURL
@@ -91,17 +94,20 @@ func buildSuiteRunner(cfg Config) SuiteRunner {
 // covers its whole wait.
 func (p *Promoter) shakedownRunner() SuiteRunner {
 	return SuiteRunner{
-		RepoURL:        fmt.Sprintf("https://github.com/%s.git", p.Cfg.GitHubRepo),
-		Command:        p.Cfg.SuiteCommand,
-		Timeout:        p.Cfg.SuiteTimeout,
-		Mode:           "report",
-		TestUser:       p.Cfg.SuiteTestUser,
-		TestPass:       p.Cfg.SuiteTestPass,
-		FixtureRepoURL: p.Cfg.SuiteFixtureRepoURL,
-		FixtureRepoRef: p.Cfg.SuiteFixtureRepoRef,
-		FixtureSlot:    p.Cfg.SuiteFixtureSlot,
-		FixtureTimeout: p.Cfg.SuiteFixtureTimeout,
-		StateFile:      shakedownStateFile(p.Cfg.SuiteStateFile),
+		RepoURL:            fmt.Sprintf("https://github.com/%s.git", p.Cfg.GitHubRepo),
+		Command:            p.Cfg.SuiteCommand,
+		Timeout:            p.Cfg.SuiteTimeout,
+		Mode:               "report",
+		TestUser:           p.Cfg.SuiteTestUser,
+		TestPass:           p.Cfg.SuiteTestPass,
+		SuiteGitlabURL:     p.Cfg.SuiteGitlabURL,
+		SuiteGitlabProject: p.Cfg.SuiteGitlabProject,
+		SuiteGitlabToken:   p.Cfg.SuiteGitlabToken,
+		FixtureRepoURL:     p.Cfg.SuiteFixtureRepoURL,
+		FixtureRepoRef:     p.Cfg.SuiteFixtureRepoRef,
+		FixtureSlot:        p.Cfg.SuiteFixtureSlot,
+		FixtureTimeout:     p.Cfg.SuiteFixtureTimeout,
+		StateFile:          shakedownStateFile(p.Cfg.SuiteStateFile),
 		JudgeWindow: shakedownJudgeWindowSec(p.Cfg.SuiteShakedownSlots,
 			p.Cfg.SuiteFixtureSlot, int(p.Cfg.SuiteTimeout/time.Second)),
 	}

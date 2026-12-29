@@ -2652,6 +2652,9 @@ func TestSuiteRunnerPassesOnlySuiteEnv(t *testing.T) {
 		"ALCOVE_SUITE_FIXTURE_REPO_URL",
 		"ALCOVE_SUITE_STATE_FILE",
 		"ALCOVE_SUITE_DEPLOYED_AT",
+		"ALCOVE_SUITE_GITLAB_URL",
+		"ALCOVE_SUITE_GITLAB_PROJECT",
+		"ALCOVE_SUITE_GITLAB_TOKEN",
 	} {
 		if strings.Contains(out, absent+"=") {
 			t.Fatalf("unset fixture settings must not pass %s; output:\n%s", absent, out)
@@ -2729,11 +2732,80 @@ func TestSuiteRunnerPassesFixtureEnv(t *testing.T) {
 	}
 }
 
+// The GitLab test-project settings pass exactly when configured, each on
+// its own, so the suite skips the two GitLab checks on any missing key and
+// runs them on all three. Same env-printing suite script as above.
+func TestSuiteRunnerPassesGitlabEnv(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte("#!/bin/sh\nenv\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	s := SuiteRunner{
+		RepoURL:            "file://" + repo,
+		Command:            "./staging-tests/run.sh",
+		Timeout:            time.Minute,
+		Mode:               "decide",
+		SuiteGitlabURL:     "https://gitlab.example.com",
+		SuiteGitlabProject: "group/throwaway",
+		SuiteGitlabToken:   "glpat-test-token",
+	}
+	out, err := s.Run("v0.1.0", "https://stage.example", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ALCOVE_SUITE_GITLAB_URL=https://gitlab.example.com",
+		"ALCOVE_SUITE_GITLAB_PROJECT=group/throwaway",
+		"ALCOVE_SUITE_GITLAB_TOKEN=glpat-test-token",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("suite env must contain %s; output:\n%s", want, out)
+		}
+	}
+
+	// One key removed: its variable must not appear at all, so the suite
+	// skips the GitLab checks instead of running against a half config.
+	s2 := SuiteRunner{
+		RepoURL:          "file://" + repo,
+		Command:          "./staging-tests/run.sh",
+		Timeout:          time.Minute,
+		Mode:             "decide",
+		SuiteGitlabURL:   "https://gitlab.example.com",
+		SuiteGitlabToken: "glpat-test-token",
+	}
+	out2, err := s2.Run("v0.1.0", "https://stage.example", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out2, "ALCOVE_SUITE_GITLAB_PROJECT=") {
+		t.Fatalf("an unset GitLab project must not pass a variable; output:\n%s", out2)
+	}
+}
+
 // The suite runs in both secret states, and each reports its own result:
 // with only the four old internal keys the login is empty, the suite skips
 // its work checks and its REPORT summary says so (readable in the staging
 // status text), while the release still goes green on health alone; with the
-// six keys the login is passed and the work checks run. The script mimics
+// six keys the login is passed and the work checks run (the seventh,
+// suite_gitlab_token, follows the same pattern and is covered by its own
+// test). The script mimics
 // the real run.sh skip branch so the promoter side of the contract is held:
 // the two states differ only in what the Secret mount provides.
 func TestSuiteRunnerBothSecretStates(t *testing.T) {
@@ -2788,11 +2860,11 @@ echo "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
 	runner.TestUser, runner.TestPass = "suite", "s3cret"
 	out, err = runner.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
-		t.Fatalf("with the six keys the suite must pass: %v", err)
+		t.Fatalf("with the six login keys the suite must pass: %v", err)
 	}
 	if !strings.Contains(out, "sign-in: signed in as suite") ||
 		!strings.Contains(out, "staging-work checks: 6 passed, 0 failed, 0 skipped") {
-		t.Fatalf("the six-key state must run the work checks, output:\n%s", out)
+		t.Fatalf("the six-login-key state must run the work checks, output:\n%s", out)
 	}
 }
 
