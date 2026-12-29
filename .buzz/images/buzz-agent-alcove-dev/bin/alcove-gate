@@ -133,6 +133,8 @@ push-after-each-step rule.
   GATE_GOAL_TASK_CAP   running goal tasks at once, default 1
   GATE_GOAL_TASK_CUT_STOP  cuts in a row with no new commit that stop the
                       goal, default 3
+  GATE_GOAL_QUIET_S    after a normal end, how long the stall line starts
+                      nothing, default 86400 (24 h)
 """
 import calendar
 import contextlib
@@ -211,6 +213,12 @@ GOAL_TASK_MAX_MS = int(os.environ.get("GATE_GOAL_TASK_MAX_MS", "3600000"))
 # (Brian's Claude, 2026-12-29). A new commit on the branch or a change on
 # the goal's issue resets the count.
 GOAL_TASK_CUT_STOP = int(os.environ.get("GATE_GOAL_TASK_CUT_STOP", "3"))
+# After a task ends normally and gives the lease back, the stall line does
+# not start another task for this long (Brian's Claude, 2026-12-29): a
+# goal that waits on someone is not re-run every hour with nothing to do.
+# A change on the goal's issue, on one of its pull requests, an order-hold
+# release or a new commit on its working branch still wakes it at once.
+GOAL_QUIET_S = int(os.environ.get("GATE_GOAL_QUIET_S", "86400"))
 # Task starts are opt in (staff review of PR 233, 2026-12-27): the
 # deployment sets GATE_GOAL_TASKS, nothing else. With it unset no tick
 # starts a task, so a stub run, a test or a scratch look can never start
@@ -640,6 +648,7 @@ def give_lease(n, task_id):
         if (c.get("holder") or {}).get("task_id") != task_id:
             return c
         c["holder"] = None
+        c["ended"] = int(os.environ.get("GATE_NOW") or time.time())
         _write_claim(n, c)
         return None
 
@@ -760,25 +769,29 @@ def note_cut(state, pending, now, brief, n, g, claim, parked):
     holder_id = claim["holder"].get("task_id")
     cuts = state.setdefault("goal_cuts", {})
     entry = cuts.setdefault(n, {"count": 0, "sha": None})
-    if entry.get("last_task") == holder_id:
-        # This cut is already counted: the claim stays dead until a task
-        # starts or the goal changes, and the stop line retries if its
-        # first send failed.
-        if entry.get("stopped") and not entry.get("posted"):
-            entry["posted"] = post_cut_stop(n, claim.get("thread"), entry["count"])
-        return
     branch = claim.get("branch") or goal_branch(n, g)
     try:
         head = branch_head(branch)
     except Exception:
         head = entry.get("sha")  # unknown is not a reset; the cut still counts
+    # The head is read before the same-holder check: after a stop no task
+    # runs, so the dead holder never changes, and only a new commit on the
+    # branch can free the goal (review of PR 351, reason 2).
     if entry.get("stopped"):
         if head == entry.get("sha"):
-            return  # still stopped, nothing new on the branch
+            # Still stopped, nothing new on the branch; the stop line
+            # retries if its first send failed.
+            if not entry.get("posted"):
+                entry["posted"] = post_cut_stop(n, claim.get("thread"), entry["count"])
+            return
         cuts.pop(n)
         entry = cuts.setdefault(n, {"count": 0, "sha": None})
         brief.append(f"Goal #{n}: a new commit on {branch} resets the cut count; "
                      f"the goal is queued again.")
+    if entry.get("last_task") == holder_id:
+        # This cut is already counted: the claim stays dead until a task
+        # starts, the goal changes or a new commit lands on the branch.
+        return
     if head != entry.get("sha"):
         entry["count"] = 0
         entry["sha"] = head
@@ -900,7 +913,10 @@ def goal_task_prompt(n, g, thread, worktree, task_id, branch=None):
             f"the next step is. "
             f"{where} "
             f"Work the goal's next open step in its worktree {worktree} on its working branch "
-            f"{branch}, and post evidence in the thread. This task has a hard limit of {mins} minutes: "
+            f"{branch}, and post evidence in the thread. "
+            f"If the goal's work already lives on another branch, record it first with "
+            f"`alcove-gate lease branch {n} {task_id} <branch> [worktree]` and work there instead. "
+            f"This task has a hard limit of {mins} minutes: "
             f"commit and push to {branch} after each working step, so the next task starts from the "
             f"branch and never from an uncommitted folder, and post where you stand in the thread by "
             f"minute {post_by}. This task is one shot: when it ends, give the lease "
@@ -1451,8 +1467,21 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
                     brief.append(f"Approved goal #{n} still has open steps and nothing has moved for {STALL_S // 3600} h. Take its next open step.")
                     # A task that ended with open steps and nothing external
                     # to wait for leaves the goal lying (staff review of PR
-                    # 233): the stall line sets the mark too.
-                    pending[n] = True
+                    # 233): the stall line sets the mark too. But a goal
+                    # whose last task ended normally and gave the lease back
+                    # is waiting on someone, not lying: for GOAL_QUIET_S the
+                    # stall line starts nothing, and the 24 h mark is the
+                    # safety net (review of PR 351, reason 3).
+                    c = None
+                    try:
+                        c = read_claim(n)
+                    except Exception:
+                        pass
+                    if c is not None and c.get("holder") is None and \
+                            c.get("ended") and now - c["ended"] < GOAL_QUIET_S:
+                        pass
+                    else:
+                        pending[n] = True
         else:
             old.setdefault("stalled", {}).pop(n, None)
     # The pending goals are tried every pass; the mark goes only when a
@@ -1484,6 +1513,15 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
                                  f"later release; no task started.")
                 continue
             old.setdefault("goal_parked_noted", {}).pop(n, None)
+            # A goal stopped after GOAL_TASK_CUT_STOP cuts starts nothing,
+            # whatever set the mark: the stall line and a pull request
+            # change set it too, so the check sits here where every source
+            # of the mark passes (review of PR 351, reason 1). Only a new
+            # commit on the working branch or a change on the goal issue
+            # clears the stop, and both go through note_cut or the issue
+            # fingerprint, which drops the entry.
+            if (old.get("goal_cuts", {}).get(n) or {}).get("stopped"):
+                continue
             if start_goal_task(old, now, brief, n, ready[n][1]):
                 pending.pop(n, None)
                 old.setdefault("goal_cap_wait", {}).pop(n, None)
@@ -2637,13 +2675,16 @@ def self_test():
         # a later tick with the same dead holder posts nothing new
         note_cut(st2, pend5, now, br5, "9", g9, read_claim("9"), False)
         check("no second stop line", len(posted), 1)
-        # a new commit on the branch resets the count and queues the goal
+        # a new commit on the branch resets the count and queues the goal,
+        # with the same dead holder: after a stop no task runs, so the
+        # holder never changes and only the commit can free the goal
+        # (review of PR 351, reason 2)
         heads["goal9-branch"] = "sha-b"
         pend6 = {}
         br6 = []
-        _write_claim("9", dead_claim("9", "cut-5", "goal9-branch"))
         note_cut(st2, pend6, now, br6, "9", g9, read_claim("9"), False)
-        check("a new commit resets the cut count", st2["goal_cuts"]["9"]["count"], 1)
+        check("a new commit resets the cut count, same dead holder",
+              st2["goal_cuts"]["9"]["count"], 1)
         check("the reset goal is queued again", pend6.get("9"), True)
         check("the reset is said in the brief",
               any("resets the cut count" in l for l in br6), True)

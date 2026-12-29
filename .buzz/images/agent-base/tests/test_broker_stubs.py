@@ -3110,6 +3110,113 @@ class AlcoveGateRunTest(unittest.TestCase):
             self.assertEqual(gate.tick(self.T0), 0)
             self.assertEqual(len(spawned), 1, "the stalled goal's next step is taken")
 
+    def test_a_stopped_goal_starts_nothing_and_a_new_commit_frees_it(self):
+        """A goal stopped after three cuts with no new commit starts
+        nothing, whatever set the mark: the stall line and a change on the
+        goal's issue set it too, so the stop is checked in the start loop.
+        Only a new commit on the working branch frees the goal, and it must
+        free it while the dead holder never changes, because after a stop
+        no task runs (review of PR 351, reasons 1 and 2)."""
+        sha_a, sha_b = "a" * 40, "b" * 40
+        branch = "goal/1-ship-the-exclude-labels-trial"
+        with open(self.state, "w") as f:
+            json.dump({"goals": {}, "goal_cuts": {
+                "1": {"count": 3, "sha": sha_a, "stopped": True, "posted": True,
+                      "last_task": "goal-1-dead"}}}, f)
+        os.makedirs(os.path.join(self.src.dir, "CLAIMS"), exist_ok=True)
+        with open(os.path.join(self.src.dir, "CLAIMS", "goal-1.json"), "w") as f:
+            json.dump({"goal": "1", "thread": "root-1", "worktree": "/tmp/wt-goal-1",
+                       "branch": branch,
+                       "holder": {"task_id": "goal-1-dead", "pid": 2 ** 31,
+                                  "pid_start": 1, "pod": None, "started": self.T0}}, f)
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100")):
+            gate = load_module("alcove_gate_cutstop", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            heads = {branch: sha_a}
+            gate.branch_head = lambda b: heads.get(b)
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # The stall line fires (the goal last moved 600 s ago) and the
+            # issue is seen changed on the first recorded look: both set the
+            # mark, and the start loop refuses both while the stop stands.
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(spawned, [], "a stopped goal starts nothing")
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(spawned, [], "and keeps starting nothing on the next pass")
+            # A new commit on the working branch, with the same dead holder:
+            # the stop clears and the goal starts on this very pass.
+            heads[branch] = sha_b
+            self.t += 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1,
+                             "a new commit on the branch frees the stopped goal")
+            st = json.load(open(self.state))
+            entry = st.get("goal_cuts", {}).get("1", {})
+            self.assertFalse(entry.get("stopped"), "the stop is cleared")
+            self.assertEqual(entry.get("count"), 1, "the count runs again from one")
+
+    def test_after_a_normal_end_the_stall_line_stays_quiet(self):
+        """A task that ends normally and gives the lease back leaves the
+        goal waiting on someone, not lying: for GOAL_QUIET_S the stall line
+        prints but starts nothing, and the 24 h mark is the safety net
+        (review of PR 351, reason 3)."""
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100",
+                                                              GATE_GOAL_QUIET_S="200")):
+            gate = load_module("alcove_gate_quiet", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # The goal is fresh at the first look, so the stall line cannot
+            # be what starts the first task: only a change can.
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0))
+            issue = self.src.read("issue_1.json")
+            issue["updated_at"] = now_iso
+            self.src.write("issue_1.json", issue)
+            comments = self.src.read("issue_1_comments.json")
+            for c in comments:
+                c["updated_at"] = now_iso
+            self.src.write("issue_1_comments.json", comments)
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self.t += 60
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+            comments = self.src.read("issue_1_comments.json")
+            comments.append({"id": 830, "user": {"login": "decko"}, "body": "go",
+                             "updated_at": iso})
+            self.src.write("issue_1_comments.json", comments)
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "the change starts the first task")
+            task_id = json.load(open(spawned[0]))["taskId"]
+            # The task ends normally well after the stall window opened;
+            # its give-back stamps the end time.
+            gate.set_claim_thread("1", task_id, "root-1")
+            end = self.T0 + 3600
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end)}):
+                self.assertIsNone(gate.give_lease("1", task_id))
+            # 100 s later the stall line is due (the goal last moved at
+            # T0+60), but the goal gave its lease back 100 s ago, inside
+            # the 200 s quiet window: no second session.
+            self.t = end + 100
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1,
+                             "the stall line starts nothing inside the quiet window")
+            # Past the quiet window the safety net takes the next step.
+            self.t = end + 250
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "the quiet window's safety net starts a task")
+
     def test_check_churn_wakes_only_when_the_checks_finish(self):
         """The fourth gap of the staff review of PR 233: a push and the
         check churn it starts are the agent's own doing. A push with the
