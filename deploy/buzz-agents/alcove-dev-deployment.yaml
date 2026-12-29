@@ -64,7 +64,7 @@ spec:
       # git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:057f2cd66281473497c151bced2a3732ddf14fce71e91baf4ceeca649b6d9634  # v0.1.19, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6cb51c789274f1924d10d3131f194d40603f61b7de037ffa7a85574ab13b54b6  # v0.1.20, registry digest
         imagePullPolicy: IfNotPresent
         restartPolicy: Always
         command:
@@ -156,7 +156,7 @@ spec:
         # one restart, once merged).
         # Rollback digest:
         # 0fae92df5d75391e2aa6516aa739f64fa304a70d5b6b3ffd45b4cbdf1957f9cf (v0.1.16).
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:057f2cd66281473497c151bced2a3732ddf14fce71e91baf4ceeca649b6d9634  # v0.1.19, registry digest
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:6cb51c789274f1924d10d3131f194d40603f61b7de037ffa7a85574ab13b54b6  # v0.1.20, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -167,7 +167,7 @@ spec:
         - name: AGENT_SLUG
           value: alcove-dev
         - name: AGENT_REVISION
-          value: v0.1.19
+          value: v0.1.20
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
