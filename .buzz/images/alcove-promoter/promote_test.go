@@ -2764,7 +2764,7 @@ func TestSuiteRunnerPassesGitlabEnv(t *testing.T) {
 		Mode:               "decide",
 		SuiteGitlabURL:     "https://gitlab.example.com",
 		SuiteGitlabProject: "group/throwaway",
-		SuiteGitlabToken:   "glpat-test-token",
+		SuiteGitlabToken:   "suite-test-token-fixture",
 	}
 	out, err := s.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {
@@ -2773,7 +2773,7 @@ func TestSuiteRunnerPassesGitlabEnv(t *testing.T) {
 	for _, want := range []string{
 		"ALCOVE_SUITE_GITLAB_URL=https://gitlab.example.com",
 		"ALCOVE_SUITE_GITLAB_PROJECT=group/throwaway",
-		"ALCOVE_SUITE_GITLAB_TOKEN=glpat-test-token",
+		"ALCOVE_SUITE_GITLAB_TOKEN=suite-test-token-fixture",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("suite env must contain %s; output:\n%s", want, out)
@@ -2788,7 +2788,7 @@ func TestSuiteRunnerPassesGitlabEnv(t *testing.T) {
 		Timeout:          time.Minute,
 		Mode:             "decide",
 		SuiteGitlabURL:   "https://gitlab.example.com",
-		SuiteGitlabToken: "glpat-test-token",
+		SuiteGitlabToken: "suite-test-token-fixture",
 	}
 	out2, err := s2.Run("v0.1.0", "https://stage.example", time.Time{})
 	if err != nil {

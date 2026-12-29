@@ -322,7 +322,7 @@ func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {
 	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
 		"staging_test_username: suite\n"+
 		"staging_test_password: s3cret\n"+
-		"suite_gitlab_token: glpat-test\n")
+		"suite_gitlab_token: suite-test-token-fixture\n")
 	cfg, err := LoadEnvConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -332,7 +332,7 @@ func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {
 	}
 	if cfg.SuiteGitlabURL != "https://gitlab.example" ||
 		cfg.SuiteGitlabProject != "group/throwaway" ||
-		cfg.SuiteGitlabToken != "glpat-test" {
+		cfg.SuiteGitlabToken != "suite-test-token-fixture" {
 		t.Fatalf("gitlab settings wrong: %q %q %q",
 			cfg.SuiteGitlabURL, cfg.SuiteGitlabProject, cfg.SuiteGitlabToken)
 	}
@@ -348,7 +348,7 @@ func TestLoadEnvConfigRefusesEighthInternalKey(t *testing.T) {
 	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
 		"staging_test_username: suite\n"+
 		"staging_test_password: s3cret\n"+
-		"suite_gitlab_token: glpat-test\n"+
+		"suite_gitlab_token: suite-test-token-fixture\n"+
 		"staging_test_token: nope\n")
 	_, err := LoadEnvConfig()
 	if err == nil || !strings.Contains(err.Error(), "staging_test_token") {
@@ -361,7 +361,7 @@ func TestLoadEnvConfigRefusesEighthInternalKey(t *testing.T) {
 // test project, so they live in the public part and are refused in the
 // internal one.
 func TestLoadEnvConfigGitlabKeyPartition(t *testing.T) {
-	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_gitlab_token: glpat-test\n")
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_gitlab_token: suite-test-token-fixture\n")
 	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
 	_, err := LoadEnvConfig()
 	if err == nil || !strings.Contains(err.Error(), "suite_gitlab_token") {
