@@ -2164,7 +2164,14 @@ class StubSource:
                        f"    Ready:           {'True' if r else 'False'}\n")
 
     def env(self, **extra):
-        return dict(os.environ, PATH=self.dir + ":" + os.environ["PATH"],
+        # The pod's own deployment env carries the goal-task switches
+        # (GATE_GOAL_TASKS, GATE_GOAL_TASK_CAP), and a test that does not
+        # pass them expects them off: the tests must stay green wherever
+        # they run, so the ambient switches never leak in. A test that
+        # wants them passes them in extra, which wins.
+        stripped = {k: v for k, v in os.environ.items()
+                    if k not in ("GATE_GOAL_TASKS", "GATE_GOAL_TASK_CAP")}
+        return dict(stripped, PATH=self.dir + ":" + os.environ["PATH"],
                     STUB_DATA=self.data, **extra)
 
     def cleanup(self):
@@ -2663,7 +2670,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_task", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             # First look records only; nothing starts.
             self.assertEqual(gate.tick(self.T0), 0)
@@ -2727,7 +2734,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASK_CAP="1")):
             gate = load_module("alcove_gate_pending", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             # Another goal's live task fills the cap.
@@ -2781,7 +2788,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_prlink", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             self.t += 60
@@ -2810,7 +2817,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_merge", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             # The pull request merges: gone from the open list.
@@ -2843,7 +2850,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_pushblank", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             self.t += 60
@@ -2892,7 +2899,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_quiet", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             # Twenty minutes pass with no activity: the blank settles.
@@ -2929,7 +2936,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_settled", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             # Twenty minutes pass: the blank settles into a snapshot and
@@ -2994,7 +3001,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_union", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             self.t += 60
@@ -3030,7 +3037,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_yes", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # records, no mark
             with open(self.state) as f:
@@ -3058,7 +3065,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_seen", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)
             self.assertEqual(spawned, [])
@@ -3077,7 +3084,7 @@ class AlcoveGateRunTest(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {"GATE_STATE": first_state,
                                                        "GATE_NOW": str(self.T0)}):
                 gate2 = load_module("alcove_gate_firstlook", os.path.join(ALCOVE_BIN, "alcove-gate"))
-                gate2.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+                gate2.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
                 gate2._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
                 self.assertEqual(gate2.tick(self.T0), 0)
             with open(first_state) as f:
@@ -3094,7 +3101,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_STALL_S="100")):
             gate = load_module("alcove_gate_stallwake", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             # The goal has open steps and last moved 600 s ago, past the
             # 100 s stall: the stall line prints (the brief is covered by
@@ -3115,7 +3122,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_churn", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             # A push: a new head with the checks only queued.
@@ -3164,7 +3171,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_drop", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)
             self.t += 60
@@ -3214,7 +3221,7 @@ class AlcoveGateRunTest(unittest.TestCase):
                                                               GATE_NOW=str(self.T0),
                                                               GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_stub", os.path.join(ALCOVE_BIN, "alcove-gate"))
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             self.assertEqual(gate.tick(self.T0), 0)  # first look records only
             self.t += 60
             iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
@@ -3236,11 +3243,15 @@ class AlcoveGateRunTest(unittest.TestCase):
         GATE_GOAL_TASKS unset nothing starts, not even in process with a
         launcher injected, so a stub or a test can never start a real
         session by accident."""
-        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
-                                                              GATE_NOW=str(self.T0))):
+        with unittest.mock.patch.dict(os.environ, self.src.env(
+                GATE_STATE=self.state, GATE_NOW=str(self.T0),
+                # patch.dict merges into os.environ and the pod's own
+                # deployment env carries these switches, so they are
+                # pinned off here: unset means off, and the cap is 1.
+                GATE_GOAL_TASKS="", GATE_GOAL_TASK_CAP="1")):
             gate = load_module("alcove_gate_noopt", os.path.join(ALCOVE_BIN, "alcove-gate"))
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.T0), 0)
             self.t += 60
@@ -3570,7 +3581,7 @@ class GoalOrderGateTest(unittest.TestCase):
                 GATE_GOAL_TASKS="1")):
             gate = load_module("alcove_gate_order_task", self.gate)
             spawned = []
-            gate.ensure_goal_worktree = lambda n, g: f"/tmp/wt-goal-{n}"
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
             gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
             self.assertEqual(gate.tick(self.t), 0)  # first look records only
             self.t += 60
@@ -3675,6 +3686,21 @@ class GoalWorktreeTest(unittest.TestCase):
         self.assertEqual(self.worktree(1), wt, "the second start reuses the worktree")
         self.assertTrue(os.path.exists(stray), "uncommitted work survives the second start")
         self.assertIn(f"worktree {wt}", self.git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_a_recorded_worktree_is_preferred(self):
+        """A claim can record the worktree its branch lives in (goal 11
+        works on an existing branch); that worktree is reused as it stands
+        and no second one is cut (Brian's Claude, 2026-12-29)."""
+        recorded = os.path.join(self.workdir, "REPOS", "wt-recorded")
+        self.git(self.repo, "worktree", "add", "-b", "recorded", recorded)
+        with unittest.mock.patch.dict(os.environ, {"AGENT_WORKDIR": self.workdir}):
+            gate = load_module("alcove_gate_wt3b", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            got = gate.ensure_goal_worktree(3, {"title": "Ship The Trial"},
+                                            prefer=recorded)
+        self.assertEqual(got, recorded)
+        names = self.git(self.repo, "worktree", "list", "--porcelain")
+        self.assertEqual(names.count("worktree "), 2,
+                         "no default worktree is cut when the recorded one is used")
 
     def test_branch_without_a_worktree_is_reused(self):
         wt = self.worktree(2)
