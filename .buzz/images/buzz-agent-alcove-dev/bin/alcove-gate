@@ -122,7 +122,10 @@ the goal's working branch the gate stops starting the goal and says so
 once in its thread, and a new commit on the branch or a change on the
 goal issue resets the count. The claim records the goal's working branch
 (lease branch), and the task prompt names the branch, the limit and the
-push-after-each-step rule.
+push-after-each-step rule. The head of the working branch is recorded
+when a task starts, and the first tick after a normal end compares it:
+a pushed commit wakes the goal at once, and only a task that pushed
+nothing is held by the quiet window.
 
   alcove-gate          gather, compare, print the brief (if any), save state
   GATE_NOW=<unix>      tests only: the current time
@@ -216,8 +219,9 @@ GOAL_TASK_CUT_STOP = int(os.environ.get("GATE_GOAL_TASK_CUT_STOP", "3"))
 # After a task ends normally and gives the lease back, the stall line does
 # not start another task for this long (Brian's Claude, 2026-12-29): a
 # goal that waits on someone is not re-run every hour with nothing to do.
-# A change on the goal's issue, on one of its pull requests, an order-hold
-# release or a new commit on its working branch still wakes it at once.
+# A change on the goal's issue, on one of its pull requests or an
+# order-hold release still wakes it at once, and so does a commit the
+# ended task pushed to its working branch (note_end_progress below).
 GOAL_QUIET_S = int(os.environ.get("GATE_GOAL_QUIET_S", "86400"))
 # Task starts are opt in (staff review of PR 233, 2026-12-27): the
 # deployment sets GATE_GOAL_TASKS, nothing else. With it unset no tick
@@ -680,6 +684,15 @@ def set_claim_branch(n, task_id, branch, worktree=None):
         c["branch"] = branch
         if worktree:
             c["worktree"] = worktree
+        if "start_head" in c and (c.get("start_head") or {}).get("branch") != branch:
+            # The baseline for the end-of-task progress check follows the
+            # branch the work moved to, so a switch alone is never
+            # mistaken for progress (review of PR 351, last round).
+            try:
+                sha = branch_head(branch)
+            except Exception:
+                sha = None
+            c["start_head"] = {"branch": branch, "sha": sha}
         _write_claim(n, c)
         return True
 
@@ -808,6 +821,53 @@ def note_cut(state, pending, now, brief, n, g, claim, parked):
         brief.append(f"Goal #{n}: its task {holder_id} ended without giving the lease "
                      f"back (cut at the limit); queued to start again "
                      f"(cut {entry['count']} of {GOAL_TASK_CUT_STOP} with no new commit pushed).")
+
+
+def record_start_head(n, task_id, branch, sha):
+    """The head of the goal's working branch as it stood when its task
+    started (review of PR 351, last round): the baseline the first tick
+    after a normal end compares against, so a task that pushed its step
+    wakes the goal at once and a goal with steps left is not slowed to
+    one step a day. Only the holder can write it."""
+    with claims_lock():
+        c = read_claim(n)
+        if c is None or (c.get("holder") or {}).get("task_id") != task_id:
+            return False
+        c["start_head"] = {"branch": branch, "sha": sha}
+        _write_claim(n, c)
+        return True
+
+
+def note_end_progress(state, pending, now, brief, n, g, claim):
+    """The first tick(s) after a task ended normally (review of PR 351,
+    last round): a new commit on the goal's working branch is progress,
+    so the goal is pending again at once; the same head means the task
+    had nothing to push, so the goal waits on someone and the quiet
+    window applies. The comparison is per working branch: the baseline is
+    recorded when the task starts and again when it records another
+    branch, so a branch switch alone is never progress. An unreadable
+    head is not progress either, and the baseline stays for the next
+    tick; once the comparison is made the baseline goes, so a later push
+    waits for the next wake like any other change."""
+    if not claim or claim.get("holder") is not None or "start_head" not in claim:
+        return
+    start = claim.get("start_head") or {}
+    branch = claim.get("branch") or goal_branch(n, g)
+    try:
+        head = branch_head(branch)
+    except Exception:
+        return  # unknown is not progress; the baseline waits for the next tick
+    if start.get("branch") != branch or start.get("sha") is None:
+        head = start.get("sha")  # nothing comparable: a switch or an unknown start
+    if head is not None and head != start.get("sha"):
+        pending[n] = True
+        brief.append(f"Goal #{n}: its task pushed a new commit to {branch}; "
+                     f"queued to start again.")
+    with claims_lock():
+        c = read_claim(n)
+        if c is not None and c.get("holder") is None and "start_head" in c:
+            c.pop("start_head", None)
+            _write_claim(n, c)
 
 
 # How a goal starts (goal 4, section 2): buzz-acp never wakes on the
@@ -977,6 +1037,11 @@ def start_goal_task(state, now, brief, n, g, spawn=None):
                         worktree=worktree, pid=None, now=now, branch=branch)
     if holder is not None:
         return False  # lost the race; the winner works the goal
+    try:
+        start_sha = branch_head(branch)
+    except Exception:
+        start_sha = None  # unknown baseline: the end check treats it as no push
+    record_start_head(n, task_id, branch, start_sha)
     prompt = goal_task_prompt(n, g, (old or {}).get("thread"), worktree, task_id,
                               branch=branch)
     td = os.path.join(tasks_dir(), task_id)
@@ -1435,8 +1500,13 @@ def diff_goals(old, goals, comments_by_issue, now, brief):
             # notices the dead holder and queues the goal again (Brian's
             # Claude, 2026-12-29). Parked goals start nothing, so they are
             # left still (the parked note above is the visible record).
+            # A task that ended normally is checked for a pushed commit
+            # first: progress wakes the goal at once (review of PR 351,
+            # last round).
             try:
-                note_cut(old, pending, now, brief, n, g, read_claim(n),
+                claim = read_claim(n)
+                note_end_progress(old, pending, now, brief, n, g, claim)
+                note_cut(old, pending, now, brief, n, g, claim,
                          goal_parked(comments))
             except Exception as e:
                 failed(old, f"cut check of goal #{n}", e, now, brief)

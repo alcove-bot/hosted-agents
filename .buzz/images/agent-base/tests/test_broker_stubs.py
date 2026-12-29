@@ -3217,6 +3217,158 @@ class AlcoveGateRunTest(unittest.TestCase):
                 self.assertEqual(gate.tick(self.t), 0)
             self.assertEqual(len(spawned), 2, "the quiet window's safety net starts a task")
 
+    def _fresh_goal_for_a_task(self):
+        """Rewrite the goal's issue and comments to now, so the stall line
+        cannot be what starts the first task of a cycle: only a change can."""
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+        issue = self.src.read("issue_1.json")
+        issue["updated_at"] = now_iso
+        self.src.write("issue_1.json", issue)
+        comments = self.src.read("issue_1_comments.json")
+        for c in comments:
+            c["updated_at"] = now_iso
+        self.src.write("issue_1_comments.json", comments)
+
+    def _change_starts_a_task(self, gate, spawned, body):
+        self._spawned_before = len(spawned)
+        self.t += 60
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t))
+        comments = self.src.read("issue_1_comments.json")
+        comments.append({"id": 840 + len(spawned), "user": {"login": "decko"},
+                         "body": body, "updated_at": iso})
+        self.src.write("issue_1_comments.json", comments)
+        with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+            self.assertEqual(gate.tick(self.t), 0)
+        self.assertEqual(len(spawned), self._spawned_before + 1,
+                         "the change starts exactly one task")
+
+    def test_a_push_after_a_normal_end_wakes_the_goal(self):
+        """A task that ends normally and pushed its step wakes the goal on
+        the next tick (review of PR 351, last round): the head of the
+        working branch is recorded when the task starts, and the first
+        tick after the give-back compares it, so a goal with steps left is
+        not slowed to one step a day."""
+        branch = "goal/1-goal"  # the goal issue carries no title, so the slug is bare
+        sha_a, sha_b = "a" * 40, "b" * 40
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100",
+                                                              GATE_GOAL_QUIET_S="86400")):
+            gate = load_module("alcove_gate_pushwake", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            heads = {branch: sha_a}
+            gate.branch_head = lambda b: heads.get(b)
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self._fresh_goal_for_a_task()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self._change_starts_a_task(gate, spawned, "go")
+            self.assertEqual(len(spawned), 1)
+            task_id = json.load(open(spawned[0]))["taskId"]
+            claim = json.load(open(os.path.join(self.src.dir, "CLAIMS", "goal-1.json")))
+            self.assertEqual(claim["start_head"], {"branch": branch, "sha": sha_a},
+                             "the start records the branch head baseline")
+            gate.set_claim_thread("1", task_id, "root-1")
+            end = self.T0 + 3600
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end)}):
+                self.assertIsNone(gate.give_lease("1", task_id))
+            # The task pushed to its working branch: the next tick starts
+            # the next task, quiet window or not.
+            heads[branch] = sha_b
+            self.t = end + 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "the push wakes the goal at once")
+            task2 = json.load(open(spawned[1]))
+            self.assertEqual(task2["taskId"], f"goal-1-{end + 60}",
+                             "the next task starts on the very next tick")
+
+    def test_no_push_a_failed_read_and_a_branch_switch_all_stay_quiet(self):
+        """The other three end-of-task cases (review of PR 351, last
+        round): a normal end with nothing pushed stays quiet and spends
+        the baseline; a head that cannot be read starts nothing and keeps
+        the baseline for the next tick; a recorded branch switch without a
+        new commit is not progress, because the baseline follows the
+        branch."""
+        branch = "goal/1-goal"  # no title on the goal issue, so the slug is bare
+        other = "goal/1-other"
+        sha_a, sha_c = "a" * 40, "c" * 40
+
+        def claims():
+            return json.load(open(os.path.join(self.src.dir, "CLAIMS", "goal-1.json")))
+
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100",
+                                                              GATE_GOAL_QUIET_S="86400")):
+            gate = load_module("alcove_gate_endquiet", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            heads = {branch: sha_a, other: sha_c}
+            gate.branch_head = lambda b: heads.get(b)
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            # Cycle 1: the task pushes nothing. Same head, quiet window,
+            # and the baseline is spent by the comparison.
+            self._fresh_goal_for_a_task()
+            self.assertEqual(gate.tick(self.T0), 0)
+            self._change_starts_a_task(gate, spawned, "go")
+            self.assertEqual(len(spawned), 1)
+            task_id = json.load(open(spawned[0]))["taskId"]
+            gate.set_claim_thread("1", task_id, "root-1")
+            end = self.T0 + 3600
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end)}):
+                gate.give_lease("1", task_id)
+            self.t = end + 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 1, "no push: the quiet window holds")
+            self.assertNotIn("start_head", claims(), "the comparison spent the baseline")
+            # Cycle 2: the head cannot be read at the first tick after the
+            # end. Nothing starts, and the baseline stays for a retry.
+            self._fresh_goal_for_a_task()
+            self._change_starts_a_task(gate, spawned, "go again")
+            self.assertEqual(len(spawned), 2)
+            task_id = json.load(open(spawned[1]))["taskId"]
+            gate.set_claim_thread("1", task_id, "root-1")
+            end2 = self.T0 + 7200
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end2)}):
+                gate.give_lease("1", task_id)
+
+            def unreadable(b):
+                raise RuntimeError("ls-remote failed")
+            gate.branch_head = unreadable
+            self.t = end2 + 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "an unreadable head starts nothing")
+            self.assertIn("start_head", claims(), "the baseline waits for a retry")
+            # The read works again, still the same head: quiet, and now the
+            # baseline is spent.
+            gate.branch_head = lambda b: heads.get(b)
+            self.t = end2 + 120
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2, "the retried comparison is quiet")
+            self.assertNotIn("start_head", claims())
+            # Cycle 3: the running task records another branch and pushes
+            # nothing to it. The switch alone is not progress.
+            self._fresh_goal_for_a_task()
+            self._change_starts_a_task(gate, spawned, "go once more")
+            self.assertEqual(len(spawned), 3)
+            task_id = json.load(open(spawned[2]))["taskId"]
+            self.assertTrue(gate.set_claim_branch("1", task_id, other, "/tmp/wt-goal-1b"))
+            self.assertEqual(claims()["start_head"], {"branch": other, "sha": sha_c},
+                             "the baseline follows the branch switch")
+            end3 = self.T0 + 10800
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end3)}):
+                gate.give_lease("1", task_id)
+            self.t = end3 + 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 3, "a branch switch alone is not progress")
+
     def test_check_churn_wakes_only_when_the_checks_finish(self):
         """The fourth gap of the staff review of PR 233: a push and the
         check churn it starts are the agent's own doing. A push with the
