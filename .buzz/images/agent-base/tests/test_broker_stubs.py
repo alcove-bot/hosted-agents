@@ -3284,6 +3284,45 @@ class AlcoveGateRunTest(unittest.TestCase):
             self.assertEqual(task2["taskId"], f"goal-1-{end + 60}",
                              "the next task starts on the very next tick")
 
+    def test_the_first_push_of_a_new_branch_wakes_the_goal(self):
+        """A read that went through and found no branch is not the same as
+        a read that failed (review of PR 351, last round): the first task
+        of a new goal pushes the branch it just cut, and that is progress,
+        so the next tick starts the next task instead of waiting 24 hours."""
+        branch = "goal/1-goal"  # no title on the goal issue, so the slug is bare
+        sha_a = "a" * 40
+        with unittest.mock.patch.dict(os.environ, self.src.env(GATE_STATE=self.state,
+                                                              GATE_NOW=str(self.T0),
+                                                              GATE_GOAL_TASKS="1",
+                                                              GATE_STALL_S="100",
+                                                              GATE_GOAL_QUIET_S="86400")):
+            gate = load_module("alcove_gate_newbranch", os.path.join(ALCOVE_BIN, "alcove-gate"))
+            heads = {}  # the branch does not exist yet
+            gate.branch_head = lambda b: heads.get(b, "")
+            spawned = []
+            gate.ensure_goal_worktree = lambda n, g, prefer=None: f"/tmp/wt-goal-{n}"
+            gate._spawn_goal_task = lambda acp, tf, td, wd: spawned.append(tf) or os.getpid()
+            self._fresh_goal_for_a_task()
+            self.assertEqual(gate.tick(self.T0), 0)  # first look records only
+            self._change_starts_a_task(gate, spawned, "go")
+            self.assertEqual(len(spawned), 1)
+            task_id = json.load(open(spawned[0]))["taskId"]
+            claim = json.load(open(os.path.join(self.src.dir, "CLAIMS", "goal-1.json")))
+            self.assertEqual(claim["start_head"], {"branch": branch, "sha": ""},
+                             "a missing branch is a real baseline value, not unknown")
+            gate.set_claim_thread("1", task_id, "root-1")
+            end = self.T0 + 3600
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(end)}):
+                gate.give_lease("1", task_id)
+            # The first task pushed the branch it cut: there at the end,
+            # not there at the start, is progress.
+            heads[branch] = sha_a
+            self.t = end + 60
+            with unittest.mock.patch.dict(os.environ, {"GATE_NOW": str(self.t)}):
+                self.assertEqual(gate.tick(self.t), 0)
+            self.assertEqual(len(spawned), 2,
+                             "the first push of a new branch wakes the goal at once")
+
     def test_no_push_a_failed_read_and_a_branch_switch_all_stay_quiet(self):
         """The other three end-of-task cases (review of PR 351, last
         round): a normal end with nothing pushed stays quiet and spends

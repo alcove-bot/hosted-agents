@@ -859,6 +859,9 @@ def note_end_progress(state, pending, now, brief, n, g, claim):
         return  # unknown is not progress; the baseline waits for the next tick
     if start.get("branch") != branch or start.get("sha") is None:
         head = start.get("sha")  # nothing comparable: a switch or an unknown start
+    # An empty head is a real value: a branch that was not there at the
+    # start and is there at the end is progress, and a branch that is
+    # still not there compares equal to itself.
     if head is not None and head != start.get("sha"):
         pending[n] = True
         brief.append(f"Goal #{n}: its task pushed a new commit to {branch}; "
@@ -892,13 +895,15 @@ def goal_branch(n, g):
 
 
 def branch_head(branch):
-    """The head commit of the goal's working branch as it sits on origin,
-    or None when the branch is not pushed. The cut-stop rule compares this
-    between cuts: a cut with a new pushed commit behind it does not count
-    toward the stop."""
+    """The head commit of the goal's working branch as it sits on origin:
+    the empty string when the read went through and the branch is not
+    pushed yet, and only a raised error means the read failed. The
+    cut-stop rule and the end-of-task progress check compare this, and a
+    branch that appears between two reads is progress (review of PR 351,
+    last round), so "not there" must never be confused with "unknown"."""
     out = run(["git", "-C", alcove_repo(), "ls-remote", "origin",
                f"refs/heads/{branch}"], timeout=30).split()
-    return out[0] if out else None
+    return out[0] if out else ""
 
 
 def ensure_goal_worktree(n, g, prefer=None):
@@ -1040,7 +1045,7 @@ def start_goal_task(state, now, brief, n, g, spawn=None):
     try:
         start_sha = branch_head(branch)
     except Exception:
-        start_sha = None  # unknown baseline: the end check treats it as no push
+        start_sha = None  # a failed read: unknown, never the empty not-there value
     record_start_head(n, task_id, branch, start_sha)
     prompt = goal_task_prompt(n, g, (old or {}).get("thread"), worktree, task_id,
                               branch=branch)
