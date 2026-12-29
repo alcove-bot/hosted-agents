@@ -49,6 +49,17 @@ type Config struct {
 	// move nothing on production.
 	SuiteTestUser string
 	SuiteTestPass string
+	// The throwaway GitLab test project for the suite's gitlab-publish and
+	// workflow-run checks (goal 11 lines 6 and 7). URL and project are
+	// public (they name an empty test project, nothing credentialed, like
+	// the fixture keys); the token is a project access token on that one
+	// project, so it is a seventh internal key and reaches the Vault entry
+	// only after this promoter version is live — the version before
+	// refuses unknown internal keys. All three optional: while any is
+	// empty the suite skips both checks, so releases keep flowing.
+	SuiteGitlabURL     string
+	SuiteGitlabProject string
+	SuiteGitlabToken   string
 	// Suite fixture settings: passed to the suite so its schedule checks
 	// stop skipping. All optional and all in the public part: they point at
 	// public repositories and paths, nothing credentialed. While
@@ -118,12 +129,14 @@ func defaultConfig() Config {
 	}
 }
 
-// internalKeys are the four keys that point at the staging and production
-// installs. They are the only keys allowed in PROMOTER_INTERNAL (a
-// secretKeyRef), and the only keys refused in PROMOTER_CONFIG: nobody
-// reviews a Vault write, so hold_production and start_after must always be
-// in the reviewed public part, and the internal part must never grow
-// anything that moves production.
+// internalKeys are the seven keys that point at the staging and production
+// installs or carry a secret. They are the only keys allowed in
+// PROMOTER_INTERNAL (a secretKeyRef), and the only keys refused in
+// PROMOTER_CONFIG: nobody reviews a Vault write, so hold_production and
+// start_after must always be in the reviewed public part, and the internal
+// part must never grow anything that moves production. The seventh key is
+// the suite's GitLab project access token: it can touch only the one empty
+// throwaway test project, never either install.
 var internalKeys = map[string]bool{
 	"staging_namespace":     true,
 	"production_namespace":  true,
@@ -131,15 +144,18 @@ var internalKeys = map[string]bool{
 	"production_health_url": true,
 	"staging_test_username": true,
 	"staging_test_password": true,
+	"suite_gitlab_token":    true,
 }
 
 // LoadEnvConfig reads the split configuration: PROMOTER_CONFIG holds the
 // public part straight from the deployment manifest (one reviewed pull
-// request, one pod restart), PROMOTER_INTERNAL the six install keys from a
-// single-key Secret mount. The loader refuses the six in the public part
-// and anything else in the internal part, so neither side can quietly grow
-// the other's keys. The six are exactly: the two namespaces, the two health
-// URLs, and the staging test login the suite signs in with. The login is an
+// request, one pod restart), PROMOTER_INTERNAL the seven install and
+// secret keys from a single-key Secret mount. The loader refuses the
+// seven in the public part and anything else in the internal part, so
+// neither side can quietly grow the other's keys. The seven are exactly:
+// the two namespaces, the two health URLs, the staging test login the
+// suite signs in with, and the suite's GitLab project access token (it
+// can touch only the one empty throwaway test project). The login is an
 // ordinary non-admin staging user; the merge-bot pod mounts the same Vault
 // entry and so holds it too, which is inside our own trust boundary.
 //
@@ -239,6 +255,12 @@ func parseConfig(cfg *Config, source, data string, allowed func(string) bool) er
 			cfg.SuiteTestUser = val
 		case "staging_test_password":
 			cfg.SuiteTestPass = val
+		case "suite_gitlab_url":
+			cfg.SuiteGitlabURL = val
+		case "suite_gitlab_project":
+			cfg.SuiteGitlabProject = val
+		case "suite_gitlab_token":
+			cfg.SuiteGitlabToken = val
 		case "suite_fixture_repo_url":
 			cfg.SuiteFixtureRepoURL = val
 		case "suite_fixture_repo_ref":

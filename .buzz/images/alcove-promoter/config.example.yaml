@@ -83,6 +83,20 @@ hold_production: true
 # defaults to report.
 suite_mode: report
 
+# The suite's GitLab checks (a run that publishes a commit to a GitLab
+# project, and the workflow with a bridge action that opens a merge
+# request). The URL and the project name an empty throwaway test project,
+# so they are public and live here; the token is a project access token on
+# that one project, an internal key, so it never appears in this file or
+# any pull request. All three keys are optional and all-or-nothing in
+# effect: while any is unset the suite skips both checks (a visible SKIP
+# beside the other results) and releases keep flowing. The token lands in
+# the Vault entry only after this promoter version is live, like the test
+# login before it, because the version before refuses unknown internal
+# keys.
+# suite_gitlab_url: https://gitlab.example.com
+# suite_gitlab_project: group/throwaway-project
+
 # The suite's schedule checks (the fixture agent the staging Bridge must
 # schedule on its own, and the survival walk across releases). All public
 # values, so all live here in the reviewed part, never in the Vault entry.

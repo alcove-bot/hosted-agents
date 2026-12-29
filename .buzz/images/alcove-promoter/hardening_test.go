@@ -312,13 +312,17 @@ func TestLoadEnvConfigFourOldKeysRunThePromoter(t *testing.T) {
 	}
 }
 
-// The six internal keys load; the staging test login rides the same
-// single-key Secret mount as the install keys.
+// The seven internal keys load; the staging test login and the suite's
+// GitLab project access token ride the same single-key Secret mount as
+// the install keys.
 func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {
-	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_gitlab_url: https://gitlab.example\n"+
+		"suite_gitlab_project: group/throwaway\n")
 	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
 		"staging_test_username: suite\n"+
-		"staging_test_password: s3cret\n")
+		"staging_test_password: s3cret\n"+
+		"suite_gitlab_token: suite-test-token-fixture\n")
 	cfg, err := LoadEnvConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -326,22 +330,55 @@ func TestLoadEnvConfigAcceptsSuiteLogin(t *testing.T) {
 	if cfg.SuiteTestUser != "suite" || cfg.SuiteTestPass != "s3cret" {
 		t.Fatalf("suite login wrong: %q/%q", cfg.SuiteTestUser, cfg.SuiteTestPass)
 	}
+	if cfg.SuiteGitlabURL != "https://gitlab.example" ||
+		cfg.SuiteGitlabProject != "group/throwaway" ||
+		cfg.SuiteGitlabToken != "suite-test-token-fixture" {
+		t.Fatalf("gitlab settings wrong: %q %q %q",
+			cfg.SuiteGitlabURL, cfg.SuiteGitlabProject, cfg.SuiteGitlabToken)
+	}
 	if cfg.SuiteMode != "report" {
 		t.Fatalf("suite_mode must default to report, got %q", cfg.SuiteMode)
 	}
 }
 
-// A seventh key in the internal part: refused. The internal part holds
-// exactly the six keys and can never quietly grow anything else.
-func TestLoadEnvConfigRefusesSeventhInternalKey(t *testing.T) {
+// An eighth key in the internal part: refused. The internal part holds
+// exactly the seven keys and can never quietly grow anything else.
+func TestLoadEnvConfigRefusesEighthInternalKey(t *testing.T) {
 	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
 	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
 		"staging_test_username: suite\n"+
 		"staging_test_password: s3cret\n"+
+		"suite_gitlab_token: suite-test-token-fixture\n"+
 		"staging_test_token: nope\n")
 	_, err := LoadEnvConfig()
 	if err == nil || !strings.Contains(err.Error(), "staging_test_token") {
-		t.Fatalf("the internal part must refuse a seventh key: %v", err)
+		t.Fatalf("the internal part must refuse an eighth key: %v", err)
+	}
+}
+
+// The GitLab project access token is internal: a token never sits in a
+// reviewed pull request. The URL and the project name an empty throwaway
+// test project, so they live in the public part and are refused in the
+// internal one.
+func TestLoadEnvConfigGitlabKeyPartition(t *testing.T) {
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+"suite_gitlab_token: suite-test-token-fixture\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal)
+	_, err := LoadEnvConfig()
+	if err == nil || !strings.Contains(err.Error(), "suite_gitlab_token") {
+		t.Fatalf("the public part must refuse the GitLab token: %v", err)
+	}
+
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic)
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
+		"suite_gitlab_url: https://gitlab.example\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_gitlab_url") {
+		t.Fatalf("the internal part must refuse the public GitLab URL key: %v", err)
+	}
+
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+
+		"suite_gitlab_project: group/throwaway\n")
+	if _, err := LoadEnvConfig(); err == nil || !strings.Contains(err.Error(), "suite_gitlab_project") {
+		t.Fatalf("the internal part must refuse the public GitLab project key: %v", err)
 	}
 }
 
