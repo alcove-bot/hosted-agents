@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -68,12 +69,12 @@ type Config struct {
 	// deployment manifest only in the same pull request as the image pin
 	// that reads them, because the version running before this one refuses
 	// any key it does not know.
-	SuiteFixtureRepoURL   string
-	SuiteFixtureRepoRef   string
-	SuiteFixtureSlot      int // seconds
-	SuiteFixtureTimeout   int // seconds
-	SuiteJudgeWindow      int // seconds
-	SuiteStateFile        string
+	SuiteFixtureRepoURL string
+	SuiteFixtureRepoRef string
+	SuiteFixtureSlot    int // seconds
+	SuiteFixtureTimeout int // seconds
+	SuiteJudgeWindow    int // seconds
+	SuiteStateFile      string
 	// SuiteShakedownSlots, when above zero, gives the promoter a shakedown
 	// of its own, outside any release: two suite runs against the version
 	// staging already has, in report mode, with the suite's own state file
@@ -87,6 +88,65 @@ type Config struct {
 	// slot of waiting (sync plus one firing slot plus the run itself), so
 	// the default has room for them.
 	SuiteTimeout time.Duration
+
+	// The model provider credential for the suite's model-call check (goal
+	// 11 line 4). The name and the Vertex project and region are public
+	// (they name nothing secret); the service-account JSON is an internal
+	// key. The promoter provisions the credential into the staging
+	// Bridge for the test team under this name, so the JSON never reaches
+	// the suite's environment: the suite gets only the name. While any of
+	// the three is unset the suite's model-call check skips with a visible
+	// line, so releases keep flowing. The internal key reaches the Vault
+	// entry only after this promoter version is live, like the login
+	// before it.
+	SuiteModelCredential     string
+	SuiteModelProject        string
+	SuiteModelRegion         string
+	SuiteModelCredentialJSON string
+	// The k8s-secret test key for the suite's k8s-cred-run check (goal 11
+	// line 4). The "<secret>/<key>" reference is public (it names a
+	// dummy); the dummy value it must carry is internal, and it reaches
+	// the suite only as a comparison variable. While either is unset the
+	// check skips visibly.
+	SuiteK8sSecretRef       string
+	SuiteK8sCredentialValue string
+
+	// --- the production canary (goal 11 criterion 8) ---
+	// CanaryCommand runs right after a production release is live: the
+	// same runner as the staging suite, cloned at the release tag, with
+	// the production install as its target and the canary's own test
+	// login. Defaults to ./staging-tests/canary.sh; a tag older than that
+	// file skips the canary (logged), because canary_required is flipped
+	// on only after the first passing canary, by which time every release
+	// tag carries it.
+	CanaryCommand string
+	// CanaryTimeout bounds one canary run.
+	CanaryTimeout time.Duration
+	// CanaryRetryAfter is the pause between the canary's first and second
+	// run, so an internal-GitLab blip holds nothing. A second failure
+	// holds production.
+	CanaryRetryAfter time.Duration
+	// CanaryRequired, once true, makes a canary SKIP a failure: by then
+	// the test user and the GitLab keys exist, and a missing one must
+	// never look like a fine release. Off at first; flipped on in the
+	// reviewed change that follows the first passing canary. Public on
+	// purpose, like suite_mode: flipping it is a pull request, not a
+	// Vault write. Passed to the canary as ALCOVE_CANARY_REQUIRED.
+	CanaryRequired bool
+	// CanaryRerun names a release that is already live on production: the
+	// promoter re-runs its canary, and a green re-run lifts a hold set by
+	// a canary failure (an outage clears without cutting a new release).
+	// The line is consumed on use and must be removed to arm a new one,
+	// exactly like unhold_production. Public: it moves production, so it
+	// needs a reviewed pull request.
+	CanaryRerun string
+	// CanaryTestUser and CanaryTestPass are the canary's own plain test
+	// login on the production install (never an admin). Internal keys,
+	// optional like the staging login: while empty the canary skips
+	// visibly and nothing is held, so the promoter can go live before the
+	// test user exists.
+	CanaryTestUser string
+	CanaryTestPass string
 
 	// Behavior
 	StateFile          string
@@ -129,41 +189,52 @@ func defaultConfig() Config {
 	}
 }
 
-// internalKeys are the seven keys that point at the staging and production
-// installs or carry a secret. They are the only keys allowed in
+// internalKeys are the eleven keys that point at the staging and
+// production installs or carry a secret. They are the only keys allowed in
 // PROMOTER_INTERNAL (a secretKeyRef), and the only keys refused in
-// PROMOTER_CONFIG: nobody reviews a Vault write, so hold_production and
-// start_after must always be in the reviewed public part, and the internal
-// part must never grow anything that moves production. The seventh key is
-// the suite's GitLab project access token: it can touch only the one empty
-// throwaway test project, never either install.
+// PROMOTER_CONFIG: nobody reviews a Vault write, so hold_production,
+// unhold_production, canary_rerun and start_after must always be in the
+// reviewed public part, and the internal part must never grow anything
+// that moves production. Beyond the seven install and suite keys, the four
+// new ones are: the canary's test login on the production install, the
+// model provider service-account JSON (a real credential, so it never sits
+// in a reviewed pull request), and the dummy value of the k8s-secret test
+// key (a Secret value on the staging install, so it stays internal too).
 var internalKeys = map[string]bool{
-	"staging_namespace":     true,
-	"production_namespace":  true,
-	"staging_health_url":    true,
-	"production_health_url": true,
-	"staging_test_username": true,
-	"staging_test_password": true,
-	"suite_gitlab_token":    true,
+	"staging_namespace":           true,
+	"production_namespace":        true,
+	"staging_health_url":          true,
+	"production_health_url":       true,
+	"staging_test_username":       true,
+	"staging_test_password":       true,
+	"suite_gitlab_token":          true,
+	"canary_test_username":        true,
+	"canary_test_password":        true,
+	"suite_model_credential_json": true,
+	"suite_k8s_credential_value":  true,
 }
 
 // LoadEnvConfig reads the split configuration: PROMOTER_CONFIG holds the
 // public part straight from the deployment manifest (one reviewed pull
-// request, one pod restart), PROMOTER_INTERNAL the seven install and
+// request, one pod restart), PROMOTER_INTERNAL the eleven install and
 // secret keys from a single-key Secret mount. The loader refuses the
-// seven in the public part and anything else in the internal part, so
-// neither side can quietly grow the other's keys. The seven are exactly:
+// eleven in the public part and anything else in the internal part, so
+// neither side can quietly grow the other's keys. The eleven are exactly:
 // the two namespaces, the two health URLs, the staging test login the
-// suite signs in with, and the suite's GitLab project access token (it
-// can touch only the one empty throwaway test project). The login is an
-// ordinary non-admin staging user; the merge-bot pod mounts the same Vault
-// entry and so holds it too, which is inside our own trust boundary.
+// suite signs in with, the suite's GitLab project access token (it can
+// touch only the one empty throwaway test project), the canary's plain
+// test login on the production install, the model provider
+// service-account JSON, and the dummy value of the k8s-secret test key.
+// The logins are ordinary non-admin users; the merge-bot pod mounts the
+// same Vault entry and so holds the staging login too, which is inside
+// our own trust boundary.
 //
-// The two login keys are optional on purpose: the promoter version running
+// The new keys are optional on purpose: the promoter version running
 // before this one refuses any internal key it does not know, so the Vault
-// entry keeps exactly the four old keys until this version is live, and the
-// loader must start and work with them absent. In that state the suite
-// reports its work checks as not run and releases flow on health alone.
+// entry keeps exactly the keys the running version knows until this one is
+// live, and the loader must start and work with the rest absent. In that
+// state the suite and the canary report their work checks as not run and
+// releases flow on health alone.
 func LoadEnvConfig() (Config, error) {
 	cfg := defaultConfig()
 	pub, internal := os.Getenv("PROMOTER_CONFIG"), os.Getenv("PROMOTER_INTERNAL")
@@ -277,6 +348,35 @@ func parseConfig(cfg *Config, source, data string, allowed func(string) bool) er
 			cfg.SuiteShakedownSlots, perr = strconv.Atoi(val)
 		case "suite_timeout":
 			cfg.SuiteTimeout, perr = parseDuration(val)
+		case "suite_model_credential":
+			cfg.SuiteModelCredential = val
+		case "suite_model_project":
+			cfg.SuiteModelProject = val
+		case "suite_model_region":
+			cfg.SuiteModelRegion = val
+		case "suite_model_credential_json":
+			cfg.SuiteModelCredentialJSON = val
+		case "suite_k8s_secret_ref":
+			cfg.SuiteK8sSecretRef = val
+		case "suite_k8s_credential_value":
+			cfg.SuiteK8sCredentialValue = val
+		case "canary_command":
+			cfg.CanaryCommand = val
+		case "canary_timeout":
+			cfg.CanaryTimeout, perr = parseDuration(val)
+		case "canary_retry_after":
+			cfg.CanaryRetryAfter, perr = parseDuration(val)
+		case "canary_required":
+			cfg.CanaryRequired, perr = strconv.ParseBool(val)
+		case "canary_rerun":
+			if _, ok := parseTag(val); !ok {
+				return fmt.Errorf("config %s:%d: canary_rerun must be a full vX.Y.Z tag, got %q", source, i+1, val)
+			}
+			cfg.CanaryRerun = val
+		case "canary_test_username":
+			cfg.CanaryTestUser = val
+		case "canary_test_password":
+			cfg.CanaryTestPass = val
 		case "state_file":
 			cfg.StateFile = val
 		case "poll_interval":
@@ -359,6 +459,50 @@ func validateConfig(cfg Config, source string) (Config, error) {
 	}
 	if cfg.SuiteTimeout == 0 {
 		cfg.SuiteTimeout = 30 * time.Minute
+	}
+	if cfg.CanaryCommand == "" {
+		cfg.CanaryCommand = "./staging-tests/canary.sh"
+	}
+	if cfg.CanaryTimeout == 0 {
+		cfg.CanaryTimeout = 15 * time.Minute
+	}
+	if cfg.CanaryRetryAfter == 0 {
+		cfg.CanaryRetryAfter = 10 * time.Minute
+	}
+	// The model and k8s groups are all-or-nothing in effect, but a half-set
+	// one must not refuse the config: the Vault entry and the deployment
+	// manifest never change in the same moment, and whichever half lands
+	// first would crash-loop the pod until the other follows. Instead a
+	// half-set group logs one clear line at start naming the missing key and
+	// is left off entirely, so the suite skips its check visibly (a SKIP in
+	// the suite output and the staging status text) until the missing half
+	// arrives. A whole group behaves exactly as before.
+	if cfg.SuiteModelCredential != "" || cfg.SuiteModelProject != "" || cfg.SuiteModelRegion != "" || cfg.SuiteModelCredentialJSON != "" {
+		missing := ""
+		switch {
+		case cfg.SuiteModelCredential == "":
+			missing = "suite_model_credential"
+		case cfg.SuiteModelProject == "":
+			missing = "suite_model_project"
+		case cfg.SuiteModelRegion == "":
+			missing = "suite_model_region"
+		case cfg.SuiteModelCredentialJSON == "":
+			missing = "suite_model_credential_json"
+		}
+		if missing != "" {
+			log.Printf("config %s: %s is unset while the rest of the suite_model_* group is set; the model-call check is left off and skips visibly until the missing key lands", source, missing)
+			cfg.SuiteModelCredential, cfg.SuiteModelProject, cfg.SuiteModelRegion, cfg.SuiteModelCredentialJSON = "", "", "", ""
+		}
+	}
+	// Same for the k8s-secret test pair: the reference without its value
+	// (or the other way round) can only ever skip.
+	if (cfg.SuiteK8sSecretRef == "") != (cfg.SuiteK8sCredentialValue == "") {
+		missing := "suite_k8s_secret_ref"
+		if cfg.SuiteK8sSecretRef != "" {
+			missing = "suite_k8s_credential_value"
+		}
+		log.Printf("config %s: %s is unset while the other suite_k8s key is set; the k8s-cred-run check is left off and skips visibly until the missing key lands", source, missing)
+		cfg.SuiteK8sSecretRef, cfg.SuiteK8sCredentialValue = "", ""
 	}
 	// The shakedown drives the schedule checks itself, so it needs the
 	// settings they run on; a shakedown key without them can only ever
