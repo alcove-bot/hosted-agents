@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -154,10 +155,7 @@ func (p *Promoter) holdCanary(rel Release, out string, runErr error) error {
 	if line := canaryFailLine(out); line != "" {
 		detail = line + ": " + detail
 	}
-	wake := "PROMOTER production hold: canary_failed"
-	if check := canaryCheckName(out); check != "" {
-		wake += ": " + check
-	}
+	wake := failedChecksWake("PROMOTER production hold: canary_failed", out)
 	if err := p.holdProductionWake(rel, "canary_failed", detail, wake); err != nil {
 		return err
 	}
@@ -168,6 +166,7 @@ func (p *Promoter) holdCanary(rel Release, out string, runErr error) error {
 	st.Phase = PhaseDone
 	st.Note = "canary failed: " + detail
 	st.Canary = "failed: " + canarySummary(out)
+	st.StopReport = reportLines(out)
 	p.State.Set(rel.Tag, st)
 	for _, other := range p.State.releasesOlderThan(rel.Tag) {
 		if serr := p.supersede(Release{Tag: other}, "production", trimV(rel.Tag)); serr != nil {
@@ -347,16 +346,50 @@ func canaryFailLine(canaryOut string) string {
 	return ""
 }
 
-// canaryCheckName pulls the check name out of the first failing check
-// line, for the hold's wake: a short fixed identifier, never error detail.
-func canaryCheckName(canaryOut string) string {
-	line := canaryFailLine(canaryOut)
-	line = strings.TrimPrefix(line, "REPORT: FAIL ")
-	if i := strings.Index(line, ":"); i >= 0 {
-		return line[:i]
+// failedCheckNames returns the names of every failed check that DECIDES,
+// from the run's "REPORT: FAIL <check>: ..." lines, in run order,
+// deduplicated. The suite and the canary print the same line shape, so one
+// parser serves both; the wake names them all, because a person reading
+// one status line must learn every failed check, not just the first.
+//
+// Two shapes never reach the status. A "REPORT: FAIL <check> (report
+// only): ..." line failed a check that decides nothing — the release was
+// not stopped by it — so it is left out (it still lands in StopReport).
+// And a name is accepted only when it is all lowercase letters, digits
+// and dashes (the suite's check names are exactly that shape): the status
+// is public, and a malformed line — no colon, a detail the parser mistook
+// for a name — must never put free text on it.
+func failedCheckNames(runOut string) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(runOut, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "REPORT: FAIL ") {
+			continue
+		}
+		name := strings.TrimPrefix(line, "REPORT: FAIL ")
+		if i := strings.Index(name, ":"); i >= 0 {
+			name = name[:i]
+		}
+		// The report-only tag sits after the check name ("REPORT: FAIL
+		// gitlab-publish (report only): ..."): the check decided nothing,
+		// so it never reaches the status.
+		if strings.HasSuffix(name, " (report only)") {
+			continue
+		}
+		if !checkNameRe.MatchString(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
 	}
-	return ""
+	return names
 }
+
+// checkNameRe is the shape of a check name: lowercase letters, digits and
+// dashes, nothing else. Anchored, so a name that is part of a longer word
+// does not pass.
+var checkNameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // provisionModelCredential puts the model provider credential into the
 // staging Bridge before the suite runs, so the suite's model-call check
