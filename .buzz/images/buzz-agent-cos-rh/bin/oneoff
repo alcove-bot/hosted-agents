@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""oneoff: start, read and cancel cos-rh's one-off agent runs (goal 16).
+
+The one-off agent types are read-only investigators and reviewers that live
+in their own Alcove team. This is the only command that reaches that team's
+runs, and it runs in the broker sidecar: the Alcove account is read from the
+environment there (ONEOFF_ALCOVE_URL, ONEOFF_ALCOVE_USER, ONEOFF_ALCOVE_TOKEN,
+ONEOFF_TEAM_ID) and never reaches a session.
+
+  oneoff start <type> --thread <root-id> [--channel <uuid>] [--repo <name>]...
+              # the task text comes on stdin, never a file path
+  oneoff status  <run-id>
+  oneoff result  <run-id>          # JSON: status, exit reason, capped summary
+  oneoff transcript <run-id> [--part name]
+  oneoff cancel  <run-id>
+  oneoff types                     # the listed types, one per line
+
+Design points (goal 16, reviewed in the bench thread):
+- Only a listed type can start, and the task text comes on stdin only: the
+  wrapper runs in the broker, where a file path could name a mounted secret.
+  Each type file (oneoff-types/<type>.txt) fixes the Bridge agent definition
+  it runs and the fixed prompt; the task text is appended after the prompt,
+  never replacing it.
+- Every id is validated before it touches a URL or the prompt: run ids and
+  the channel are canonical uuids, the thread root is 64 hex, so
+  '?action=delete', '../' and line breaks all end in a refusal.
+- The thread root id, channel uuid and the repositories the run must prove
+  it checked out ride on the first three lines of the prompt
+  (oneoff-thread:, oneoff-channel:, oneoff-repos:), so the run carries them
+  and any watcher can read them back from the session detail after a
+  restart. No state file. Only the wrapper's own leading lines count, so a
+  task text can never supply them.
+- At most three runs at once, across all types: the count and the start
+  happen under one lock file, so parallel threads cannot both count two.
+  Every session the Bridge lists as active counts, whatever its status
+  string says.
+- A finished run counts as done only when the agent's final answer (the
+  'result' event of its stream-json transcript, never a log or the task)
+  carries a checked-out line per required repository, and every commit on
+  those lines is verified to exist in that repository, so a commit made up
+  after a failed clone does not pass.
+- Output is JSON, so a caller never has to parse prose. Failed, timed out,
+  cancelled and unrecognized statuses are reported as such, never as done.
+"""
+import base64
+import fcntl
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TYPES_DIR = os.path.join(HERE, "..", "oneoff-types")
+
+MAX_RUNNING = 3
+THREAD_PREFIX = "oneoff-thread: "
+CHANNEL_PREFIX = "oneoff-channel: "
+REPOS_PREFIX = "oneoff-repos: "
+CHECKED_OUT_RE = re.compile(
+    r"^checked-out:\s+(\S+)\s+([0-9a-f]{7,40})\s+([0-9a-f]{40})\s*$",
+    re.MULTILINE)
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}"
+                     r"-[0-9a-f]{4}-[0-9a-f]{12}$")
+THREAD_RE = re.compile(r"^[0-9a-f]{64}$")
+HTTP_TIMEOUT = 30
+SUMMARY_CAP = 500
+TAIL_LINES = 40
+
+USAGE = __doc__
+
+
+class Refused(Exception):
+    """A guard refusal: the caller can act on the message."""
+
+
+def env_or_refusal(name):
+    val = os.environ.get(name, "")
+    if not val:
+        raise Refused(
+            f"{name} is not set: this tool runs only in the broker sidecar, "
+            "where the Alcove account of the one-off team is mounted")
+    return val
+
+
+def bridge():
+    return env_or_refusal("ONEOFF_ALCOVE_URL").rstrip("/")
+
+
+def auth():
+    user = env_or_refusal("ONEOFF_ALCOVE_USER")
+    token = env_or_refusal("ONEOFF_ALCOVE_TOKEN")
+    team_id = env_or_refusal("ONEOFF_TEAM_ID")
+    # The Bridge's resolveTeamID (internal/auth/auth.go) compares the header
+    # with the team's id, never its name, and team ids are uuids.
+    if not UUID_RE.fullmatch(team_id):
+        raise Refused("ONEOFF_TEAM_ID must be the one-off team's id (a uuid), "
+                      "not its name: with the name every call is refused")
+    return user, token, team_id
+
+
+def lock_file():
+    # Read per call, never at load time, so a test (or a redeploy) can point
+    # it elsewhere after the module is imported.
+    return os.environ.get("ONEOFF_LOCK_FILE", "/home/agent/oneoff.lock")
+
+
+def valid_run_id(run_id):
+    if not run_id or not UUID_RE.fullmatch(run_id):
+        raise Refused(
+            f"'{run_id}' is not a session id (a uuid): ids come from "
+            "'oneoff start' and are used as they are, so query strings and "
+            "path fragments are refused")
+    return run_id
+
+
+def api(method, path, body=None):
+    """One Bridge call, with a timeout. Returns (status, json-or-None).
+
+    Connection failures and timeouts are a refusal, not a crash, and never
+    hold the start lock: each call has its own deadline.
+    """
+    url = bridge() + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    user, token, team_id = auth()
+    # The personal apat_ token goes as Basic auth, never Bearer.
+    req.add_header("Authorization",
+                   "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode())
+    req.add_header("X-Alcove-User", user)
+    req.add_header("X-Alcove-Team", team_id)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            raw = resp.read()
+            return resp.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw) if raw else None
+        except ValueError:
+            return e.code, {"error": raw.decode("utf-8", "replace")}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Refused(f"cannot reach the Bridge at {url}: {e}")
+
+
+def load_type(name):
+    """The type's (agent, prompt, repos). Only files in the types dir count."""
+    path = os.path.join(TYPES_DIR, name + ".txt")
+    if not name or "/" in name or not os.path.isfile(path):
+        listed = sorted(os.path.splitext(f)[0] for f in os.listdir(TYPES_DIR)
+                        if f.endswith(".txt"))
+        raise Refused(
+            f"unknown type '{name}': the listed types are "
+            f"{', '.join(listed)}; a new type is added by pull request")
+    with open(path) as f:
+        text = f.read()
+    lines = text.split("\n")
+    if not lines or not lines[0].startswith("agent: "):
+        raise Refused(f"type file {name} is malformed: first line must be "
+                      "'agent: <definition name>'")
+    agent = lines[0][len("agent: "):].strip()
+    repos = []
+    for line in lines[1:]:
+        if line.startswith("repo: "):
+            parts = line[len("repo: "):].split()
+            if len(parts) != 2 or "://" not in parts[1]:
+                raise Refused(f"type file {name} is malformed: 'repo:' lines "
+                              "are '<name> <repository url>'")
+            repos.append((parts[0], parts[1]))
+    if not repos:
+        raise Refused(f"type file {name} is malformed: it names no repository "
+                      "for the checked-out proof")
+    prompt = "\n".join(l for l in lines[1:]
+                       if not l.startswith("repo: ")).strip()
+    return agent, prompt, repos
+
+
+def compose_prompt(thread_id, prompt, task, channel, repos):
+    head = (THREAD_PREFIX + thread_id + "\n"
+            + CHANNEL_PREFIX + (channel or "") + "\n"
+            + REPOS_PREFIX + ", ".join(repos))
+    return head + "\n" + prompt + "\n\n## Task\n\n" + task
+
+
+def read_leading(prompt, prefix, line_no):
+    """A value from one of the wrapper's own leading lines, or None.
+
+    Only the first three lines count (before the type's prompt), so a task
+    text can never pretend to carry one.
+    """
+    lines = (prompt or "").split("\n")
+    if len(lines) > line_no and lines[line_no].startswith(prefix):
+        return lines[line_no][len(prefix):].strip()
+    return None
+
+
+def read_thread_id(prompt):
+    return read_leading(prompt, THREAD_PREFIX, 0)
+
+
+def read_channel_id(prompt):
+    return read_leading(prompt, CHANNEL_PREFIX, 1)
+
+
+def read_repos(prompt):
+    raw = read_leading(prompt, REPOS_PREFIX, 2) or ""
+    return [r.strip() for r in raw.split(",") if r.strip()]
+
+
+TERMINAL = {"completed", "error", "timeout", "cancelled"}
+
+
+def count_running():
+    """Active runs: every session not in a terminal state.
+
+    Listed without a status filter, so a session stuck in a status the
+    wrapper does not recognize still counts against the cap instead of
+    passing as free capacity. The team only ever runs one-offs, so the
+    first page of 100 holds every session there is.
+    """
+    status, body = api("GET", "/api/v1/sessions?per_page=100")
+    if status != 200:
+        raise Refused(f"cannot list sessions (HTTP {status}): "
+                      f"{json.dumps(body)}")
+    sessions = (body or {}).get("sessions", [])
+    return sum(1 for s in sessions
+               if (s.get("status") or "").lower() not in TERMINAL)
+
+
+def flag_values(argv, flag):
+    """Every value given for a repeatable flag, in order."""
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == flag and i + 1 < len(argv):
+            out.append(argv[i + 1])
+            i += 2
+            continue
+        if a.startswith(flag + "="):
+            out.append(a.partition("=")[2])
+        i += 1
+    return out
+
+
+def flag_value(argv, flag):
+    vals = flag_values(argv, flag)
+    return vals[0] if vals else None
+
+
+START_FLAGS = {"--thread", "--channel", "--repo"}
+
+
+def check_start_args(argv):
+    """Only the start flags are known; anything else is a refusal.
+
+    In particular there is no --task-file: a path would be read in the
+    broker, where the mounted secrets live, and its content would travel
+    to the agent and its transcript. The task comes on stdin.
+    """
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-"):
+            if a.split("=", 1)[0] not in START_FLAGS:
+                raise Refused(f"unknown flag '{a}': the task text comes on "
+                              "stdin, never a file path")
+            i += 2 if "=" not in a else 1
+            continue
+        if i == 0:
+            i += 1
+            continue
+        raise Refused(f"unexpected argument '{a}': usage is 'oneoff start "
+                      "<type> --thread <root-id> [--channel <uuid>] "
+                      "[--repo <name>]...'")
+
+
+def start(argv):
+    check_start_args(argv)
+    type_name = argv[0] if argv and not argv[0].startswith("-") else None
+    if not type_name:
+        raise Refused("usage: oneoff start <type> --thread <root-id> "
+                      "[--channel <uuid>] [--repo <name>]..., task on stdin: "
+                      "a listed type starts the run, never a free-form prompt")
+    thread_id = flag_value(argv, "--thread")
+    if not thread_id:
+        raise Refused("--thread is required: the thread root id is carried on "
+                      "the run, so results can always find their way back")
+    if not THREAD_RE.fullmatch(thread_id):
+        raise Refused(f"'{thread_id}' is not a thread root id (64 hex "
+                      "characters, a Buzz event id)")
+    channel = flag_value(argv, "--channel")
+    if channel and not UUID_RE.fullmatch(channel):
+        raise Refused(f"'{channel}' is not a channel uuid")
+    # The task text comes on stdin only: in the broker a file path could
+    # name a mounted secret, which would then travel to the agent and its
+    # transcript.
+    task = sys.stdin.read()
+    if not task.strip():
+        raise Refused("the task text on stdin is empty")
+    agent, prompt, type_repos = load_type(type_name)
+    wanted = flag_values(argv, "--repo")
+    if not wanted:
+        raise Refused("--repo is required at least once: name the "
+                      "repositories this run must prove it checked out, "
+                      f"from {type_name}'s list: "
+                      + ", ".join(r[0] for r in type_repos))
+    repo_urls = dict(type_repos)
+    for name in wanted:
+        if name not in repo_urls:
+            raise Refused(f"'{name}' is not a repository of type {type_name}: "
+                          f"choose from {', '.join(repo_urls)}")
+    if len(set(wanted)) != len(wanted):
+        raise Refused("each --repo is named once: " + ", ".join(wanted))
+    body = {"agent_definition": agent,
+            "prompt": compose_prompt(thread_id, prompt, task,
+                                     channel, wanted)}
+    path = lock_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        running = count_running()
+        if running >= MAX_RUNNING:
+            raise Refused(
+                f"{running} runs are already active and the cap is "
+                f"{MAX_RUNNING} across all types: wait for one to end, cancel "
+                "one with 'oneoff cancel <run-id>', or ask for a change by "
+                "pull request")
+        status, resp = api("POST", "/api/v1/sessions", body)
+    if status not in (200, 201):
+        raise Refused(f"the Bridge refused the start (HTTP {status}): "
+                      f"{json.dumps(resp)}")
+    run_id = (resp or {}).get("id") or (resp or {}).get("session_id")
+    if not run_id or not UUID_RE.fullmatch(run_id):
+        raise Refused(f"the Bridge returned no usable session id: "
+                      f"{json.dumps(resp)}")
+    return {"run_id": run_id, "status": "running", "thread": thread_id,
+            "channel": channel, "type": type_name, "repos": wanted}
+
+
+def fetch_session(run_id):
+    status, body = api("GET", f"/api/v1/sessions/{valid_run_id(run_id)}")
+    if status != 200:
+        raise Refused(f"cannot read run {run_id} (HTTP {status}): "
+                      f"{json.dumps(body)}")
+    return body
+
+
+def final_answer(events):
+    """The agent's final answer: the last 'result' event of the stream-json
+    transcript, never a log, a tool output or the task text.
+    """
+    if not isinstance(events, list):
+        return ""
+    for ev in reversed(events):
+        if (isinstance(ev, dict) and ev.get("type") == "result"
+                and isinstance(ev.get("result"), str)):
+            return ev["result"]
+    return ""
+
+
+def verify_commit(url, sha, tree):
+    """('verified' | 'missing' | 'unknown', why) for a commit in a repo.
+
+    The repos are public, so the GitHub REST API needs no login. The tree
+    hash must match the one GitHub gives for that commit: the commit sha
+    often appears in a task or a log we hand over, but the tree hash of a
+    real checkout does not, so a proof copied from a text without a clone
+    fails here. Unknown is for anything the check could not see (rate
+    limit, network), and is never reported as verified or missing.
+    """
+    prefix = "https://github.com/"
+    if not url.startswith(prefix):
+        return "unknown", f"not a github.com url: {url}"
+    owner_repo = url[len(prefix):].rstrip("/").removesuffix(".git")
+    api_url = f"https://api.github.com/repos/{owner_repo}/commits/{sha}"
+    req = urllib.request.Request(api_url, method="GET",
+                                 headers={"Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            commit = json.loads(resp.read() or b"{}")
+            got_tree = ((commit.get("commit") or {})
+                        .get("tree") or {}).get("sha", "")
+            if got_tree != tree:
+                return ("missing", f"tree {tree} does not match {owner_repo} "
+                        f"{sha}: GitHub gives {got_tree or 'no tree'}")
+            return "verified", ""
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return "missing", f"commit {sha} not found in {owner_repo}"
+        return "unknown", f"HTTP {e.code} from api.github.com"
+    except ValueError as e:
+        return "unknown", f"cannot parse api.github.com's answer: {e}"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return "unknown", f"cannot reach github.com: {e}"
+
+
+def check_proof(answer, wanted, repo_urls):
+    """(proof dict, problems) for the required repositories.
+
+    Each problem is (kind, text) with kind one of 'missing' (the proof or
+    the commit is definitely not there) or 'unverified' (the check could
+    not see). Unverified is never reported as a failure, only as unknown.
+    """
+    found = {m.group(1): (m.group(2), m.group(3))
+             for m in CHECKED_OUT_RE.finditer(answer)}
+    problems = []
+    if wanted and not answer:
+        # skiff-init flushes the final transcript batch before it posts
+        # the completed status, and a flush that fails all three retries
+        # is dropped, never re-sent (cmd/skiff-init/main.go), so a
+        # completed run without a final answer event has lost it for
+        # good: re-reading will not bring it.
+        problems.append(("missing", "the transcript has no final answer "
+                                    "event, so the proof cannot be read; "
+                                    "the run's final flush can drop it and "
+                                    "it never arrives later"))
+    for name in wanted:
+        got = found.get(name)
+        if not got:
+            problems.append(("missing", f"no checked-out line for {name} in "
+                                        "the final answer"))
+            continue
+        if name not in repo_urls:
+            problems.append(("missing", f"no repository url known for "
+                                        f"'{name}'"))
+            continue
+        sha, tree = got
+        verdict, why = verify_commit(repo_urls[name], sha, tree)
+        if verdict == "missing":
+            problems.append(("missing", f"{name} {sha}: {why}"))
+        elif verdict == "unknown":
+            problems.append(("unverified", f"could not verify {name} {sha}: "
+                                           f"{why}"))
+    return found, problems
+
+
+def map_status(session_status, proof_problems):
+    """(status, exit_reason) in the wrapper's vocabulary."""
+    s = (session_status or "").lower()
+    if s == "completed":
+        if proof_problems:
+            hard = [text for kind, text in proof_problems if kind != "unverified"]
+            why = "; ".join(text for _, text in proof_problems)
+            if hard:
+                return "failed", why
+            # Nothing is wrong that a retry of 'oneoff result' cannot
+            # clear; the commit check just could not see.
+            return "unknown", why
+        return "done", ""
+    if s in ("error", "failed"):
+        return "failed", f"session ended with status {s}"
+    if s == "timeout":
+        return "timed_out", "the type's time limit was reached"
+    if s == "cancelled":
+        return "cancelled", "cancelled by the caller"
+    if s == "running":
+        return "running", ""
+    # Never guessed at: an unrecognized status is unknown, and unknown
+    # still counts against the cap.
+    return "unknown", f"the Bridge reported status '{session_status}'"
+
+
+def result(argv):
+    run_id = argv[0] if argv else ""
+    session = fetch_session(run_id)
+    prompt = session.get("prompt", "") or ""
+    answer = final_answer(session.get("transcript"))
+    wanted = read_repos(prompt)
+    repo_urls = repo_urls_by_name()
+    _, problems = check_proof(answer, wanted, repo_urls) if wanted else ({}, [])
+    status, reason = map_status(session.get("status"), problems)
+    tail = "\n".join(answer.split("\n")[-TAIL_LINES:]) if answer else ""
+    return {"run_id": run_id, "status": status, "exit_reason": reason,
+            "thread": read_thread_id(prompt),
+            "channel": read_channel_id(prompt) or None,
+            "commit_proof": {m.group(1): {"commit": m.group(2),
+                                          "tree": m.group(3)}
+                             for m in CHECKED_OUT_RE.finditer(answer)},
+            "summary": answer[:SUMMARY_CAP], "tail": tail,
+            "transcript": f"{bridge()}/api/v1/sessions/"
+                          f"{valid_run_id(run_id)}/transcript"}
+
+
+def repo_urls_by_name():
+    """Every type's repository urls, by name, across all type files.
+
+    The run's own oneoff-repos line decides which names are required; this
+    map only supplies the url each name verifies against. A name claimed by
+    two types with different urls is refused rather than guessed at.
+    """
+    urls = {}
+    for f in os.listdir(TYPES_DIR):
+        if not f.endswith(".txt"):
+            continue
+        with open(os.path.join(TYPES_DIR, f)) as fh:
+            lines = fh.read().split("\n")
+        for line in lines[1:] if lines else []:
+            if line.startswith("repo: "):
+                parts = line[len("repo: "):].split()
+                if len(parts) != 2:
+                    continue
+                name, url = parts
+                if name in urls and urls[name] != url:
+                    raise Refused(f"repository name '{name}' names different "
+                                  "urls in different type files")
+                urls[name] = url
+    return urls
+
+
+def status_cmd(argv):
+    run_id = argv[0] if argv else ""
+    session = fetch_session(run_id)
+    prompt = session.get("prompt", "") or ""
+    answer = final_answer(session.get("transcript"))
+    wanted = read_repos(prompt)
+    repo_urls = repo_urls_by_name()
+    _, problems = check_proof(answer, wanted, repo_urls) if wanted else ({}, [])
+    s, reason = map_status(session.get("status"), problems)
+    return {"run_id": run_id, "status": s, "exit_reason": reason,
+            "thread": read_thread_id(prompt),
+            "channel": read_channel_id(prompt) or None}
+
+
+def cancel(argv):
+    run_id = argv[0] if argv else ""
+    status, body = api("DELETE", f"/api/v1/sessions/{valid_run_id(run_id)}")
+    if status not in (200, 202):
+        raise Refused(f"cannot cancel run {run_id} (HTTP {status}): "
+                      f"{json.dumps(body)}")
+    return {"run_id": run_id, "status": "cancelled"}
+
+
+def transcript_cmd(argv):
+    run_id = valid_run_id(argv[0] if argv else "")
+    part = flag_value(argv, "--part")
+    st, body = api("GET", f"/api/v1/sessions/{run_id}/transcript")
+    if st != 200:
+        raise Refused(f"cannot read the transcript of {run_id} (HTTP {st}): "
+                      f"{json.dumps(body)}")
+    events = (body or {}).get("transcript") or []
+    if part:
+        return {"run_id": run_id, "part": part,
+                "events": [e for e in events
+                           if isinstance(e, dict) and part in e]}
+    return {"run_id": run_id, "transcript": events}
+
+
+def types_cmd(_argv):
+    return {"types": sorted(os.path.splitext(f)[0]
+                            for f in os.listdir(TYPES_DIR)
+                            if f.endswith(".txt"))}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    handlers = {"start": start, "status": status_cmd, "result": result,
+                "cancel": cancel, "transcript": transcript_cmd,
+                "types": types_cmd}
+    if cmd not in handlers:
+        print(f"oneoff: unknown command '{cmd}'; see 'oneoff --help'",
+              file=sys.stderr)
+        return 2
+    try:
+        out = handlers[cmd](rest)
+    except Refused as r:
+        print(f"oneoff: refusing: {r}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

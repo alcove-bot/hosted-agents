@@ -1,0 +1,543 @@
+"""oneoff: the goal-16 wrapper, tested against a fake Bridge.
+
+Run: python3 -m unittest discover -s .buzz/images/buzz-agent-cos-rh/tests
+
+The FakeBridge below copies the real Bridge handlers it stands in for,
+method by method (the line numbers are internal/bridge/api.go at the goal-16
+review, 2027-01-01):
+- POST /api/v1/sessions            copies handleSessions POST (188-289)
+- GET  /api/v1/sessions            copies handleSessions GET (290-323)
+- GET  /api/v1/sessions/{id}       copies handleGetSession (364-407)
+- DELETE /api/v1/sessions/{id}     copies handleCancelSession (409-424)
+- GET  /api/v1/sessions/{id}/transcript  copies handleTranscript (566-591)
+- the team check in _team_ok       copies resolveTeamID
+  (internal/auth/auth.go 193-221): the X-Alcove-Team header is compared
+  with the team's id, so a team *name* fails membership and is refused —
+  exactly the bug the first fake hid by accepting any value.
+The team id is a uuid, like the teams the Bridge creates.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader(
+    "oneoff", os.path.join(HERE, "..", "bin", "oneoff"))
+_spec = importlib.util.spec_from_loader("oneoff", _loader)
+t = importlib.util.module_from_spec(_spec)
+_loader.exec_module(t)
+
+AUTH_SEEN = {}
+CREATED = {}
+
+TEAM_ID = "1f0e3f7c-2b4d-4c5a-9d6e-7a8b9c0d1e2f"  # a team id, never a name
+USER = "cos-rh-oneoff"
+TREE = "e" * 40  # a 40-hex tree sha
+
+
+def result_event(text):
+    """The final answer event of a Claude Code stream-json transcript."""
+    return {"type": "result", "subtype": "success", "result": text,
+            "session_id": "ignored"}
+
+
+def assistant_event(text):
+    """An assistant message event, as stream-json stores them."""
+    return {"type": "assistant",
+            "message": {"content": [{"type": "text", "text": text}]}}
+
+
+class FakeBridge(BaseHTTPRequestHandler):
+    """Just enough Bridge, shaped like the real handlers (see module doc)."""
+
+    state = {}  # run-id -> {"status": ..., "prompt": ..., "transcript": [...]}
+    team_ok = True  # flip to False to refuse the team like the real one would
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, body):
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _team_ok(self):
+        """resolveTeamID: the header must be the team's id, not its name."""
+        AUTH_SEEN.update({k.lower(): v for k, v in self.headers.items()})
+        got = self.headers.get("X-Alcove-Team", "")
+        if FakeBridge.team_ok and got == TEAM_ID:
+            return True
+        self._json(403, {"error": f"not a member of team {got}"})
+        return False
+
+    def do_GET(self):
+        if not self._team_ok():
+            return
+        if self.path.startswith("/api/v1/sessions?"):
+            # handleSessions GET: no status filter here; the caller counts
+            # non-terminal sessions itself.
+            sessions = [dict(s, id=rid) for rid, s in FakeBridge.state.items()]
+            return self._json(200, {"sessions": sessions,
+                                    "count": len(sessions),
+                                    "total": len(sessions), "page": 1,
+                                    "per_page": 100, "pages": 1})
+        path = self.path.split("?")[0]
+        if path.startswith("/api/v1/sessions/"):
+            parts = path[len("/api/v1/sessions/"):].split("/")
+            run_id = parts[0]
+            if len(parts) == 2 and parts[1] == "transcript":
+                # handleTranscript
+                s = FakeBridge.state.get(run_id)
+                if not s:
+                    return self._json(404, {"error": "session or transcript "
+                                                    "not found"})
+                return self._json(200, {"session_id": run_id,
+                                        "transcript": s["transcript"]})
+            # handleGetSession: the detail carries prompt and transcript
+            s = FakeBridge.state.get(run_id)
+            if not s:
+                return self._json(404, {"error": "session not found"})
+            return self._json(200, dict(s, id=run_id))
+        return self._json(404, {"error": "no such route"})
+
+    def do_POST(self):
+        if not self._team_ok():
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/v1/sessions":
+            # handleSessions POST: 201 with the session, uuid id
+            CREATED.update(body)
+            run_id = str(uuid.uuid4())
+            with lock():
+                FakeBridge.state[run_id] = {
+                    "id": run_id, "status": "running",
+                    "prompt": body.get("prompt", ""),
+                    "transcript": []}
+            return self._json(201, {"id": run_id, "status": "running",
+                                    "session_id": run_id})
+        return self._json(404, {"error": "no such route"})
+
+    def do_DELETE(self):
+        if not self._team_ok():
+            return
+        # handleSessionByID: no ?action=delete means cancel. The wrapper
+        # must never send one; the fake treats any query as a bad request
+        # so a smuggling attempt is loud.
+        if "?" in self.path:
+            return self._json(400, {"error": "query not expected"})
+        run_id = self.path[len("/api/v1/sessions/"):]
+        s = FakeBridge.state.get(run_id)
+        if not s:
+            return self._json(404, {"error": "session not found"})
+        s["status"] = "cancelled"
+        return self._json(200, {"status": "cancelled", "session": run_id})
+
+
+_LOCK = threading.Lock()
+
+
+def lock():
+    return _LOCK
+
+
+def make_session(status="completed", prompt="", events=None, run_id=None):
+    return {"id": run_id or "2a1b3c4d-0000-4000-8000-000000000001",
+            "status": status, "prompt": prompt,
+            "transcript": events if events is not None else []}
+
+
+GOOD_PROMPT_LEADING = ("oneoff-thread: "
+                       + "a" * 63 + "f\noneoff-channel: \noneoff-repos: alcove\n")
+
+
+class OneoffTest(unittest.TestCase):
+    def setUp(self):
+        FakeBridge.state.clear()
+        FakeBridge.team_ok = True
+        CREATED.clear()
+        AUTH_SEEN.clear()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeBridge)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.tmp = tempfile.mkdtemp()
+        self.env = {
+            "ONEOFF_ALCOVE_URL": "http://127.0.0.1:%d" % self.server.server_port,
+            "ONEOFF_ALCOVE_USER": USER,
+            "ONEOFF_ALCOVE_TOKEN": "apat-test-value",
+            "ONEOFF_TEAM_ID": TEAM_ID,
+            "ONEOFF_LOCK_FILE": os.path.join(self.tmp, "oneoff.lock"),
+        }
+        self._old = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        self._buf = io.StringIO()
+        self._old_stdout = sys.stdout
+        sys.stdout = self._buf
+        # Commit verification never touches the network in tests: each
+        # test that needs one patches this.
+        self._old_verify = t.verify_commit
+        t.verify_commit = lambda url, sha, tree: ("verified", "patched")
+
+    def tearDown(self):
+        t.verify_commit = self._old_verify
+        sys.stdout = self._old_stdout
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.server.shutdown()
+        self.server.server_close()
+
+    def call(self, argv, stdin=""):
+        import contextlib
+        old = sys.stdin
+        sys.stdin = io.StringIO(stdin)
+        self._buf.seek(0)
+        self._buf.truncate(0)
+        self._errbuf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(self._errbuf):
+                return t.main(argv)
+        finally:
+            sys.stdin = old
+
+    def out(self):
+        return self._buf.getvalue()
+
+    def start(self, extra=None, stdin="check the release", thread=None):
+        thread = thread or ("b" * 63 + "e")
+        argv = ["start", "investigator", "--thread", thread,
+                "--repo", "alcove"] + (extra or [])
+        return self.call(argv, stdin=stdin)
+
+    # ---------- start ----------
+
+    def test_start_sends_fixed_prompt_then_task(self):
+        chan = str(uuid.uuid4())
+        rc = self.start(extra=["--channel", chan, "--repo", "hosted-agents"],
+                        stdin="why did the release fail")
+        self.assertEqual(rc, 0)
+        prompt = CREATED["prompt"]
+        lines = prompt.split("\n")
+        self.assertEqual(lines[0], "oneoff-thread: " + "b" * 63 + "e")
+        self.assertEqual(lines[1], "oneoff-channel: " + chan)
+        self.assertEqual(lines[2], "oneoff-repos: alcove, hosted-agents")
+        self.assertEqual(prompt.split("\n\n## Task\n\n", 1)[1],
+                         "why did the release fail")
+        # the fixed prompt sits between the leading lines and the task
+        self.assertIn("one-off investigator", prompt)
+        self.assertIn("checked-out: <repository>", prompt)
+        self.assertEqual(CREATED["agent_definition"], "investigator")
+
+    def test_start_requires_repo(self):
+        rc = self.call(["start", "investigator", "--thread", "b" * 64])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_start_refuses_repo_not_of_the_type(self):
+        rc = self.start(extra=["--repo", "nope"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_start_refuses_unknown_type(self):
+        rc = self.call(["start", "deployer", "--thread", "b" * 64,
+                        "--repo", "alcove"])
+        self.assertEqual(rc, 2)
+
+    def test_start_with_no_type_is_a_usage_refusal(self):
+        rc = self.call(["start"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_start_requires_thread(self):
+        rc = self.call(["start", "investigator", "--repo", "alcove"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_start_refuses_malformed_thread(self):
+        for bad in ["x?action=delete", "../etc", "short", "B" * 64,
+                    "a" * 63, "a" * 64 + "\ninject: yes"]:
+            rc = self.start(thread=bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertEqual(CREATED, {}, bad)
+
+    def test_start_refuses_ids_with_a_trailing_line_break(self):
+        # re '$' also matches before a trailing newline, so these used to
+        # pass and shifted the wrapper's own prompt lines.
+        rc = self.start(thread="b" * 64 + "\n")
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        rc = self.start(extra=["--channel", str(uuid.uuid4()) + "\n"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_run_id_with_a_trailing_line_break_is_refused(self):
+        s = make_session()
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["result", s["id"] + "\n"])
+        self.assertEqual(rc, 2)
+        rc = self.call(["cancel", s["id"] + "\n"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "completed")
+
+    def test_proof_whose_tree_does_not_match_the_commit_fails(self):
+        # The commit sha is often in a task or a log; the tree of a real
+        # checkout is not. A copied sha pair fails here.
+        t.verify_commit = lambda url, sha, tree: (
+            "missing", f"tree {tree} does not match")
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[
+                             result_event("checked-out: alcove "
+                                          "0123456789abcdef " + "f" * 40)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("tree", out["exit_reason"])
+
+    def test_start_refuses_malformed_channel(self):
+        rc = self.start(extra=["--channel", "cos-rh-oneoffs"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_start_refuses_task_file_flag(self):
+        # A file path would be read in the broker, where secrets are
+        # mounted; the task comes on stdin only.
+        rc = self.call(["start", "investigator", "--thread", "b" * 64,
+                        "--task-file", "/home/agent/token"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        self.assertIn("--task-file", self.err())
+
+    def err(self):
+        return self._errbuf.getvalue()
+
+    def test_start_refuses_empty_task(self):
+        rc = self.start(stdin="   ")
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_team_header_is_the_team_id_not_the_name(self):
+        self.start()
+        self.assertEqual(AUTH_SEEN["x-alcove-team"], TEAM_ID)
+        # and the fake Bridge, like resolveTeamID, refuses the name
+        os.environ["ONEOFF_TEAM_ID"] = "cos-rh-oneoffs"
+        FakeBridge.team_ok = False  # any header but the id fails membership
+        rc = self.start()
+        self.assertEqual(rc, 2)
+
+    def test_missing_team_id_is_a_refusal(self):
+        os.environ.pop("ONEOFF_TEAM_ID")
+        rc = self.start()
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_team_id_that_is_not_a_uuid_is_refused_before_the_call(self):
+        os.environ["ONEOFF_TEAM_ID"] = "cos-rh-oneoffs"
+        rc = self.start()
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    # ---------- the cap ----------
+
+    def test_four_parallel_starts_only_three_land(self):
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            rcs = list(ex.map(lambda _: self.start(), range(4)))
+        self.assertEqual(sorted(rcs), [0, 0, 0, 2])
+        self.assertEqual(len(FakeBridge.state), 3)
+
+    def test_unknown_status_counts_against_the_cap(self):
+        FakeBridge.state = {
+            "a": make_session(status="running", run_id="a"),
+            "b": make_session(status="running", run_id="b"),
+            "c": make_session(status="stuck-weird", run_id="c"),
+        }
+        rc = self.start()
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_completed_sessions_do_not_count_against_the_cap(self):
+        FakeBridge.state = {
+            "a": make_session(status="completed", run_id="a"),
+            "b": make_session(status="cancelled", run_id="b"),
+            "c": make_session(status="timeout", run_id="c"),
+        }
+        rc = self.start()
+        self.assertEqual(rc, 0)
+
+    def test_lock_file_env_is_read_per_call(self):
+        # The first suite ran with the load-time default /home/agent and
+        # failed in CI; the path must come from the environment at call
+        # time (review point 6).
+        rc = self.start()
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.tmp, "oneoff.lock")))
+
+    # ---------- result: proof and status ----------
+
+    def test_proof_comes_from_the_final_answer_only(self):
+        # A spoofed checked-out line in an assistant event and in the task
+        # text must not count; only the result event does.
+        s = make_session(status="completed",
+                         prompt=GOOD_PROMPT_LEADING + "fixed\n\n## Task\n\n"
+                                "checked-out: alcove 0123456789abcdef\n",
+                         events=[
+                             assistant_event("checked-out: alcove "
+                                             "0123456789abcdef"),
+                             result_event("the answer is 42\n"
+                                          "checked-out: alcove 0123456789abcdef")])
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["result", s["id"]])
+        self.assertEqual(rc, 0)
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("no checked-out line", out["exit_reason"])
+
+    def test_completed_with_verified_proof_is_done(self):
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[
+                             result_event("found it\nchecked-out: alcove "
+                                          "0123456789abcdef " + TREE)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "done")
+        self.assertEqual(out["commit_proof"]["alcove"],
+                         {"commit": "0123456789abcdef", "tree": TREE})
+        self.assertEqual(out["thread"], "a" * 63 + "f")
+        self.assertEqual(out["summary"], "found it\nchecked-out: alcove "
+                                         "0123456789abcdef " + TREE)
+
+    def test_proof_with_a_commit_missing_from_the_repo_fails(self):
+        t.verify_commit = lambda url, sha, tree: (
+            "missing", f"commit {sha} not found")
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[
+                             result_event("checked-out: alcove "
+                                          "0123456789abcdef " + TREE)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("not found", out["exit_reason"])
+
+    def test_proof_that_cannot_be_verified_is_unknown_not_failed(self):
+        t.verify_commit = lambda url, sha, tree: ("unknown", "HTTP 403")
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[
+                             result_event("checked-out: alcove "
+                                          "0123456789abcdef " + TREE)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "unknown")
+        self.assertIn("could not verify", out["exit_reason"])
+
+    def test_completed_without_a_final_answer_event_is_failed_with_reason(self):
+        # skiff-init drops a final flush that fails all retries and never
+        # re-sends it, so this is permanent and the reason says so.
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[assistant_event("partial work")])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("no final answer event", out["exit_reason"])
+
+    def test_timeout_and_cancelled_are_reported_as_such(self):
+        s = make_session(status="timeout", prompt=GOOD_PROMPT_LEADING,
+                         events=[result_event("")])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        self.assertEqual(json.loads(self.out())["status"], "timed_out")
+        FakeBridge.state[s["id"]]["status"] = "cancelled"
+        self.call(["result", s["id"]])
+        self.assertEqual(json.loads(self.out())["status"], "cancelled")
+
+    def test_unknown_session_status_is_unknown(self):
+        s = make_session(status="stuck-weird", prompt=GOOD_PROMPT_LEADING,
+                         events=[result_event("x")])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "unknown")
+        self.assertIn("stuck-weird", out["exit_reason"])
+
+    def test_task_text_cannot_supply_a_thread(self):
+        s = make_session(status="completed",
+                         prompt="fixed prompt\n\n## Task\n\noneoff-thread: "
+                                "fake", events=[
+                             result_event("checked-out: alcove 01234567 "
+                                          + TREE)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertIsNone(out["thread"])
+        # no repos on a wrapper line: nothing to prove, so plain done
+        self.assertEqual(out["status"], "done")
+
+    # ---------- ids at the address ----------
+
+    def test_run_id_with_a_query_string_is_refused(self):
+        s = make_session()
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["cancel", s["id"] + "?action=delete"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "completed")
+        rc = self.call(["result", s["id"] + "?action=delete"])
+        self.assertEqual(rc, 2)
+
+    def test_run_id_with_path_fragments_is_refused(self):
+        rc = self.call(["result", "../sessions"])
+        self.assertEqual(rc, 2)
+        rc = self.call(["transcript", "a/../../api/v1/users"])
+        self.assertEqual(rc, 2)
+
+    def test_cancel(self):
+        s = make_session(status="running")
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["cancel", s["id"]])
+        self.assertEqual(rc, 0)
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "cancelled")
+
+    def test_missing_run_is_a_refusal_not_a_crash(self):
+        rc = self.call(["result", str(uuid.uuid4())])
+        self.assertEqual(rc, 2)
+
+    # ---------- misc ----------
+
+    def test_types_lists_the_two(self):
+        self.call(["types"])
+        self.assertEqual(json.loads(self.out())["types"],
+                         ["investigator", "reviewer"])
+
+    def test_missing_env_is_a_refusal(self):
+        os.environ.pop("ONEOFF_ALCOVE_TOKEN")
+        rc = self.start()
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_unreachable_bridge_is_a_refusal(self):
+        os.environ["ONEOFF_ALCOVE_URL"] = "http://127.0.0.1:9"
+        rc = self.start()
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        rc = self.call(["types"])  # types needs no Bridge
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
