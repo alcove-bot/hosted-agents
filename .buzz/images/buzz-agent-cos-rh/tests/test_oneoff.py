@@ -30,6 +30,10 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The module's session path execs broker-client unless BROKER_MODE is set,
+# so mark the broker side before it is imported (the deployment does the
+# same for the sidecar container).
+os.environ["BROKER_MODE"] = "1"
 _loader = importlib.machinery.SourceFileLoader(
     "oneoff", os.path.join(HERE, "..", "bin", "oneoff"))
 _spec = importlib.util.spec_from_loader("oneoff", _loader)
@@ -172,11 +176,18 @@ class OneoffTest(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeBridge)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.tmp = tempfile.mkdtemp()
+        # The broker-side account: four mounted files, like the deployment
+        # mounts the one-off Secret into the sidecar.
+        self.secret_dir = os.path.join(self.tmp, "oneoff-secret")
+        os.makedirs(self.secret_dir)
+        self.write_secret({
+            "oneoff-alcove-url": "http://127.0.0.1:%d" % self.server.server_port,
+            "oneoff-alcove-user": USER,
+            "oneoff-alcove-token": "apat-test-value",
+            "oneoff-team-id": TEAM_ID,
+        })
         self.env = {
-            "ONEOFF_ALCOVE_URL": "http://127.0.0.1:%d" % self.server.server_port,
-            "ONEOFF_ALCOVE_USER": USER,
-            "ONEOFF_ALCOVE_TOKEN": "apat-test-value",
-            "ONEOFF_TEAM_ID": TEAM_ID,
+            "ONEOFF_SECRET_DIR": self.secret_dir,
             "ONEOFF_LOCK_FILE": os.path.join(self.tmp, "oneoff.lock"),
         }
         self._old = {k: os.environ.get(k) for k in self.env}
@@ -199,6 +210,11 @@ class OneoffTest(unittest.TestCase):
                 os.environ[k] = v
         self.server.shutdown()
         self.server.server_close()
+
+    def write_secret(self, values):
+        for name, val in values.items():
+            with open(os.path.join(self.secret_dir, name), "w") as f:
+                f.write(val + "\n")
 
     def call(self, argv, stdin=""):
         import contextlib
@@ -332,23 +348,30 @@ class OneoffTest(unittest.TestCase):
     def test_team_header_is_the_team_id_not_the_name(self):
         self.start()
         self.assertEqual(AUTH_SEEN["x-alcove-team"], TEAM_ID)
-        # and the fake Bridge, like resolveTeamID, refuses the name
-        os.environ["ONEOFF_TEAM_ID"] = "cos-rh-oneoffs"
-        FakeBridge.team_ok = False  # any header but the id fails membership
+        # and the fake Bridge, like resolveTeamID, refuses any other team:
+        # a right-shaped uuid that is not this team's id
+        other = str(uuid.uuid4())
+        self.write_secret({"oneoff-team-id": other})
+        FakeBridge.team_ok = False  # membership check: only TEAM_ID passes
         rc = self.start()
         self.assertEqual(rc, 2)
 
-    def test_missing_team_id_is_a_refusal(self):
-        os.environ.pop("ONEOFF_TEAM_ID")
+    def test_team_id_that_is_a_name_is_refused_before_the_call(self):
+        self.write_secret({"oneoff-team-id": "cos-rh-oneoffs"})
         rc = self.start()
         self.assertEqual(rc, 2)
         self.assertEqual(CREATED, {})
 
-    def test_team_id_that_is_not_a_uuid_is_refused_before_the_call(self):
-        os.environ["ONEOFF_TEAM_ID"] = "cos-rh-oneoffs"
+    def test_account_file_missing_is_a_refusal_not_a_crash(self):
+        # The pod starts before the Secret is filled; a call then refuses.
+        os.remove(os.path.join(self.secret_dir, "oneoff-alcove-token"))
         rc = self.start()
         self.assertEqual(rc, 2)
+        self.assertIn("not mounted yet", self.err())
         self.assertEqual(CREATED, {})
+        # and types still works, so the tool is not dead while unset up
+        rc = self.call(["types"])
+        self.assertEqual(rc, 0)
 
     # ---------- the cap ----------
 
@@ -524,14 +547,8 @@ class OneoffTest(unittest.TestCase):
         self.assertEqual(json.loads(self.out())["types"],
                          ["investigator", "reviewer"])
 
-    def test_missing_env_is_a_refusal(self):
-        os.environ.pop("ONEOFF_ALCOVE_TOKEN")
-        rc = self.start()
-        self.assertEqual(rc, 2)
-        self.assertEqual(CREATED, {})
-
     def test_unreachable_bridge_is_a_refusal(self):
-        os.environ["ONEOFF_ALCOVE_URL"] = "http://127.0.0.1:9"
+        self.write_secret({"oneoff-alcove-url": "http://127.0.0.1:9"})
         rc = self.start()
         self.assertEqual(rc, 2)
         self.assertEqual(CREATED, {})

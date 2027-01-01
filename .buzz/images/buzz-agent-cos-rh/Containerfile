@@ -5,9 +5,13 @@
 # restart/alive/prestop helpers, oc-pod-logs for reading this namespace's pod logs through the
 # broker, vault-agent-secrets for the AppRole wrapper over the agent Secrets in Vault through the
 # broker), the cos-pending approver list (approval-check.env), and the boot
-# resume prompt. Charter, heartbeat.md, skills and mcp.json come from the git
-# definition at .buzz/agents/cos-rh/, so a charter or heartbeat edit is a push,
-# not an image rebuild. Built by hosted-agents CI to ghcr.io/pulp/buzz-agent-cos-rh.
+# resume prompt, and oneoff with its oneoff-types/ prompts for cos-rh's
+# one-off agent runs (goal 16: the wrapper lives in bin/, the type files
+# install to /usr/local/oneoff-types, where the wrapper looks them up next
+# to its installed self). Charter, heartbeat.md, skills and mcp.json come
+# from the git definition at .buzz/agents/cos-rh/, so a charter or heartbeat
+# edit is a push, not an image rebuild. Built by hosted-agents CI to
+# ghcr.io/pulp/buzz-agent-cos-rh.
 #
 # cos-tick (v0.2.0, RH parity phase C) is cos-rh's heartbeat gate (agent.yaml heartbeat_gate): stall escalation of
 # promises by code. agent-entrypoint runs it, then promise-check, only on a buzz-acp with --heartbeat-gate, which
@@ -32,6 +36,9 @@ USER root
 # arbitrary OpenShift UID in group 0) cannot rewrite its own approver list.
 COPY bin/ /usr/local/bin/
 COPY approval-check.env boot-resume.md /opt/agent/
+# oneoff resolves ../oneoff-types from its installed self (/usr/local/bin),
+# so the type files go to /usr/local/oneoff-types.
+COPY oneoff-types/ /usr/local/oneoff-types/
 # cos-pending reads its baked approver list from this path, hardcoded as BAKED_ENV;
 # when the file exists PENDING_ENV is ignored, so it is not overridable at runtime
 # (see cos-pending, blocker 4 / minor 13). The ENV below only documents the path.
@@ -44,7 +51,8 @@ RUN chmod 0755 /usr/local/bin/agent-alive-touch /usr/local/bin/agent-prestop \
  && chmod 0755 /usr/local/bin/oc-pod-logs \
  && chmod 0755 /usr/local/bin/vault-agent-secrets \
  && chmod 0644 /opt/agent/approval-check.env /opt/agent/boot-resume.md \
- && chmod -R go-w /opt/agent
+ && chmod -R go-w /opt/agent \
+ && chmod 0644 /usr/local/oneoff-types/*.txt
 USER 1000
 WORKDIR /home/agent
 ENTRYPOINT ["/usr/local/bin/staff-entrypoint"]

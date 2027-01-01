@@ -3,9 +3,13 @@
 
 The one-off agent types are read-only investigators and reviewers that live
 in their own Alcove team. This is the only command that reaches that team's
-runs, and it runs in the broker sidecar: the Alcove account is read from the
-environment there (ONEOFF_ALCOVE_URL, ONEOFF_ALCOVE_USER, ONEOFF_ALCOVE_TOKEN,
-ONEOFF_TEAM_ID) and never reaches a session.
+runs. Without BROKER_MODE it forwards to the secret-broker sidecar
+(broker-client replays exit code and both streams); BROKER_MODE marks the
+sidecar itself, where the Alcove account arrives as four mounted files of
+the one-off Secret (oneoff-alcove-url, oneoff-alcove-user, oneoff-alcove-token,
+oneoff-team-id, under the mount below), so the account never reaches a
+session. The pod starts without the Secret: it is mounted optional, and a
+missing file is a refusal at call time, not a crash at startup.
 
   oneoff start <type> --thread <root-id> [--channel <uuid>] [--repo <name>]...
               # the task text comes on stdin, never a file path
@@ -70,32 +74,61 @@ TAIL_LINES = 40
 
 USAGE = __doc__
 
+# The session container holds no credential Secret: forward to the broker
+# before anything below reads one. This must stay above every mounted-file
+# reference (the broker stubs test enforces the order).
+if not os.environ.get("BROKER_MODE"):
+    os.execvp("broker-client", ["broker-client", "oneoff"] + sys.argv[1:])
+
 
 class Refused(Exception):
     """A guard refusal: the caller can act on the message."""
 
 
-def env_or_refusal(name):
-    val = os.environ.get(name, "")
-    if not val:
+def secret_dir():
+    # Read per call, like the lock path, so a test (or a redeploy) can
+    # repoint it after the module is imported. The default is where the
+    # deployment mounts the one-off Secret's four files, in the broker
+    # container only.
+    return os.environ.get("ONEOFF_SECRET_DIR", "/run/secrets/oneoff")
+
+
+def secret_or_refusal(name):
+    """One value of the one-off Alcove account, read from its mounted file.
+
+    The pod may run before the Secret is filled, so a missing file is a
+    refusal the caller can act on ("the account is not set up yet"), never a
+    startup crash.
+    """
+    path = os.path.join(secret_dir(), name)
+    try:
+        with open(path) as f:
+            val = f.read().strip()
+    except FileNotFoundError:
         raise Refused(
-            f"{name} is not set: this tool runs only in the broker sidecar, "
-            "where the Alcove account of the one-off team is mounted")
+            f"the one-off Alcove account is not mounted yet: {path} is "
+            "missing, so the one-off team is not set up; 'oneoff types' "
+            "still works")
+    except OSError as e:
+        raise Refused(f"cannot read {path}: {e}")
+    if not val:
+        raise Refused(f"{path} is empty: the one-off Alcove account is not "
+                      "set up yet")
     return val
 
 
 def bridge():
-    return env_or_refusal("ONEOFF_ALCOVE_URL").rstrip("/")
+    return secret_or_refusal("oneoff-alcove-url").rstrip("/")
 
 
 def auth():
-    user = env_or_refusal("ONEOFF_ALCOVE_USER")
-    token = env_or_refusal("ONEOFF_ALCOVE_TOKEN")
-    team_id = env_or_refusal("ONEOFF_TEAM_ID")
+    user = secret_or_refusal("oneoff-alcove-user")
+    token = secret_or_refusal("oneoff-alcove-token")
+    team_id = secret_or_refusal("oneoff-team-id")
     # The Bridge's resolveTeamID (internal/auth/auth.go) compares the header
     # with the team's id, never its name, and team ids are uuids.
     if not UUID_RE.fullmatch(team_id):
-        raise Refused("ONEOFF_TEAM_ID must be the one-off team's id (a uuid), "
+        raise Refused("oneoff-team-id must be the one-off team's id (a uuid), "
                       "not its name: with the name every call is refused")
     return user, token, team_id
 
