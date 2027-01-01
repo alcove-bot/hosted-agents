@@ -31,14 +31,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The module's session path execs broker-client unless BROKER_MODE is set,
-# so mark the broker side before it is imported (the deployment does the
-# same for the sidecar container).
+# so mark the broker side around the import only, exactly as the deployment
+# does for the sidecar container, and restore whatever was there before:
+# leaving it set for the whole test process breaks the wrappers (like
+# vault-agent-secrets) whose own tests import their module with the session
+# path armed.
+_prev_mode = os.environ.get("BROKER_MODE")
 os.environ["BROKER_MODE"] = "1"
-_loader = importlib.machinery.SourceFileLoader(
-    "oneoff", os.path.join(HERE, "..", "bin", "oneoff"))
-_spec = importlib.util.spec_from_loader("oneoff", _loader)
-t = importlib.util.module_from_spec(_spec)
-_loader.exec_module(t)
+try:
+    _loader = importlib.machinery.SourceFileLoader(
+        "oneoff", os.path.join(HERE, "..", "bin", "oneoff"))
+    _spec = importlib.util.spec_from_loader("oneoff", _loader)
+    t = importlib.util.module_from_spec(_spec)
+    _loader.exec_module(t)
+finally:
+    if _prev_mode is None:
+        os.environ.pop("BROKER_MODE", None)
+    else:
+        os.environ["BROKER_MODE"] = _prev_mode
 
 AUTH_SEEN = {}
 CREATED = {}
