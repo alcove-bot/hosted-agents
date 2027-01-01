@@ -58,8 +58,9 @@ MAX_RUNNING = 3
 THREAD_PREFIX = "oneoff-thread: "
 CHANNEL_PREFIX = "oneoff-channel: "
 REPOS_PREFIX = "oneoff-repos: "
-CHECKED_OUT_RE = re.compile(r"^checked-out:\s+(\S+)\s+([0-9a-f]{7,40})\s*$",
-                            re.MULTILINE)
+CHECKED_OUT_RE = re.compile(
+    r"^checked-out:\s+(\S+)\s+([0-9a-f]{7,40})\s+([0-9a-f]{40})\s*$",
+    re.MULTILINE)
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}"
                      r"-[0-9a-f]{4}-[0-9a-f]{12}$")
 THREAD_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -93,7 +94,7 @@ def auth():
     team_id = env_or_refusal("ONEOFF_TEAM_ID")
     # The Bridge's resolveTeamID (internal/auth/auth.go) compares the header
     # with the team's id, never its name, and team ids are uuids.
-    if not UUID_RE.match(team_id):
+    if not UUID_RE.fullmatch(team_id):
         raise Refused("ONEOFF_TEAM_ID must be the one-off team's id (a uuid), "
                       "not its name: with the name every call is refused")
     return user, token, team_id
@@ -106,7 +107,7 @@ def lock_file():
 
 
 def valid_run_id(run_id):
-    if not run_id or not UUID_RE.match(run_id):
+    if not run_id or not UUID_RE.fullmatch(run_id):
         raise Refused(
             f"'{run_id}' is not a session id (a uuid): ids come from "
             "'oneoff start' and are used as they are, so query strings and "
@@ -288,11 +289,11 @@ def start(argv):
     if not thread_id:
         raise Refused("--thread is required: the thread root id is carried on "
                       "the run, so results can always find their way back")
-    if not THREAD_RE.match(thread_id):
+    if not THREAD_RE.fullmatch(thread_id):
         raise Refused(f"'{thread_id}' is not a thread root id (64 hex "
                       "characters, a Buzz event id)")
     channel = flag_value(argv, "--channel")
-    if channel and not UUID_RE.match(channel):
+    if channel and not UUID_RE.fullmatch(channel):
         raise Refused(f"'{channel}' is not a channel uuid")
     # The task text comes on stdin only: in the broker a file path could
     # name a mounted secret, which would then travel to the agent and its
@@ -333,7 +334,7 @@ def start(argv):
         raise Refused(f"the Bridge refused the start (HTTP {status}): "
                       f"{json.dumps(resp)}")
     run_id = (resp or {}).get("id") or (resp or {}).get("session_id")
-    if not run_id or not UUID_RE.match(run_id):
+    if not run_id or not UUID_RE.fullmatch(run_id):
         raise Refused(f"the Bridge returned no usable session id: "
                       f"{json.dumps(resp)}")
     return {"run_id": run_id, "status": "running", "thread": thread_id,
@@ -361,12 +362,15 @@ def final_answer(events):
     return ""
 
 
-def verify_commit(url, sha):
+def verify_commit(url, sha, tree):
     """('verified' | 'missing' | 'unknown', why) for a commit in a repo.
 
-    The repos are public, so the GitHub REST API needs no login. Unknown is
-    for anything the check could not see (rate limit, network), and is never
-    reported as verified or missing.
+    The repos are public, so the GitHub REST API needs no login. The tree
+    hash must match the one GitHub gives for that commit: the commit sha
+    often appears in a task or a log we hand over, but the tree hash of a
+    real checkout does not, so a proof copied from a text without a clone
+    fails here. Unknown is for anything the check could not see (rate
+    limit, network), and is never reported as verified or missing.
     """
     prefix = "https://github.com/"
     if not url.startswith(prefix):
@@ -377,12 +381,19 @@ def verify_commit(url, sha):
                                  headers={"Accept": "application/vnd.github+json"})
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            return ("verified" if resp.status == 200 else "unknown",
-                    f"HTTP {resp.status}")
+            commit = json.loads(resp.read() or b"{}")
+            got_tree = ((commit.get("commit") or {})
+                        .get("tree") or {}).get("sha", "")
+            if got_tree != tree:
+                return ("missing", f"tree {tree} does not match {owner_repo} "
+                        f"{sha}: GitHub gives {got_tree or 'no tree'}")
+            return "verified", ""
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return "missing", f"commit {sha} not found in {owner_repo}"
         return "unknown", f"HTTP {e.code} from api.github.com"
+    except ValueError as e:
+        return "unknown", f"cannot parse api.github.com's answer: {e}"
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         return "unknown", f"cannot reach github.com: {e}"
 
@@ -394,12 +405,22 @@ def check_proof(answer, wanted, repo_urls):
     the commit is definitely not there) or 'unverified' (the check could
     not see). Unverified is never reported as a failure, only as unknown.
     """
-    found = {m.group(1): m.group(2)
+    found = {m.group(1): (m.group(2), m.group(3))
              for m in CHECKED_OUT_RE.finditer(answer)}
     problems = []
+    if wanted and not answer:
+        # skiff-init flushes the final transcript batch before it posts
+        # the completed status, and a flush that fails all three retries
+        # is dropped, never re-sent (cmd/skiff-init/main.go), so a
+        # completed run without a final answer event has lost it for
+        # good: re-reading will not bring it.
+        problems.append(("missing", "the transcript has no final answer "
+                                    "event, so the proof cannot be read; "
+                                    "the run's final flush can drop it and "
+                                    "it never arrives later"))
     for name in wanted:
-        sha = found.get(name)
-        if not sha:
+        got = found.get(name)
+        if not got:
             problems.append(("missing", f"no checked-out line for {name} in "
                                         "the final answer"))
             continue
@@ -407,7 +428,8 @@ def check_proof(answer, wanted, repo_urls):
             problems.append(("missing", f"no repository url known for "
                                         f"'{name}'"))
             continue
-        verdict, why = verify_commit(repo_urls[name], sha)
+        sha, tree = got
+        verdict, why = verify_commit(repo_urls[name], sha, tree)
         if verdict == "missing":
             problems.append(("missing", f"{name} {sha}: {why}"))
         elif verdict == "unknown":
@@ -455,7 +477,8 @@ def result(argv):
     return {"run_id": run_id, "status": status, "exit_reason": reason,
             "thread": read_thread_id(prompt),
             "channel": read_channel_id(prompt) or None,
-            "commit_proof": {m.group(1): m.group(2)
+            "commit_proof": {m.group(1): {"commit": m.group(2),
+                                          "tree": m.group(3)}
                              for m in CHECKED_OUT_RE.finditer(answer)},
             "summary": answer[:SUMMARY_CAP], "tail": tail,
             "transcript": f"{bridge()}/api/v1/sessions/"

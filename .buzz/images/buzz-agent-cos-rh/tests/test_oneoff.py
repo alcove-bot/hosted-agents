@@ -41,6 +41,7 @@ CREATED = {}
 
 TEAM_ID = "1f0e3f7c-2b4d-4c5a-9d6e-7a8b9c0d1e2f"  # a team id, never a name
 USER = "cos-rh-oneoff"
+TREE = "e" * 40  # a 40-hex tree sha
 
 
 def result_event(text):
@@ -186,7 +187,7 @@ class OneoffTest(unittest.TestCase):
         # Commit verification never touches the network in tests: each
         # test that needs one patches this.
         self._old_verify = t.verify_commit
-        t.verify_commit = lambda url, sha: ("verified", "patched")
+        t.verify_commit = lambda url, sha, tree: ("verified", "patched")
 
     def tearDown(self):
         t.verify_commit = self._old_verify
@@ -271,6 +272,40 @@ class OneoffTest(unittest.TestCase):
             rc = self.start(thread=bad)
             self.assertEqual(rc, 2, bad)
             self.assertEqual(CREATED, {}, bad)
+
+    def test_start_refuses_ids_with_a_trailing_line_break(self):
+        # re '$' also matches before a trailing newline, so these used to
+        # pass and shifted the wrapper's own prompt lines.
+        rc = self.start(thread="b" * 64 + "\n")
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        rc = self.start(extra=["--channel", str(uuid.uuid4()) + "\n"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+
+    def test_run_id_with_a_trailing_line_break_is_refused(self):
+        s = make_session()
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["result", s["id"] + "\n"])
+        self.assertEqual(rc, 2)
+        rc = self.call(["cancel", s["id"] + "\n"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "completed")
+
+    def test_proof_whose_tree_does_not_match_the_commit_fails(self):
+        # The commit sha is often in a task or a log; the tree of a real
+        # checkout is not. A copied sha pair fails here.
+        t.verify_commit = lambda url, sha, tree: (
+            "missing", f"tree {tree} does not match")
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[
+                             result_event("checked-out: alcove "
+                                          "0123456789abcdef " + "f" * 40)])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("tree", out["exit_reason"])
 
     def test_start_refuses_malformed_channel(self):
         rc = self.start(extra=["--channel", "cos-rh-oneoffs"])
@@ -362,7 +397,8 @@ class OneoffTest(unittest.TestCase):
                          events=[
                              assistant_event("checked-out: alcove "
                                              "0123456789abcdef"),
-                             result_event("the answer is 42")])
+                             result_event("the answer is 42\n"
+                                          "checked-out: alcove 0123456789abcdef")])
         FakeBridge.state = {s["id"]: s}
         rc = self.call(["result", s["id"]])
         self.assertEqual(rc, 0)
@@ -374,23 +410,24 @@ class OneoffTest(unittest.TestCase):
         s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
                          + "fixed", events=[
                              result_event("found it\nchecked-out: alcove "
-                                          "0123456789abcdef")])
+                                          "0123456789abcdef " + TREE)])
         FakeBridge.state = {s["id"]: s}
         self.call(["result", s["id"]])
         out = json.loads(self.out())
         self.assertEqual(out["status"], "done")
-        self.assertEqual(out["commit_proof"]["alcove"], "0123456789abcdef")
+        self.assertEqual(out["commit_proof"]["alcove"],
+                         {"commit": "0123456789abcdef", "tree": TREE})
         self.assertEqual(out["thread"], "a" * 63 + "f")
         self.assertEqual(out["summary"], "found it\nchecked-out: alcove "
-                                         "0123456789abcdef")
+                                         "0123456789abcdef " + TREE)
 
     def test_proof_with_a_commit_missing_from_the_repo_fails(self):
-        t.verify_commit = lambda url, sha: ("missing",
-                                            f"commit {sha} not found")
+        t.verify_commit = lambda url, sha, tree: (
+            "missing", f"commit {sha} not found")
         s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
                          + "fixed", events=[
                              result_event("checked-out: alcove "
-                                          "0123456789abcdef")])
+                                          "0123456789abcdef " + TREE)])
         FakeBridge.state = {s["id"]: s}
         self.call(["result", s["id"]])
         out = json.loads(self.out())
@@ -398,16 +435,27 @@ class OneoffTest(unittest.TestCase):
         self.assertIn("not found", out["exit_reason"])
 
     def test_proof_that_cannot_be_verified_is_unknown_not_failed(self):
-        t.verify_commit = lambda url, sha: ("unknown", "HTTP 403")
+        t.verify_commit = lambda url, sha, tree: ("unknown", "HTTP 403")
         s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
                          + "fixed", events=[
                              result_event("checked-out: alcove "
-                                          "0123456789abcdef")])
+                                          "0123456789abcdef " + TREE)])
         FakeBridge.state = {s["id"]: s}
         self.call(["result", s["id"]])
         out = json.loads(self.out())
         self.assertEqual(out["status"], "unknown")
         self.assertIn("could not verify", out["exit_reason"])
+
+    def test_completed_without_a_final_answer_event_is_failed_with_reason(self):
+        # skiff-init drops a final flush that fails all retries and never
+        # re-sends it, so this is permanent and the reason says so.
+        s = make_session(status="completed", prompt=GOOD_PROMPT_LEADING
+                         + "fixed", events=[assistant_event("partial work")])
+        FakeBridge.state = {s["id"]: s}
+        self.call(["result", s["id"]])
+        out = json.loads(self.out())
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("no final answer event", out["exit_reason"])
 
     def test_timeout_and_cancelled_are_reported_as_such(self):
         s = make_session(status="timeout", prompt=GOOD_PROMPT_LEADING,
@@ -432,7 +480,8 @@ class OneoffTest(unittest.TestCase):
         s = make_session(status="completed",
                          prompt="fixed prompt\n\n## Task\n\noneoff-thread: "
                                 "fake", events=[
-                             result_event("checked-out: alcove 01234567")])
+                             result_event("checked-out: alcove 01234567 "
+                                          + TREE)])
         FakeBridge.state = {s["id"]: s}
         self.call(["result", s["id"]])
         out = json.loads(self.out())

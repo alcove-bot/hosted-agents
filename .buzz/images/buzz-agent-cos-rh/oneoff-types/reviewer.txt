@@ -16,6 +16,7 @@ Rules:
   you do not know.
 - End your final report with one line per repository named on the
   oneoff-repos line, exactly:
-  checked-out: <repository> <commit sha you have checked out>
-  A report without these lines marks the run failed, and a sha that is
-  not a real commit in that repository marks it failed too.
+  checked-out: <repository> <commit sha> <tree sha>
+  where the tree sha is git rev-parse HEAD^{tree} in your checkout of
+  that commit. A report without these lines marks the run failed, and a
+  sha pair that does not match the repository marks it failed too.
