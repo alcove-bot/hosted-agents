@@ -225,6 +225,23 @@ class ForwardingTest(unittest.TestCase):
         self.assertIn('"cas"', src, path)
         self.assertIn("not live yet", src, path)
 
+    def test_cos_rh_oneoff_forwards_before_reading_the_mount(self):
+        # goal 16 (bench thread 9e530d53): the one-off wrapper holds the
+        # one-off team's Alcove account, so the session path must forward
+        # to the broker before any mounted-file reference, and a missing
+        # account file must be a call-time refusal (the pod starts without
+        # the Secret, which the deployment mounts optional).
+        src, path = wrapper("buzz-agent-cos-rh", "oneoff")
+        self.assertIn("BROKER_MODE", src, path)
+        guard = src.index("BROKER_MODE")
+        fwd = src.index('os.execvp("broker-client"')
+        self.assertLess(guard, fwd, f"{path}: the guard must come first")
+        secret = src.find("/run/secrets")
+        if secret != -1:
+            self.assertLess(fwd, secret, f"{path}: touches a secret path before forwarding")
+        self.assertIn("oneoff-team-id", src, path)
+        self.assertIn("not mounted yet", src, path)
+
     def test_gh_stubs(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
             src, path = wrapper(image, "gh")

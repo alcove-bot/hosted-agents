@@ -102,8 +102,12 @@ spec:
         # oc-pod-logs and vault-agent-secrets are forwarding bin tools, so
         # the broker refuses them unless they are listed here and the stubs
         # test on main requires every forwarding bin tool to be listed.
+        # oneoff (goal 16) holds the one-off team's Alcove account from the
+        # oneoff-cos-rh Secret mounted below, optional so the pod starts
+        # before the account exists; the wrapper turns a missing file into
+        # a call-time refusal.
         - name: BROKER_TOOLS
-          value: git-credential-broker,github-api,oc-pod-logs,vault-agent-secrets
+          value: git-credential-broker,github-api,oc-pod-logs,vault-agent-secrets,oneoff
         # vault-agent-secrets (staff 26757913, event 2ad6b3ab): AppSRE's
         # Vault, where the pulp-agents-cos-rh AppRole lives (MR !224629).
         # Its role_id and secret_id arrive as the vault-role-id and
@@ -156,6 +160,14 @@ spec:
           readOnly: true
         - name: github-token
           mountPath: /run/secrets/github
+          readOnly: true
+        # The one-off team's Alcove account (goal 16), mounted here only:
+        # the session and transcripts containers never see it, and oneoff is
+        # its only reader. optional, so the pod starts normally before the
+        # account is set up; the wrapper then refuses each call that needs
+        # it with a clear reason instead of crashing at startup.
+        - name: oneoff-secret
+          mountPath: /run/secrets/oneoff
           readOnly: true
         # The pod-logs ServiceAccount token and the cluster CA, projected by
         # the kubelet and renewed by it, mounted here only: the session and
@@ -353,6 +365,16 @@ spec:
       - name: github-token
         secret:
           secretName: github-cos-rh
+          optional: true
+          defaultMode: 0440
+      # The one-off team's Alcove account (goal 16): four keys,
+      # oneoff-alcove-url, oneoff-alcove-user, oneoff-alcove-token and
+      # oneoff-team-id, each a plain value file. optional, so the pod runs
+      # before the account exists; the broker-side oneoff wrapper refuses
+      # calls that need it until then.
+      - name: oneoff-secret
+        secret:
+          secretName: oneoff-cos-rh
           optional: true
           defaultMode: 0440
       # The pod-logs token (PR 136 part B): projected with a one hour expiry
