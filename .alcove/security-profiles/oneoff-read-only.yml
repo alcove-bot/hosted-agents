@@ -4,12 +4,17 @@ description: |
   Read-only public GitHub access for the one-off agents (One-off
   investigator, One-off reviewer): cloning and fetching alcove-ai/alcove
   and any public repository of the pulp GitHub organization over HTTPS,
-  and reading their GitHub API data, with no credential anywhere. This
-  profile is the agents' whole network: the Gate runs in enforce mode,
-  every rule here is an allow rule, and anything not matching one is
-  denied. git-receive-pack (push) is deliberately absent, and the only
-  POST is git-upload-pack, which a clone and a fetch need. The agents
-  hold no GitHub login, so these requests go out unauthenticated.
+  and reading their GitHub API data. The agents hold no login
+  themselves: the Gate adds the team's GitHub login to these requests,
+  and that login can read private repositories of the pulp organization
+  too, so these rules do not by themselves keep a run to public
+  repositories. The oneoff wrapper refuses a repository that is not
+  public before the run starts, and the run's proof is verified against
+  the public GitHub API. This profile is the agents' whole network: the
+  Gate runs in enforce mode, every rule here is an allow rule, and
+  anything not matching one is denied. git-receive-pack (push) is
+  deliberately absent, and the only POST is git-upload-pack, which a
+  clone and a fetch need.
 tools:
   # ParseSecurityProfile requires a non-empty tools map. This entry is
   # intentionally empty: no operations, no repositories, so it grants no
@@ -51,9 +56,9 @@ rules:
       path: /pulp/*/git-upload-pack
   # GitHub API reads below the two fixed repositories and below any one
   # repository of the pulp organization, for what a fresh clone cannot
-  # answer (pull request metadata, CI statuses). Unauthenticated API
-  # requests are limited to 60 per hour, so the agent prompts say to read
-  # from the clone first.
+  # answer (pull request metadata, CI statuses). The Gate attaches the
+  # team's GitHub login to these requests; the agent prompts still say
+  # to read from the clone first.
   - allow:
       method: GET
       host: api.github.com

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -222,9 +223,16 @@ class OneoffTest(unittest.TestCase):
         # test that needs one patches this.
         self._old_verify = t.verify_commit
         t.verify_commit = lambda url, sha, tree: ("verified", "patched")
+        # The publicness pre-check never touches the network either: by
+        # default api.github.com answers a public repository, and each
+        # test that needs one installs its own answer below.
+        self._github_urls = []
+        self._old_urlopen = t.urllib.request.urlopen
+        self.install_github({"private": False})
 
     def tearDown(self):
         t.verify_commit = self._old_verify
+        t.urllib.request.urlopen = self._old_urlopen
         sys.stdout = self._old_stdout
         for k, v in self._old.items():
             if v is None:
@@ -238,6 +246,42 @@ class OneoffTest(unittest.TestCase):
         for name, val in values.items():
             with open(os.path.join(self.secret_dir, name), "w") as f:
                 f.write(val + "\n")
+
+    def install_github(self, payload=None, error=None):
+        """Fake api.github.com for the publicness pre-check.
+
+        Calls to api.github.com are answered from the fakes below (an
+        HTTPError for error=, a JSON payload otherwise); every other url
+        (the fake Bridge) still goes to the real urlopen, so the
+        pre-check is exercised end to end without the network.
+        """
+        real = self._old_urlopen
+
+        class _Resp:
+            def __init__(self, body_bytes, status):
+                self._body = body_bytes
+                self.status = status
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake(req, timeout=None):
+            url = getattr(req, "full_url", None) or str(req)
+            if "api.github.com" not in url:
+                return real(req, timeout=timeout)
+            self._github_urls.append(url)
+            if error is not None:
+                raise error
+            body = json.dumps(payload or {}).encode()
+            return _Resp(body, 200)
+
+        t.urllib.request.urlopen = fake
 
     def call(self, argv, stdin=""):
         import contextlib
@@ -295,6 +339,59 @@ class OneoffTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = CREATED["prompt"].split("\n")
         self.assertEqual(lines[2], "oneoff-repos: alcove, pulp/pulpcore")
+        # the publicness pre-check ran against the named repository
+        self.assertEqual(self._github_urls,
+                         ["https://api.github.com/repos/pulp/pulpcore"])
+
+    def test_start_checks_pulp_repo_public_before_the_bridge(self):
+        # The Gate's GitHub login can read private repositories, so the
+        # wrapper itself allows only public ones, before the run starts:
+        # a private one is refused with no session created.
+        self.install_github({"private": True})
+        rc = self.start(extra=["--repo", "pulp/pulpcore"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        self.assertIn("'pulp/pulpcore' is not a public repository",
+                      self._errbuf.getvalue())
+
+    def test_start_refuses_pulp_repo_that_answers_404(self):
+        err = urllib.error.HTTPError("https://api.github.com/repos/pulp/nope",
+                                     404, "Not Found", {},
+                                     io.BytesIO(b"{}"))
+        self.install_github(error=err)
+        rc = self.start(extra=["--repo", "pulp/nope"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        self.assertIn("not a public repository", self._errbuf.getvalue())
+
+    def test_start_refuses_pulp_repo_when_the_check_cannot_see(self):
+        # Rate limit or any other non-answer is a refusal too: unknown is
+        # not public, and the run never starts on it.
+        err = urllib.error.HTTPError("https://api.github.com/repos/pulp/x",
+                                     403, "Forbidden", {},
+                                     io.BytesIO(b"{}"))
+        self.install_github(error=err)
+        rc = self.start(extra=["--repo", "pulp/x"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        self.assertIn("cannot verify 'pulp/x' is public",
+                      self._errbuf.getvalue())
+
+    def test_start_refuses_pulp_repo_when_github_is_unreachable(self):
+        self.install_github(
+            error=urllib.error.URLError("connection refused"))
+        rc = self.start(extra=["--repo", "pulp/x"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(CREATED, {})
+        self.assertIn("cannot verify 'pulp/x' is public",
+                      self._errbuf.getvalue())
+
+    def test_start_does_not_check_listed_repositories(self):
+        # The type's own repositories are public by construction, so no
+        # publicness call is made for them.
+        rc = self.start(extra=["--repo", "hosted-agents"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._github_urls, [])
 
     def test_start_refuses_pulp_names_that_reach_past_one_repo(self):
         # letters, digits, dot, underscore, dash, one path segment only:

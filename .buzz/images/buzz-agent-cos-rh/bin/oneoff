@@ -291,6 +291,43 @@ def repo_url(name, type_repos):
         "repository of the pulp GitHub organization")
 
 
+def require_public(name):
+    """Refuse unless the named repository is public on GitHub.
+
+    The Gate adds the team's GitHub login to the agent's GitHub requests,
+    and that login can read private repositories of the pulp organization
+    too, so the profile's /pulp/* rules cannot keep the run to public
+    ones: this check is what does, before the run starts, so a private
+    repository is refused here rather than failing at proof time after
+    the agent has already read it. The check runs unauthenticated, from
+    the broker: 200 and not private is public, and everything else is a
+    refusal, including a check that cannot see (rate limit, network),
+    because unknown is not public.
+    """
+    api_url = f"https://api.github.com/repos/{name}"
+    req = urllib.request.Request(api_url, method="GET",
+                                 headers={"Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Refused(f"'{name}' is not a public repository on GitHub: "
+                          "it does not exist or is private; name a public one")
+        raise Refused(f"cannot verify '{name}' is public (HTTP {e.code} from "
+                      "api.github.com): try again, or name a repository "
+                      "already known to be public")
+    except ValueError as e:
+        raise Refused(f"cannot verify '{name}' is public: api.github.com's "
+                      f"answer does not parse: {e}")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Refused(f"cannot verify '{name}' is public: cannot reach "
+                      f"api.github.com: {e}")
+    if data.get("private", True) is not False:
+        raise Refused(f"'{name}' is not a public repository on GitHub; "
+                      "name a public one")
+
+
 def own_session(session):
     """Refuse unless the Bridge recorded this account as the starter.
 
@@ -429,6 +466,12 @@ def start(argv):
         # repository nor a strict pulp/<name>; the url itself is used at
         # proof-checking time, from the run's own oneoff-repos line.
         repo_url(name, type_repos)
+        if name not in dict(type_repos):
+            # The Gate's GitHub login can read private repositories too,
+            # so a pulp/<name> the caller adds is checked for publicness
+            # here, before the run starts; the type's own listed
+            # repositories are public by construction.
+            require_public(name)
     if len(set(wanted)) != len(wanted):
         raise Refused("each --repo is named once: " + ", ".join(wanted))
     body = {"agent_definition": agent,
