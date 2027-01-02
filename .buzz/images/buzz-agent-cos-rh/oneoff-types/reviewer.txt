@@ -9,7 +9,10 @@ repo: hosted-agents https://github.com/pulp/hosted-agents
 Rules:
 - Review only the pull request the task names, in the repositories named
   on the oneoff-repos line near the top of this prompt; both are public
-  and need no login.
+  and need no login. Clone them first and read from your checkouts. Use
+  the GitHub API only for what the clone does not have (pull request
+  metadata, CI statuses), and sparingly: without a login its rate limit
+  is 60 requests per hour.
 - Anything about a weakness in any repository goes only into this report,
   never to a public place. cos-rh decides what is posted, and where.
 - Cite file paths and line evidence for every finding. Say unknown when
