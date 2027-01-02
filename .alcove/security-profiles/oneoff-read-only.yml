@@ -1,0 +1,68 @@
+name: oneoff-read-only
+display_name: One-off read-only public access
+description: |
+  Read-only public GitHub access for the one-off agents (investigator,
+  reviewer): cloning and fetching the two public repositories over HTTPS,
+  and reading their GitHub API data, with no credential anywhere. This
+  profile is the agents' whole network: the Gate runs in enforce mode,
+  every rule here is an allow rule, and anything not matching one is
+  denied. git-receive-pack (push) is deliberately absent, and the only
+  POST is git-upload-pack, which a clone and a fetch need. The agents
+  hold no GitHub login, so these requests go out unauthenticated.
+tools:
+  # ParseSecurityProfile requires a non-empty tools map. This entry is
+  # intentionally empty: no operations, no repositories, so it grants no
+  # tool, requests no credential, and the allow rules below carry all the
+  # access.
+  github: {}
+rules:
+  # git clone and fetch over HTTPS. The query string
+  # (?service=git-upload-pack) is not part of the match, so GET info/refs
+  # answers for a push's first request too, but the push itself is
+  # refused: git-receive-pack is on no allow rule. Paths appear with and
+  # without the .git suffix because git requests whichever the clone URL
+  # names.
+  - allow:
+      method: GET
+      host: github.com
+      path: /alcove-ai/alcove/info/refs
+  - allow:
+      method: GET
+      host: github.com
+      path: /alcove-ai/alcove.git/info/refs
+  - allow:
+      method: POST
+      host: github.com
+      path: /alcove-ai/alcove/git-upload-pack
+  - allow:
+      method: POST
+      host: github.com
+      path: /alcove-ai/alcove.git/git-upload-pack
+  - allow:
+      method: GET
+      host: github.com
+      path: /pulp/hosted-agents/info/refs
+  - allow:
+      method: GET
+      host: github.com
+      path: /pulp/hosted-agents.git/info/refs
+  - allow:
+      method: POST
+      host: github.com
+      path: /pulp/hosted-agents/git-upload-pack
+  - allow:
+      method: POST
+      host: github.com
+      path: /pulp/hosted-agents.git/git-upload-pack
+  # GitHub API reads below the two repositories, for what a fresh clone
+  # cannot answer (pull request metadata, CI statuses). Unauthenticated
+  # API requests are limited to 60 per hour, so the agent prompts say to
+  # read from the clone first.
+  - allow:
+      method: GET
+      host: api.github.com
+      path: /repos/alcove-ai/alcove/**
+  - allow:
+      method: GET
+      host: api.github.com
+      path: /repos/pulp/hosted-agents/**
